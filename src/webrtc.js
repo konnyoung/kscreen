@@ -2320,7 +2320,10 @@ export class P2PEngine {
     const kbps = previous && bytes >= previous.bytes && rtp.timestamp > previous.time
       ? Math.round((bytes - previous.bytes) * 8 / (rtp.timestamp - previous.time))
       : null;
+    const { raw, diag } = this.videoDiagnostics(report, type, rtp, previous);
     return {
+      raw,
+      diag,
       bytes,
       time: rtp.timestamp,
       kbps,
@@ -2337,6 +2340,84 @@ export class P2PEngine {
       decoder: rtp.decoderImplementation || rtp.encoderImplementation || null,
       codec: report.get?.(rtp.codecId)?.mimeType?.replace(/^video\//i, '') || null
     };
+  }
+
+  // Numbers that tell the causes of a bad stream apart, measured over the last stats interval:
+  // capture FPS vs. encoded FPS (capture/copy bottleneck vs. encoder), GPU or software encoder,
+  // time per frame, share of time limited by CPU/network, loss, retransmissions and keyframe
+  // requests, and the bandwidth WebRTC thinks it has.
+  videoDiagnostics(report, type, rtp, previous) {
+    const get = (id) => (id ? report.get?.(id) : null);
+    const num = (v) => (typeof v === 'number' && Number.isFinite(v) ? v : null);
+    const prev = previous?.raw || null;
+    const delta = (key) => (prev && num(raw[key]) != null && num(prev[key]) != null && raw[key] >= prev[key] ? raw[key] - prev[key] : null);
+    const perFrame = (timeKey, framesKey) => {
+      const t = delta(timeKey);
+      const f = delta(framesKey);
+      return t != null && f ? Math.round(t / f * 10000) / 10 : null;
+    };
+    const transport = get(rtp.transportId);
+    const pair = get(transport?.selectedCandidatePairId);
+    const raw = { nack: num(rtp.nackCount), pli: num(rtp.pliCount) };
+    const diag = {};
+
+    if (type === 'outbound-rtp') {
+      const source = get(rtp.mediaSourceId);
+      const remote = [...(report.values?.() || [])].find(s => s.type === 'remote-inbound-rtp' && s.localId === rtp.id);
+      Object.assign(raw, {
+        framesEncoded: num(rtp.framesEncoded),
+        encodeTime: num(rtp.totalEncodeTime),
+        retransmitted: num(rtp.retransmittedBytesSent),
+        bytes: num(rtp.bytesSent),
+        limits: { ...(rtp.qualityLimitationDurations || {}) }
+      });
+      diag.captureFps = num(source?.framesPerSecond) != null ? Math.round(source.framesPerSecond) : null;
+      diag.hardware = typeof rtp.powerEfficientEncoder === 'boolean' ? rtp.powerEfficientEncoder : null;
+      diag.encodeMs = perFrame('encodeTime', 'framesEncoded');
+      diag.targetKbps = num(rtp.targetBitrate) != null ? Math.round(rtp.targetBitrate / 1000) : null;
+      diag.availableKbps = num(pair?.availableOutgoingBitrate) != null ? Math.round(pair.availableOutgoingBitrate / 1000) : null;
+      diag.lossPct = num(remote?.fractionLost) != null ? Math.round(remote.fractionLost * 1000) / 10 : null;
+      const sent = delta('bytes');
+      const again = delta('retransmitted');
+      diag.retransmitPct = sent && again != null ? Math.round(again / sent * 1000) / 10 : null;
+      // Share of the interval spent limited by CPU / network (the "limitation" field is only "now").
+      if (prev?.limits) {
+        const spent = {};
+        let total = 0;
+        for (const [reason, seconds] of Object.entries(raw.limits)) {
+          const d = Math.max(0, seconds - (prev.limits[reason] || 0));
+          spent[reason] = d;
+          total += d;
+        }
+        if (total > 0) {
+          diag.cpuPct = Math.round((spent.cpu || 0) / total * 100);
+          diag.bandwidthPct = Math.round((spent.bandwidth || 0) / total * 100);
+        }
+      }
+    } else {
+      Object.assign(raw, {
+        framesDecoded: num(rtp.framesDecoded),
+        decodeTime: num(rtp.totalDecodeTime),
+        framesDropped: num(rtp.framesDropped),
+        packetsLost: num(rtp.packetsLost),
+        packetsReceived: num(rtp.packetsReceived),
+        jbDelay: num(rtp.jitterBufferDelay),
+        jbCount: num(rtp.jitterBufferEmittedCount),
+        freezes: num(rtp.freezeCount)
+      });
+      diag.hardware = typeof rtp.powerEfficientDecoder === 'boolean' ? rtp.powerEfficientDecoder : null;
+      diag.decodeMs = perFrame('decodeTime', 'framesDecoded');
+      diag.bufferMs = perFrame('jbDelay', 'jbCount');
+      diag.dropped = delta('framesDropped');
+      diag.freezes = delta('freezes');
+      const lost = delta('packetsLost');
+      const got = delta('packetsReceived');
+      diag.lossPct = lost != null && got != null && lost + got > 0 ? Math.round(lost / (lost + got) * 1000) / 10 : null;
+    }
+    diag.nack = delta('nack');
+    diag.pli = delta('pli');
+    diag.rttMs = num(pair?.currentRoundTripTime) != null ? Math.round(pair.currentRoundTripTime * 1000) : null;
+    return { raw, diag };
   }
 
   // Black screen while watching: frames reach us but the decoder shows none, or nothing was ever

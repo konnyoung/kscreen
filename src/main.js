@@ -4829,7 +4829,9 @@ function renderTelemetryModal(peersList) {
         return adminRow({
           icon: p.isRelay ? ADMIN_ICON_RELAY : adminInitial(p.name),
           title: escapeHtml(p.name),
-          sub: flows.length ? flows.map(f => escapeHtml(f.text)).join('<br>') : 'Sem vídeo agora',
+          sub: flows.length
+            ? flows.map(f => [f.text, ...f.details].map(escapeHtml).join('<br>')).join('<br>')
+            : 'Sem vídeo agora',
           subClass: flows.some(f => f.limited) ? 'limited' : '',
           meta: `${peerChip(p)}<span class="admin-chip">${p.pingMs ? `${p.pingMs} ms` : '--'}</span>`
         });
@@ -4846,7 +4848,41 @@ function describeFlow(label, flow) {
   const limits = { bandwidth: 'limitado pela rede', cpu: 'limitado pelo processador' };
   const limited = limits[flow.limitation];
   if (limited) parts.push(limited);
-  return { text: parts.join(' · '), limited: !!limited };
+  return { text: parts.join(' · '), limited: !!limited, details: describeDiagnostics(flow, label === 'Enviando') };
+}
+
+// Second and third lines: what each cause looks like in numbers.
+// "↳ captura 60 FPS · encoder AMD (placa) 4.1 ms/quadro · CPU 0% · rede 35% do tempo"
+// "↳ perda 0.4% · reenvio 1.2% · 3 NACK · 1 PLI · banda estimada 18 Mbps (alvo 16 Mbps) · RTT 12 ms"
+function describeDiagnostics(flow, sending) {
+  const d = flow.diag;
+  if (!d) return [];
+  const mbps = (kbps) => (kbps >= 1000 ? `${(kbps / 1000).toFixed(1)} Mbps` : `${kbps} kbps`);
+  const where = d.hardware == null ? '' : d.hardware ? ' (placa)' : ' (software)';
+  // Chrome only names the encoder/decoder (and says GPU or software) to pages with camera or
+  // mic permission; the desktop app always has it.
+  const name = flow.decoder || (d.hardware == null ? 'oculto pelo navegador (sem permissão de microfone)' : '?');
+  const work = [];
+  const net = [];
+  if (sending) {
+    if (d.captureFps != null) work.push(`captura ${d.captureFps} FPS`);
+    work.push(`encoder ${name}${where}${d.encodeMs != null ? ` ${d.encodeMs} ms/quadro` : ''}`);
+    if (d.cpuPct != null) work.push(`CPU ${d.cpuPct}% · rede ${d.bandwidthPct}% do tempo`);
+    if (d.retransmitPct != null) net.push(`reenvio ${d.retransmitPct}%`);
+    if (d.availableKbps != null || d.targetKbps != null) {
+      net.push(`banda estimada ${d.availableKbps != null ? mbps(d.availableKbps) : '?'}${d.targetKbps != null ? ` (alvo ${mbps(d.targetKbps)})` : ''}`);
+    }
+  } else {
+    work.push(`decoder ${name}${where}${d.decodeMs != null ? ` ${d.decodeMs} ms/quadro` : ''}`);
+    if (d.bufferMs != null) work.push(`buffer ${Math.round(d.bufferMs)} ms`);
+    if (d.dropped) work.push(`${d.dropped} quadros descartados`);
+    if (d.freezes) work.push(`${d.freezes} travadas`);
+  }
+  if (d.lossPct != null) net.unshift(`perda ${d.lossPct}%`);
+  if (d.nack) net.push(`${d.nack} NACK`);
+  if (d.pli) net.push(`${d.pli} PLI`);
+  if (d.rttMs != null) net.push(`RTT ${d.rttMs} ms`);
+  return [work, net].filter(l => l.length).map(l => `↳ ${l.join(' · ')}`);
 }
 
 btnIceRestart?.addEventListener('click', () => {
