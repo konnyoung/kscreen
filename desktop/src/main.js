@@ -21,6 +21,8 @@ const DEFAULT_SERVER = 'https://screen.kennyy.com.br';
 const PROTOCOL = 'kscreen';
 const DEV = process.argv.includes('--dev') || !app.isPackaged && process.env.KSCREEN_DEV === '1';
 const NATIVE_CAPTURE = DEV && process.argv.includes('--native-capture') && platform.capture.native;
+const NATIVE_SOFTWARE = process.argv.includes('--software');
+const ALLOW_NATIVE_SOFTWARE = NATIVE_SOFTWARE && process.argv.includes('--allow-native-software');
 
 // ---------------------------------------------------------------------------
 // Chromium switches (must run before "ready")
@@ -680,7 +682,7 @@ ipcMain.handle('native-capture:start', async (event, input) => {
     const capture = NATIVE_CAPTURE.start({
       origin: [bounds.x, bounds.y], height: Number(settings.resolution) || 0, fps: settings.fps,
       bitrate: Math.min(100_000_000, Math.max(100_000, Number(input?.bitrate) || 12_000_000))
-    });
+    }, { software: NATIVE_SOFTWARE });
     nativeCaptures.set(id, capture);
     capture.stdout.on('data', (chunk) => {
       if (!sender.isDestroyed() && nativeCaptures.get(id) === capture) sender.send('native-capture:data', chunk);
@@ -697,7 +699,7 @@ ipcMain.handle('native-capture:start', async (event, input) => {
         if (details.isMainFrame && !details.isSameDocument) stopNativeCapture(id);
       });
     }
-    return { ...settings, audio };
+    return { ...settings, audio, allowSoftware: ALLOW_NATIVE_SOFTWARE };
   } finally {
     nativePickers.delete(sender);
   }

@@ -1909,6 +1909,10 @@ export class P2PEngine {
         if (this.nativeCapture === capture) this.fallbackNativeCapture(err);
       }),
       onKeyframe: (ms) => this.log(`Captura nativa: IDR recebido em ${ms.toFixed(1)} ms.`),
+      onPaused: (paused) => {
+        if (this.nativeCapture === capture) this.setCapturePaused(paused);
+      },
+      onLog: (message) => this.log(message, 'warn'),
       maxBitrate: () => this.getTargetBitrate()
     });
     try {
@@ -1922,7 +1926,7 @@ export class P2PEngine {
       if (this.activeRoomId !== room || this.isSfu?.()) throw new Error('a sala saiu do modo P2P');
       this.shareSettings = validShareSettings({ ...this.shareSettings, ...settings });
       this.onShareSettingsChange(this.shareSettings);
-      this.captureHidden = false;
+      this.captureHidden = capture.paused;
       if (settings.audio) await this.attachDesktopSystemAudio(capture.stream);
       if (this.activeRoomId !== room || this.isSfu?.()) {
         this.stopDesktopSystemAudio();

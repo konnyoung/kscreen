@@ -57,8 +57,8 @@ module.exports = {
     systemPicker: false,
     native: {
       supported: () => existsSync(capturePath()),
-      start(settings) {
-        const child = spawn(capturePath(), [], { windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
+      start(settings, { software = false } = {}) {
+        const child = spawn(capturePath(), software ? ['--software'] : [], { windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
         child.stdin.on('error', () => {});
         child.stderr.on('data', d => console.warn('[kscreen-capture]', String(d).trim()));
         const handle = handleOf(child);

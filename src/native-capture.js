@@ -31,10 +31,15 @@ export function prepareNativeSender(peer) {
 }
 
 export class NativeCapture {
-  constructor(bridge, { onError, onKeyframe, maxBitrate }) {
+  constructor(bridge, { onError, onKeyframe, onPaused, onLog, maxBitrate }) {
     this.bridge = bridge;
     this.onError = onError;
     this.onKeyframe = onKeyframe;
+    this.onPaused = onPaused;
+    this.onLog = onLog;
+    this.unknownTypes = new Set();
+    this.paused = false;
+    this.waitingForIdr = true;
     this.maxBitrate = maxBitrate;
     this.senders = new Map();
     this.pending = new Uint8Array();
@@ -58,18 +63,28 @@ export class NativeCapture {
     });
     // Frames can arrive while the IPC reply is still in flight.
     first.catch(() => {});
-    const failed = (err) => this.ready ? this.onError(err) : rejectFirst(err);
+    const failed = (err) => {
+      if (this.closed || this.failed) return;
+      this.failed = true;
+      this.failure = err;
+      if (this.ready) this.onError(err);
+      else rejectFirst(err);
+    };
     const result = await this.bridge.start(settings, {
       data: (chunk) => {
-        if (this.closed) return;
+        if (this.closed || this.failed) return;
         try { this.read(chunk); } catch (err) { failed(err); }
       },
       ended: (code) => failed(new Error(`helper terminou (${code ?? 'sem código'})`))
     });
     if (result.cancelled) return null;
     if (result.error) throw new Error(result.error);
+    this.allowSoftware = result.allowSoftware === true;
+    this.checkEncoder();
     const timeout = setTimeout(() => rejectFirst(new Error('helper sem quadros')), 6000);
     try { await first; } finally { clearTimeout(timeout); }
+    if (this.failure) throw this.failure;
+    this.checkEncoder();
     this.ready = true;
     this.statsTimer = setInterval(() => this.updateBitrate(), 1000);
     return result;
@@ -83,19 +98,51 @@ export class NativeCapture {
     let offset = 0;
     while (bytes.length - offset >= HEADER_BYTES) {
       const size = view.getUint32(offset + 16, true);
+      const type = bytes[offset];
+      const flag = bytes[offset + 2];
       const width = view.getUint16(offset + 12, true);
       const height = view.getUint16(offset + 14, true);
-      if (bytes[offset] !== 1
-        || bytes[offset + 1] !== 0 || bytes[offset + 2] > 1 || bytes[offset + 3] !== 0
-        || !width || !height || !size || size > MAX_ACCESS_UNIT) {
-        throw new Error('cabeçalho inválido do helper');
-      }
+      if (size > MAX_ACCESS_UNIT) throw new Error('mensagem grande demais no helper');
       const start = offset + HEADER_BYTES;
       const end = start + size;
       if (end > bytes.length) break;
-      const key = bytes[offset + 2] === 1;
       const data = bytes.subarray(start, end);
+      const reserved = bytes[offset + 1] || bytes[offset + 3];
       offset = end;
+      if (type === 2 || type === 3) {
+        if (reserved || width || height || (type === 2 ? size || flag > 1 : flag || !size || size > 128)) {
+          throw new Error('cabeçalho de controle inválido do helper');
+        }
+        this.waitingForIdr = true;
+        for (const { worker } of this.senders.values()) worker.postMessage({ reset: true });
+        this.lastFrame = performance.now();
+        if (type === 2) {
+          this.paused = flag === 1;
+          this.lastIdrRequest = 0;
+          this.onPaused(this.paused);
+          if (this.paused) {
+            this.firstFrame?.();
+            this.firstFrame = null;
+          }
+        } else {
+          this.encoder = JSON.parse(new TextDecoder().decode(data)).encoder;
+          this.checkEncoder();
+        }
+        continue;
+      }
+      if (type !== 1) {
+        if (!this.unknownTypes.has(type)) {
+          this.unknownTypes.add(type);
+          this.onLog('Ignorando mensagem desconhecida do helper (' + type + ').');
+        }
+        continue;
+      }
+      if (reserved || flag > 1 || !width || !height || !size || !this.encoder) {
+        throw new Error('cabeçalho de vídeo inválido ou encoder ausente no helper');
+      }
+      const key = flag === 1;
+      if (this.paused || (this.waitingForIdr && !key)) continue;
+      this.waitingForIdr = false;
       this.width = width;
       this.height = height;
       this.lastFrame = performance.now();
@@ -114,6 +161,12 @@ export class NativeCapture {
       if (this.senders.size) this.drawCarrierFrame();
     }
     this.pending = offset === bytes.length ? new Uint8Array() : bytes.slice(offset);
+  }
+
+  checkEncoder() {
+    if (this.encoder && this.encoder !== 'amf' && !(this.encoder === 'software' && this.allowSoftware !== false)) {
+      throw new Error('helper sem encoder de placa');
+    }
   }
 
   drawCarrierFrame() {
@@ -192,7 +245,7 @@ export class NativeCapture {
   }
 
   async updateBitrate() {
-    if (performance.now() - this.lastFrame > 4000) {
+    if (!this.paused && performance.now() - this.lastFrame > 4000) {
       this.onError(new Error('helper deixou de entregar quadros'));
       return;
     }

@@ -93,9 +93,10 @@ struct Output<'a> {
     frames: u64,
 }
 
-// Both message kinds use the same 20-byte little-endian header. Type 1 carries
+// All message kinds use the same 20-byte little-endian header. Type 1 carries
 // an Annex B access unit and bit 0 of byte 2 marks IDR. Type 2 uses that byte
 // for the pause state and carries no payload or dimensions.
+// Type 3 has zero flags/dimensions and a UTF-8 JSON payload naming the encoder.
 fn header(kind: u8, flag: bool, pts: i64, (width, height): (u32, u32), length: usize) -> [u8; 20] {
     let mut header = [0u8; 20];
     header[0] = kind;
@@ -115,6 +116,17 @@ fn nal_types(bytes: &[u8]) -> u32 {
 }
 
 impl Output<'_> {
+    fn encoder(&mut self, encoder: &str, pts: i64) -> Result<()> {
+        if self.stream {
+            let body = serde_json::to_vec(&serde_json::json!({ "encoder": encoder }))?;
+            self.writer
+                .write_all(&header(3, false, pts, (0, 0), body.len()))?;
+            self.writer.write_all(&body)?;
+            self.writer.flush()?;
+        }
+        Ok(())
+    }
+
     fn pause(&mut self, paused: bool, pts: i64) -> Result<()> {
         eprintln!("Captura {}", if paused { "pausada" } else { "retomada" });
         if self.stream {
@@ -175,6 +187,13 @@ impl<'a> Encoder<'a> {
         ))
     }
 
+    fn id(&self) -> &'static str {
+        match self {
+            Self::Amf(_) => "amf",
+            Self::Software(_) => "software",
+        }
+    }
+
     fn name(&self) -> &'static str {
         match self {
             Self::Amf(_) => "AMF",
@@ -212,8 +231,9 @@ impl<'a> Encoder<'a> {
 }
 
 struct Pipeline<'a> {
-    source: (u32, u32),
+    input: (u32, u32),
     size: (u32, u32),
+    target_height: u32,
     fps: u32,
     bitrate: u32,
     converter: Converter,
@@ -268,6 +288,8 @@ fn record(
     let mut command = None;
     let mut paused = false;
     let mut awaiting_frame_since = start;
+    let mut observed_size = capture.size();
+    let mut size_changed_at = start;
 
     loop {
         if let Some(command) = command.take() {
@@ -328,13 +350,23 @@ fn record(
                 }
                 capture.latest(&mut current_frame)?;
             }
+            let source = capture.size();
+            if source != observed_size {
+                observed_size = source;
+                size_changed_at = now;
+            }
             if let Some(frame) = current_frame.as_ref() {
-                let source = capture.size();
                 let size = settings.dimensions(source);
-                if pipeline
-                    .as_ref()
-                    .is_none_or(|p| (p.source, p.size, p.fps) != (source, size, settings.fps))
-                {
+                if size.0 < 2 || size.1 < 2 {
+                    continue;
+                }
+                let settled = !capture.is_window()
+                    || now.duration_since(size_changed_at) >= Duration::from_millis(500);
+                if pipeline.as_ref().is_none_or(|p| {
+                    p.fps != settings.fps
+                        || p.target_height != settings.height
+                        || (settled && p.size != size)
+                }) {
                     // Retire the old sequence before emitting the new SPS/PPS on an IDR.
                     drop(pipeline.take());
                     let converter = Converter::new(&capture.device, source, size, settings.fps)
@@ -353,9 +385,14 @@ fn record(
                         size.1,
                         settings.fps
                     );
+                    output.encoder(
+                        encoder.id(),
+                        now.duration_since(start).as_micros() as i64 * 10,
+                    )?;
                     pipeline = Some(Pipeline {
-                        source,
+                        input: source,
                         size,
+                        target_height: settings.height,
                         fps: settings.fps,
                         bitrate: settings.bitrate,
                         converter,
@@ -364,6 +401,11 @@ fn record(
                     needs_idr = true;
                 }
                 let p = pipeline.as_mut().unwrap();
+                if p.input != source {
+                    p.converter = Converter::new(&capture.device, source, p.size, p.fps)
+                        .context("VideoProcessor")?;
+                    p.input = source;
+                }
                 if p.bitrate != settings.bitrate {
                     p.encoder.set_bitrate(settings.bitrate)?;
                     p.bitrate = settings.bitrate;

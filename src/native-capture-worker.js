@@ -26,13 +26,14 @@ function generateCarrierKeyframe() {
 }
 
 self.onmessage = ({ data }) => {
-  if ('active' in data) {
-    active = data.active;
+  if ('active' in data || data.reset) {
+    if ('active' in data) active = data.active;
     queue.length = 0;
     waitingForIdr = true;
     idrRequested = false;
     lastCarrierRequest = -Infinity;
     failed = false;
+    if (data.reset) return;
   }
   if (data.payloads) {
     payloads = data.payloads;

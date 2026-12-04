@@ -174,6 +174,10 @@ impl Capture {
         })
     }
 
+    pub fn is_window(&self) -> bool {
+        self.window.is_some()
+    }
+
     pub fn paused(&self) -> Result<bool> {
         ensure!(
             !self.closed.load(Ordering::Relaxed),
@@ -246,6 +250,20 @@ impl Drop for Capture {
     }
 }
 
+fn fit_rect((iw, ih): (u32, u32), (ow, oh): (u32, u32)) -> RECT {
+    // NV12 output and offsets are even to keep the chroma plane aligned.
+    let width = (ow.min(oh * iw / ih) & !1).max(2);
+    let height = (oh.min(ow * ih / iw) & !1).max(2);
+    let left = ((ow - width) / 2 & !1) as i32;
+    let top = ((oh - height) / 2 & !1) as i32;
+    RECT {
+        left,
+        top,
+        right: left + width as i32,
+        bottom: top + height as i32,
+    }
+}
+
 pub struct Converter {
     device: ID3D11Device,
     video: ID3D11VideoDevice,
@@ -290,14 +308,26 @@ impl Converter {
                 bottom: input.1 as i32,
                 ..Default::default()
             };
-            let dest = RECT {
+            let dest = fit_rect(input, output);
+            let target = RECT {
                 right: width as i32,
                 bottom: height as i32,
                 ..Default::default()
             };
+            let black = D3D11_VIDEO_COLOR {
+                Anonymous: D3D11_VIDEO_COLOR_0 {
+                    RGBA: D3D11_VIDEO_COLOR_RGBA {
+                        R: 0.0,
+                        G: 0.0,
+                        B: 0.0,
+                        A: 1.0,
+                    },
+                },
+            };
+            context.VideoProcessorSetOutputBackgroundColor(&processor, false, &black);
             context.VideoProcessorSetStreamSourceRect(&processor, 0, true, Some(&source));
             context.VideoProcessorSetStreamDestRect(&processor, 0, true, Some(&dest));
-            context.VideoProcessorSetOutputTargetRect(&processor, true, Some(&dest));
+            context.VideoProcessorSetOutputTargetRect(&processor, true, Some(&target));
             context.VideoProcessorSetStreamAutoProcessingMode(&processor, 0, false);
             if let Ok(context1) = context.cast::<ID3D11VideoContext1>() {
                 context1.VideoProcessorSetStreamColorSpace1(

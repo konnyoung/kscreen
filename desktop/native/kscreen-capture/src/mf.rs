@@ -174,7 +174,7 @@ impl Encoder {
             let copied = (|| -> Result<()> {
                 ensure!(
                     mapped.RowPitch >= width && !mapped.pData.is_null(),
-                    "staging NV12 invÃ¡lido"
+                    "staging NV12 inválido"
                 );
                 let mut dest = ptr::null_mut();
                 buffer.Lock(&mut dest, None, None)?;
@@ -263,7 +263,7 @@ impl Encoder {
                     }
                     Err(err) => return Err(err.into()),
                 }
-                let sample = sample.context("Media Foundation retornou saÃ­da sem amostra")?;
+                let sample = sample.context("Media Foundation retornou saída sem amostra")?;
                 let pts = sample.GetSampleTime()?;
                 let bytes = sample.ConvertToContiguousBuffer()?;
                 let mut native = ptr::null_mut();
