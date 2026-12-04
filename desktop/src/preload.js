@@ -7,6 +7,9 @@ let onData = null;
 let onEnded = null;
 ipcRenderer.on('system-audio:data', (_event, chunk) => onData?.(chunk));
 ipcRenderer.on('system-audio:ended', () => onEnded?.());
+let nativeHandlers = null;
+ipcRenderer.on('native-capture:data', (_event, chunk) => nativeHandlers?.data(chunk));
+ipcRenderer.on('native-capture:ended', (_event, code) => nativeHandlers?.ended(code));
 let onPaused = null;
 ipcRenderer.on('share:paused', (_event, paused) => onPaused?.(!!paused));
 let onReplayHotkey = null;
@@ -21,6 +24,20 @@ contextBridge.exposeInMainWorld('kscreenDesktop', {
   platform: process.platform,
   // The capture picker is native; "share PC audio" is a toggle in it (Windows).
   nativeCapture: true,
+  nativeVideo: {
+    enabled: () => ipcRenderer.invoke('native-capture:available'),
+    start: async (settings, handlers) => {
+      nativeHandlers = handlers;
+      const result = await ipcRenderer.invoke('native-capture:start', settings);
+      if (result.error || result.cancelled) nativeHandlers = null;
+      return result;
+    },
+    command: (command) => ipcRenderer.send('native-capture:command', command),
+    stop: () => {
+      nativeHandlers = null;
+      ipcRenderer.send('native-capture:command', { type: 'stop' });
+    }
+  },
   info: () => ipcRenderer.invoke('app:info'),
   openExternal: (url) => ipcRenderer.send('app:open-external', String(url)),
   // Room shown in the app's title bar.

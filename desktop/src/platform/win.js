@@ -5,6 +5,13 @@
 const { app, screen } = require('electron');
 const { spawn, execFile } = require('node:child_process');
 const path = require('node:path');
+const { existsSync } = require('node:fs');
+
+function capturePath() {
+  return app.isPackaged
+    ? path.join(process.resourcesPath, 'kscreen-capture.exe')
+    : path.join(__dirname, '..', '..', 'native', 'kscreen-capture', 'target', 'release', 'kscreen-capture.exe');
+}
 
 function helperPath() {
   return app.isPackaged
@@ -47,7 +54,29 @@ module.exports = {
 
   capture: {
     // Electron enumerates screens and windows itself: our own picker with thumbnails works.
-    systemPicker: false
+    systemPicker: false,
+    native: {
+      supported: () => existsSync(capturePath()),
+      start(settings) {
+        const child = spawn(capturePath(), [], { windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
+        child.stdin.on('error', () => {});
+        child.stderr.on('data', d => console.warn('[kscreen-capture]', String(d).trim()));
+        const handle = handleOf(child);
+        const command = (data) => {
+          if (child.stdin.writable) child.stdin.write(JSON.stringify(data) + '\n');
+        };
+        command({ type: 'start', ...settings });
+        return {
+          stdout: handle.stdout,
+          command,
+          stop() {
+            command({ type: 'stop' });
+            handle.stop();
+          },
+          onExit(cb) { child.once('close', cb); }
+        };
+      }
+    }
   },
 
   audio: {

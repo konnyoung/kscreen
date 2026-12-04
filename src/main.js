@@ -1153,7 +1153,7 @@ function getParticipantList() {
     device: engine.myDevice,
     isLocal: true,
     isStreaming: isLocalSharing,
-    stream: localStream,
+    stream: engine.nativeCapture ? null : localStream,
     audioStream: null,
     cameraOn: !!engine.cameraStream,
     cameraStream: engine.cameraStream,
@@ -3438,7 +3438,7 @@ function handleLocalStream(stream) {
   // The capture reports its real size only after the first frames.
   setTimeout(renderShareMenu, 1500);
   renderStage();
-  replay?.shareStarted();
+  if (!engine.nativeCapture) replay?.shareStarted();
 }
 
 function handleLocalShareEnded() {
@@ -4148,7 +4148,7 @@ function renderShareMenu() {
   shareMenuAudioRow.classList.toggle('disabled', !hasAudio);
   shareMenuAudioRow.title = hasAudio ? '' : 'Esta transmissão não tem áudio';
   const track = localStream?.getVideoTracks()[0];
-  const actual = track?.getSettings() || {};
+  const actual = engine.nativeCapture || track?.getSettings() || {};
   const quality = engine.capturePaused
     ? 'Pausado: o jogo não está em primeiro plano'
     : track && actual.height

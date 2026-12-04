@@ -20,6 +20,7 @@ const { tr } = i18n;
 const DEFAULT_SERVER = 'https://screen.kennyy.com.br';
 const PROTOCOL = 'kscreen';
 const DEV = process.argv.includes('--dev') || !app.isPackaged && process.env.KSCREEN_DEV === '1';
+const NATIVE_CAPTURE = DEV && process.argv.includes('--native-capture') && platform.capture.native;
 
 // ---------------------------------------------------------------------------
 // Chromium switches (must run before "ready")
@@ -403,7 +404,7 @@ ipcMain.handle('share:result', (event) => {
   return result;
 });
 
-function openPicker(parent, { audioRequested, settings }) {
+function openPicker(parent, { audioRequested, settings, monitorsOnly = false }) {
   if (picker) closePicker(null);
   return new Promise((resolve) => {
     const window = new BrowserWindow({
@@ -424,7 +425,7 @@ function openPicker(parent, { audioRequested, settings }) {
         sandbox: true
       }
     });
-    picker = { window, resolve, audioRequested, settings };
+    picker = { window, resolve, audioRequested, settings, monitorsOnly };
     window.once('ready-to-show', () => window.show());
     window.on('closed', () => {
       if (picker?.window === window) closePicker(null);
@@ -450,6 +451,7 @@ ipcMain.handle('picker:init', async (event) => {
     appExclusion: audioSupported,
     // Wayland: the screen/window is picked in the system dialog, after our settings.
     systemPicker: platform.capture.systemPicker,
+    ...(picker.monitorsOnly ? { monitorsOnly: true } : {}),
     settings: picker.settings,
     audioExclude: audioExcludeList()
   };
@@ -479,7 +481,7 @@ ipcMain.handle('picker:sources', async (event) => {
   // With the system picker, listing sources would pop the system dialog on every refresh.
   if (!pickerSender(event) || platform.capture.systemPicker) return [];
   const sources = await desktopCapturer.getSources({
-    types: ['screen', 'window'],
+    types: picker.monitorsOnly ? ['screen'] : ['screen', 'window'],
     thumbnailSize: { width: 640, height: 360 },
     fetchWindowIcons: true
   });
@@ -627,6 +629,102 @@ app.on('will-quit', () => { for (const id of [...gameWatches.keys()]) stopGameWa
 const audioGrants = new Map();   // webContents id -> time the picker granted audio
 const audioCaptures = new Map(); // webContents id -> capture handle
 const watchedSenders = new WeakSet();
+
+// Native video is opt-in in the development app. A visible picker grants each capture.
+const nativeCaptures = new Map();
+const nativePickers = new WeakSet();
+const nativePages = new WeakSet();
+
+function stopNativeCapture(id) {
+  const capture = nativeCaptures.get(id);
+  if (!capture) return;
+  nativeCaptures.delete(id);
+  capture.stop();
+}
+
+function nativeSender(event) {
+  return NATIVE_CAPTURE && event.senderFrame === event.sender.mainFrame
+    && event.sender === siteContents() && isAppUrl(event.senderFrame?.url);
+}
+
+ipcMain.handle('native-capture:available', (event) => !!nativeSender(event));
+
+ipcMain.handle('native-capture:start', async (event, input) => {
+  if (!nativeSender(event)) return { error: 'Captura nativa indisponível' };
+  if (!NATIVE_CAPTURE.supported()) return { error: 'kscreen-capture.exe ausente' };
+  const sender = event.sender;
+  const id = sender.id;
+  if (nativePickers.has(sender) || nativeCaptures.has(id)) return { error: 'Captura nativa já aberta' };
+  const url = event.senderFrame.url;
+  const frame = event.senderFrame;
+  const stillHere = () => !sender.isDestroyed() && sender.mainFrame === frame && frame.url === url;
+  nativePickers.add(sender);
+  try {
+    const choice = await openPicker(mainWindow, {
+      audioRequested: true, settings: cleanShareSettings(input), monitorsOnly: true
+    });
+    if (!choice || !stillHere()) return { cancelled: true };
+    const sources = await desktopCapturer.getSources({ types: ['screen'], thumbnailSize: { width: 0, height: 0 } });
+    const source = sources.find(s => s.id === choice.id);
+    const display = source && (screen.getAllDisplays().find(d => String(d.id) === source.display_id)
+      || (sources.length === 1 ? screen.getPrimaryDisplay() : null));
+    if (!display) return { error: 'Monitor selecionado não encontrado' };
+    const bounds = screen.dipToScreenRect(null, display.bounds);
+    const audio = choice.audio && await platform.audio.supported();
+    if (!stillHere()) return { cancelled: true };
+    if (choice.audio && !audio) return { error: 'Captura de áudio do PC indisponível no modo nativo' };
+    stopGameWatch(id);
+    audioGrants.delete(id);
+    if (audio) audioGrants.set(id, Date.now());
+    const settings = cleanShareSettings(choice);
+    const capture = NATIVE_CAPTURE.start({
+      origin: [bounds.x, bounds.y], height: Number(settings.resolution) || 0, fps: settings.fps,
+      bitrate: Math.min(100_000_000, Math.max(100_000, Number(input?.bitrate) || 12_000_000))
+    });
+    nativeCaptures.set(id, capture);
+    capture.stdout.on('data', (chunk) => {
+      if (!sender.isDestroyed() && nativeCaptures.get(id) === capture) sender.send('native-capture:data', chunk);
+    });
+    capture.onExit((code) => {
+      if (nativeCaptures.get(id) !== capture) return;
+      nativeCaptures.delete(id);
+      if (!sender.isDestroyed()) sender.send('native-capture:ended', code);
+    });
+    if (!nativePages.has(sender)) {
+      nativePages.add(sender);
+      sender.once('destroyed', () => stopNativeCapture(id));
+      sender.on('did-start-navigation', (details) => {
+        if (details.isMainFrame && !details.isSameDocument) stopNativeCapture(id);
+      });
+    }
+    return { ...settings, audio };
+  } finally {
+    nativePickers.delete(sender);
+  }
+});
+
+ipcMain.on('native-capture:command', (event, command) => {
+  if (!nativeSender(event)) return;
+  const capture = nativeCaptures.get(event.sender.id);
+  if (!capture) return;
+  if (command?.type === 'stop') stopNativeCapture(event.sender.id);
+  else if (command?.type === 'keyframe') capture.command({ type: 'keyframe' });
+  else if (command?.type === 'bitrate' && Number.isInteger(command.bitrate)
+    && command.bitrate >= 100_000 && command.bitrate <= 100_000_000) {
+    capture.command({ type: 'bitrate', bitrate: command.bitrate });
+  } else if (command?.type === 'fps' && SHARE_FPS.includes(command.fps)) {
+    capture.command({ type: 'fps', fps: command.fps });
+  } else if (command?.type === 'start') {
+    const { resolution, fps } = cleanShareSettings(command);
+    if (Number.isInteger(command.bitrate) && command.bitrate >= 100_000 && command.bitrate <= 100_000_000) {
+      capture.command({ type: 'start', height: Number(resolution) || 0, fps, bitrate: command.bitrate });
+    }
+  }
+});
+
+app.on('will-quit', () => {
+  for (const id of nativeCaptures.keys()) stopNativeCapture(id);
+});
 
 function stopSystemAudio(id) {
   const handle = audioCaptures.get(id);

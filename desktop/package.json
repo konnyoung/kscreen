@@ -14,6 +14,7 @@
     "dev": "electron . --dev --server=https://localhost:5173",
     "icon": "electron scripts/make-icon.js",
     "build:audio": "node scripts/build-audio.js",
+    "build:capture": "cargo build --release --manifest-path native/kscreen-capture/Cargo.toml",
     "dist": "npm run build:audio && electron-builder --win",
     "dist:dir": "npm run build:audio && electron-builder --win --dir",
     "dist:linux": "electron-builder --linux AppImage flatpak",

@@ -26,3 +26,4 @@ dist-ssr
 # App desktop: instaladores gerados e binário compilado
 desktop/release/
 desktop/native/*.exe
+desktop/native/kscreen-capture/target/

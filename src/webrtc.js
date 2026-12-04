@@ -11,6 +11,7 @@
 // Noise suppression (RNNoise in an AudioWorklet): both files are only downloaded when it's on.
 import noiseWorkletUrl from './noise-worklet.js?url';
 import rnnoiseWasmUrl from './vendor/rnnoise/rnnoise-0.2.wasm?url';
+import { NativeCapture, prepareNativeSender } from './native-capture.js';
 
 let rnnoiseBytes = null;
 function loadRnnoise() {
@@ -549,6 +550,9 @@ export class P2PEngine {
     this.log(`Entrando na sala ${cleanRoomId} como "${this.myPeerName}"...`);
 
     try {
+      const bridge = globalThis.window?.kscreenDesktop?.nativeVideo;
+      this.nativeCaptureEnabled = bridge ? await bridge.enabled().catch(() => false) : false;
+      if (this.session !== session) return cleanRoomId;
       const data = await this.register();
       if (this.session !== session) return cleanRoomId;
       this.activeRoomId = data.roomId || cleanRoomId;
@@ -925,6 +929,7 @@ export class P2PEngine {
       this.sendSignal(peer.id, 'answer', { connId: peer.connId, description: localDesc });
     }
     if (this.localStream) {
+      if (this.nativeCapture) this.attachLocalTracks(peer);
       this.applyVideoEncoding(peer);
     }
   }
@@ -1029,7 +1034,7 @@ export class P2PEngine {
 
     if (initiator) {
       // Fixed m-line order: screen video, screen audio, mic, camera. The responder maps by the same order.
-      const videoTrack = this.localStream?.getVideoTracks()[0] || null;
+      const videoTrack = this.nativeCapture ? null : this.localStream?.getVideoTracks()[0] || null;
       const screenAudioTrack = this.localStream?.getAudioTracks()[0] || null;
       const micTrack = this.micStream?.getAudioTracks()[0] || null;
       const cameraTrack = this.cameraStream?.getVideoTracks()[0] || null;
@@ -1038,6 +1043,7 @@ export class P2PEngine {
       const mic = pc.addTransceiver(micTrack || 'audio', { direction: 'sendrecv' });
       const camera = pc.addTransceiver(cameraTrack || 'video', { direction: 'sendrecv' });
       peer.transceivers = { video, screenAudio, mic, camera };
+      if (this.nativeCaptureEnabled && !this.isSfu?.()) prepareNativeSender(peer);
       preferHardwareCodecs(peer.transceivers);
       groupScreenSenders(peer.transceivers);
       this.bindRemoteVideoStreams(peer);
@@ -1104,6 +1110,7 @@ export class P2PEngine {
     if (!videos.length) return;
     // An older client offers no camera m-line: camera stays null and simply isn't shown.
     peer.transceivers = { video: videos[0], screenAudio: audios[0] || null, mic: audios[1] || null, camera: videos[1] || null };
+    if (this.nativeCaptureEnabled && !this.isSfu?.()) prepareNativeSender(peer);
     for (const transceiver of Object.values(peer.transceivers)) {
       if (transceiver) transceiver.direction = 'sendrecv';
     }
@@ -1125,13 +1132,17 @@ export class P2PEngine {
     if (!t) return;
     // Nobody pays for a stream they aren't watching: the screen goes only to its viewers.
     const watched = this.isWatchedBy(peer);
-    const video = watched ? this.localStream?.getVideoTracks()[0] || null : null;
+    const usable = !this.nativeCapture || this.nativeCapture.attach(peer, watched);
+    const video = watched && usable ? this.localStream?.getVideoTracks()[0] || null : null;
     const screenAudio = watched ? this.localStream?.getAudioTracks()[0] || null : null;
     const mic = this.micStream?.getAudioTracks()[0] || null;
     const camera = this.cameraStream?.getVideoTracks()[0] || null;
     const replace = (transceiver, track) => {
       if (!transceiver || transceiver.sender.track === track) return;
-      transceiver.sender.replaceTrack(track).catch(err => this.log(`replaceTrack falhou com "${peer.name}": ${err.message}`, 'warn'));
+      transceiver.sender.replaceTrack(track).catch(err => {
+        if (track && track === this.nativeCapture?.track) this.fallbackNativeCapture(err);
+        else this.log(`replaceTrack falhou com "${peer.name}": ${err.message}`, 'warn');
+      });
     };
     replace(t.video, video);
     replace(t.screenAudio, screenAudio);
@@ -1181,7 +1192,7 @@ export class P2PEngine {
   getTargetBitrate() {
     const { fps, resolution } = this.shareSettings;
     const track = this.localStream?.getVideoTracks()[0];
-    const actual = track?.getSettings() || {};
+    const actual = this.nativeCapture || track?.getSettings() || {};
     const preset = SHARE_RESOLUTIONS[resolution] || SHARE_RESOLUTIONS[DEFAULT_SHARE_SETTINGS.resolution];
     const width = actual.width || preset.width || 1920;
     const height = actual.height || preset.height || 1080;
@@ -1208,7 +1219,7 @@ export class P2PEngine {
       if (limit && height > limit) params.encodings[0].scaleResolutionDownBy = height / limit;
       else delete params.encodings[0].scaleResolutionDownBy;
       try {
-        params.degradationPreference = this.videoDegradation();
+        params.degradationPreference = this.nativeCapture ? 'maintain-framerate-and-resolution' : this.videoDegradation();
       } catch { /* read-only in some browsers */ }
 
       try {
@@ -1297,6 +1308,11 @@ export class P2PEngine {
     }
     const track = this.localStream?.getVideoTracks()[0];
     if (!track) return next;
+    if (this.nativeCapture) {
+      this.nativeCapture.configure(next);
+      await Promise.all([...this.peers.values()].map(peer => this.applyVideoEncoding(peer)));
+      return next;
+    }
     try {
       // Constraints are replaced wholesale, so "Original" drops the size limits.
       await track.applyConstraints(this.videoConstraints());
@@ -1524,6 +1540,7 @@ export class P2PEngine {
   removePeer(peerId, { keepStream = false } = {}) {
     const peer = this.peers.get(peerId);
     if (!peer) return;
+    this.nativeCapture?.detach(peer);
     this.peers.delete(peerId);
     for (const timer of Object.values(peer.timers)) clearTimeout(timer);
     peer.pc.onnegotiationneeded = null;
@@ -1533,6 +1550,7 @@ export class P2PEngine {
     try { peer.dc?.close(); } catch { /* already closed */ }
     try { peer.directFileDc?.close(); } catch { /* already closed */ }
     try { peer.pc.close(); } catch { /* already closed */ }
+    peer.nativeVideo?.worker?.terminate();
     for (const key of this.orphanedCandidates.keys()) {
       if (key.startsWith(`${peerId}:`)) this.orphanedCandidates.delete(key);
     }
@@ -1805,6 +1823,7 @@ export class P2PEngine {
   }
 
   async sendPreview(peer, tries = 0) {
+    if (this.nativeCapture) return;
     const image = await this.capturePreview().catch(() => null);
     // Right after going live the capture may not have a frame yet: try again shortly, or the
     // card would stay empty until the next round (5 min).
@@ -1863,7 +1882,19 @@ export class P2PEngine {
 
   async startScreenShare() {
     if (this.localStream) return this.localStream;
-    const stream = await this.captureDisplay();
+    const bridge = window.kscreenDesktop?.nativeVideo;
+    const room = this.activeRoomId;
+    let stream;
+    if (bridge && room && !this.isSfu?.() && this.nativeCaptureEnabled) {
+      try {
+        stream = await this.captureNativeDisplay(bridge, room);
+      } catch (err) {
+        if (err.name === 'NotAllowedError') throw err;
+        this.log(`Captura nativa: ${err.message}. Abrindo a captura padrão.`, 'warn');
+      }
+      if (room !== this.activeRoomId) throw new DOMException('A sala mudou.', 'AbortError');
+    }
+    stream ??= await this.captureDisplay();
     // A new share always starts with its audio on.
     this.shareAudioEnabled = true;
     this.goLive(stream);
@@ -1871,11 +1902,85 @@ export class P2PEngine {
     return stream;
   }
 
+  async captureNativeDisplay(bridge, room) {
+    if (typeof RTCRtpScriptTransform !== 'function') throw new Error('RTCRtpScriptTransform indisponível');
+    const capture = new NativeCapture(bridge, {
+      onError: (err) => queueMicrotask(() => {
+        if (this.nativeCapture === capture) this.fallbackNativeCapture(err);
+      }),
+      onKeyframe: (ms) => this.log(`Captura nativa: IDR recebido em ${ms.toFixed(1)} ms.`),
+      maxBitrate: () => this.getTargetBitrate()
+    });
+    try {
+      for (const peer of this.peers.values()) {
+        if (!capture.codecCompatible(peer.transceivers?.video?.sender)) {
+          throw new Error(`codec de "${peer.name}" incompatível com H.264 High`);
+        }
+      }
+      const settings = await capture.start({ ...this.shareSettings, bitrate: this.getTargetBitrate() });
+      if (!settings) throw new DOMException('Seleção cancelada.', 'NotAllowedError');
+      if (this.activeRoomId !== room || this.isSfu?.()) throw new Error('a sala saiu do modo P2P');
+      this.shareSettings = validShareSettings({ ...this.shareSettings, ...settings });
+      this.onShareSettingsChange(this.shareSettings);
+      this.captureHidden = false;
+      if (settings.audio) await this.attachDesktopSystemAudio(capture.stream);
+      if (this.activeRoomId !== room || this.isSfu?.()) {
+        this.stopDesktopSystemAudio();
+        throw new Error('a sala saiu do modo P2P');
+      }
+      this.nativeCapture = capture;
+      this.log(`Captura nativa AMF: ${capture.width}×${capture.height} a ${settings.fps} FPS.`, 'success');
+      return capture.stream;
+    } catch (err) {
+      capture.close();
+      throw err;
+    }
+  }
+
+  async fallbackNativeCapture(err) {
+    const capture = this.nativeCapture;
+    if (!capture) return;
+    if (capture.closed) {
+      if (this.isSfu?.()) this.stopScreenShare();
+      return;
+    }
+    const room = this.activeRoomId;
+    this.log(`Captura nativa: ${err.message}. Abrindo a captura padrão.`, 'warn');
+    if (room && !this.isSfu?.()) {
+      const old = this.localStream;
+      capture.close();
+      for (const peer of this.peers.values()) this.attachLocalTracks(peer);
+      try {
+        await this.switchScreenShare();
+      } catch (captureErr) {
+        if (this.localStream === old) this.stopScreenShare();
+        this.log(`Captura padrão: ${captureErr.message}`, 'warn');
+      }
+      return;
+    }
+    this.stopScreenShare();
+    if (!room) return;
+    try {
+      const stream = await this.captureDisplay();
+      if (this.activeRoomId === room && !this.localStream) this.goLive(stream);
+      else stream.getTracks().forEach(track => track.stop());
+    } catch (captureErr) {
+      this.log(`Captura padrão: ${captureErr.message}`, 'warn');
+    }
+  }
+
   // "Alterar a transmissão": pick another window/screen without ending the live.
   async switchScreenShare() {
     if (!this.localStream) return this.startScreenShare();
     const old = this.localStream;
+    const native = this.nativeCapture;
     const stream = await this.captureDisplay({ beforeAudio: () => this.stopDesktopSystemAudio() });
+    if (native && this.localStream !== old) {
+      stream.getTracks().forEach(track => track.stop());
+      return this.localStream;
+    }
+    this.nativeCapture?.close();
+    this.nativeCapture = null;
     for (const track of old.getTracks()) {
       track.onended = null;
       track.stop();
@@ -1908,7 +2013,7 @@ export class P2PEngine {
       if (peer.status === 'connected') this.applyVideoEncoding(peer);
     }
     this.broadcast({ type: 'screen_status', streaming: true, hasAudio: stream.getAudioTracks().length > 0 });
-    this.startPreviews();
+    if (!this.nativeCapture) this.startPreviews();
     this.onLocalStream(stream);
     this.notifyPeersUpdate();
   }
@@ -1982,6 +2087,8 @@ export class P2PEngine {
     const stream = this.localStream;
     if (!stream) return;
     this.localStream = null;
+    this.nativeCapture?.close();
+    this.nativeCapture = null;
     this.capturePaused = false;
     window.kscreenDesktop?.share?.ended?.();
     this.stopDesktopSystemAudio();

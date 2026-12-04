@@ -360,6 +360,7 @@ export class KScreenEngine extends P2PEngine {
   // Only after a server restart with a different configuration: drop everything and use the
   // room's new mode.
   switchMode(mode) {
+    if (mode === 'sfu' && this.nativeCapture) this.fallbackNativeCapture(new Error('a sala saiu do modo P2P'));
     this.log(`A sala mudou para ${mode === 'sfu' ? 'o servidor de mídia (SFU)' : 'P2P direto'}. Reconectando...`, 'warn');
     this.sfuEndAllHandoffs();
     this.p2pTestStopAll();
@@ -988,6 +989,7 @@ export class KScreenEngine extends P2PEngine {
       try { mesh.dc?.close(); } catch { /* already closed */ }
       try { mesh.fileDc?.close(); } catch { /* already closed */ }
       try { mesh.pc.close(); } catch { /* already closed */ }
+      mesh.nativeVideo?.worker?.terminate();
     }, 1000);
     if (this.peers.get(id) !== peer) return;
     // Whatever still plays from the P2P connection ends with it.
