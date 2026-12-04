@@ -4,6 +4,7 @@ import { readFileSync } from 'node:fs';
 import { runInNewContext } from 'node:vm';
 import { NativeCapture, nativeSimulcastLayers } from '../src/native-capture.js';
 import { avcCodec } from '../src/native-preview.js';
+import { KScreenEngine } from '../src/sfu-engine.js';
 
 function message(type, { layer = 0, flag = 0, width = 0, height = 0, body = [] } = {}) {
   const bytes = Buffer.alloc(20 + body.length);
@@ -148,4 +149,42 @@ test('the transform keeps keyframes and access units isolated by simulcast SSRC'
   assert.equal(commands.length, 1);
   assert.equal(commands[0].type, 'carrier-keyframe');
   assert.equal(commands[0].layer, 1);
+});
+
+
+test('LiveKit publication timeout retries with a fresh native carrier and one layer', async () => {
+  const attempts = [];
+  const stopped = [];
+  const capture = {
+    createSfuTrack: layers => ({ layers }),
+    stopSfuTrack: track => stopped.push(track),
+    simulcastSupported: true,
+    encoder: 'amf',
+    width: 3440,
+    height: 1440
+  };
+  const room = {
+    state: 'connected',
+    localParticipant: {
+      async publishTrack(track) {
+        attempts.push(track);
+        if (attempts.length === 1) {
+          throw Object.assign(new Error('publication of local track timed out, no response from server'), { reason: 5 });
+        }
+      }
+    }
+  };
+  const engine = Object.assign(Object.create(KScreenEngine.prototype), {
+    nativeCapture: capture,
+    sfu: { room, lk: { Track: { Source: { ScreenShare: 'screen_share' } }, ConnectionErrorReason: { Timeout: 5 } } },
+    sfuNativeTrack: track => track,
+    sfuPublishOptions: () => ({}),
+    fallbackNativeCapture: error => assert.fail(error.message),
+    log() {}
+  });
+  assert.equal(await engine.sfuPublishNative(room, capture, [[860, 360], [1280, 534]]), true);
+  assert.deepEqual(attempts.map(track => track.layers), [2, 0]);
+  assert.notEqual(attempts[0], attempts[1]);
+  assert.deepEqual(stopped, [attempts[0]]);
+  assert.deepEqual(engine.sfuNativeLayers(capture), []);
 });

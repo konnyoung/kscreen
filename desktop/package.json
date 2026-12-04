@@ -16,6 +16,7 @@
     "build:audio": "node scripts/build-audio.js",
     "build:capture": "cargo build --release --manifest-path native/kscreen-capture/Cargo.toml",
     "dist": "npm run build:audio && npm run build:capture && electron-builder --win",
+    "dist:sfu-test": "npm --prefix .. run build && npm run build:audio && npm run build:capture && electron-builder --win --dir --config.directories.output=release/sfu-test && node scripts/copy-test-frontend.js",
     "dist:dir": "npm run build:audio && npm run build:capture && electron-builder --win --dir",
     "dist:linux": "electron-builder --linux AppImage flatpak",
     "dist:linux:docker": "node scripts/dist-linux-docker.js"

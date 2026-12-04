@@ -13,6 +13,7 @@ const { app, BrowserWindow, WebContentsView, desktopCapturer, ipcMain, nativeThe
 const fs = require('node:fs');
 const path = require('node:path');
 const platform = require('./platform');
+const { loadTestFrontend } = require('./test-frontend');
 // System language (Portuguese or English) for the few texts made here; pages translate themselves.
 const i18n = require('./i18n');
 const { tr } = i18n;
@@ -20,6 +21,8 @@ const { tr } = i18n;
 const DEFAULT_SERVER = 'https://screen.kennyy.com.br';
 const PROTOCOL = 'kscreen';
 const DEV = process.argv.includes('--dev') || !app.isPackaged && process.env.KSCREEN_DEV === '1';
+const testFrontendDir = path.join(process.resourcesPath, 'test-frontend');
+const hasTestFrontend = app.isPackaged && fs.existsSync(path.join(testFrontendDir, 'index.html'));
 const NATIVE_CAPTURE = platform.capture.native;
 const FORCE_NATIVE_CAPTURE = process.argv.includes('--native-capture');
 const NATIVE_SOFTWARE = process.argv.includes('--software');
@@ -1118,8 +1121,8 @@ if (!app.requestSingleInstanceLock()) {
     if (room) openRoom(room);
   });
 
-  // Only the installed app owns kscreen:// links (a dev run must not hijack them).
-  if (app.isPackaged) app.setAsDefaultProtocolClient(PROTOCOL);
+  // Test and development runs leave the normal app's deep links alone.
+  if (app.isPackaged && !hasTestFrontend) app.setAsDefaultProtocolClient(PROTOCOL);
 
   app.whenReady().then(async () => {
     if (await tuneHybridGpu()) {
@@ -1132,6 +1135,7 @@ if (!app.requestSingleInstanceLock()) {
     Menu.setApplicationMenu(null);
     if (process.platform === 'win32') app.setAppUserModelId('br.com.kennyy.kscreen');
     configureSession(session.defaultSession);
+    if (hasTestFrontend) loadTestFrontend(session.defaultSession, SERVER_ORIGIN, testFrontendDir);
     createMainWindow();
     app.on('activate', () => {
       if (!BrowserWindow.getAllWindows().length) createMainWindow();

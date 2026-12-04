@@ -101,11 +101,16 @@ export class NativeCapture {
     return { canvas, context, stream, track: stream.getVideoTracks()[0] };
   }
 
-  sfuTrack(layers) {
-    if (!layers) return this.track;
+  createSfuTrack(layers) {
+    this.stopSfuTrack();
     // libwebrtc caps the layer count using the input resolution.
-    this.simulcastCarrier ||= this.createCarrier(960, 540);
-    return this.simulcastCarrier.track;
+    this.sfuCarrier = layers ? this.createCarrier(960, 540) : this.createCarrier(64, 36);
+    return this.sfuCarrier.track;
+  }
+
+  stopSfuTrack(track = this.sfuCarrier?.track) {
+    if (this.sfuCarrier?.track === track) this.sfuCarrier = null;
+    track?.stop();
   }
 
   async start(settings) {
@@ -314,7 +319,7 @@ export class NativeCapture {
     // Queue the access unit first, then ask Chromium to capture this paint.
     this.carrierColor = (this.carrierColor + 1) & 255;
     this.paintCarrier(this.carrier);
-    if (this.layerCount) this.paintCarrier(this.simulcastCarrier);
+    if (this.sfuCarrier) this.paintCarrier(this.sfuCarrier);
   }
 
   paintCarrier({ canvas, context, track }) {
@@ -497,7 +502,7 @@ export class NativeCapture {
     clearInterval(this.statsTimer);
     for (const peer of this.senders.keys()) this.detach(peer);
     this.track.stop();
-    this.simulcastCarrier?.track.stop();
+    this.stopSfuTrack();
     this.bridge.stop();
   }
 }

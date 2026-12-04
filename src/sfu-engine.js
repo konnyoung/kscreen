@@ -652,7 +652,9 @@ export class KScreenEngine extends P2PEngine {
     room.localParticipant.on(lk.ParticipantEvent.LocalSenderCreated, (sender, track) => {
       const capture = this.nativeCapture;
       if (!mine() || !capture || track.nativeCapture !== capture) return;
-      this.sfuDetachNative();
+      const native = this.sfu.native;
+      if (native?.track !== track.mediaStreamTrack) return;
+      this.sfuDetachNativeSender(native);
       const video = room.engine?.pcManager?.publisher?.getTransceivers().find(t => t.sender === sender);
       try {
         if (!video) throw new Error('transceiver do LiveKit indisponível');
@@ -666,7 +668,7 @@ export class KScreenEngine extends P2PEngine {
       }
       const peer = { name: 'LiveKit', transceivers: { video: { sender } } };
       prepareNativeSender(peer);
-      this.sfu.native = { capture, peer };
+      native.peer = peer;
       capture.attach(peer, true, track.nativeLayerCount);
     });
     room
@@ -747,8 +749,15 @@ export class KScreenEngine extends P2PEngine {
     const native = this.sfu?.native;
     if (!native) return;
     this.sfu.native = null;
+    this.sfuDetachNativeSender(native);
+    native.capture.stopSfuTrack(native.track);
+  }
+
+  sfuDetachNativeSender(native) {
+    if (!native.peer) return;
     native.capture.detach(native.peer);
     native.peer.nativeVideo?.worker?.terminate();
+    native.peer = null;
   }
 
   sfuPublishData(peerId, topic, frame) {
@@ -1078,7 +1087,7 @@ export class KScreenEngine extends P2PEngine {
     const local = room.localParticipant;
     const capture = this.nativeCapture;
     const layers = this.sfuNativeLayers(capture);
-    const screen = capture?.sfuTrack(layers.length) || this.localStream?.getVideoTracks()[0] || null;
+    const screen = this.localStream?.getVideoTracks()[0] || null;
     const wanted = [
       [S.Microphone, this.micStream?.getAudioTracks()[0] || null],
       [S.Camera, this.cameraStream?.getVideoTracks()[0] || null],
@@ -1090,8 +1099,11 @@ export class KScreenEngine extends P2PEngine {
       const publication = local.getTrackPublication(source);
       const current = publication?.track?.mediaStreamTrack || null;
       const nativeScreen = source === S.ScreenShare && capture;
-      const layerChange = nativeScreen && publication?.track?.nativeLayerCount !== layers.length;
-      const stale = !!publication && (current !== track || layerChange || this.sfuRepublish.has(source));
+      const changed = nativeScreen
+        ? !track || current !== this.sfu.native?.track || publication?.track?.nativeCapture !== capture
+          || publication?.track?.nativeLayerCount !== layers.length
+        : current !== track;
+      const stale = !!publication && (changed || this.sfuRepublish.has(source));
       if (stale) {
         await local.unpublishTrack(publication.track, false);
         if (this.sfu?.room !== room) return;
@@ -1099,14 +1111,10 @@ export class KScreenEngine extends P2PEngine {
       }
       this.sfuRepublish.delete(source);
       if (track && track.readyState === 'live' && (!publication || stale)) {
-        const localTrack = nativeScreen ? this.sfuNativeTrack(track, nativeScreen, layers.length) : track;
-        try {
-          await local.publishTrack(localTrack, this.sfuPublishOptions(source, track, nativeScreen, layers));
-        } catch (err) {
-          if (!nativeScreen || this.nativeCapture !== capture || this.sfu?.room !== room || room.state !== 'connected') throw err;
-          this.sfuDetachNative();
-          await this.fallbackNativeCapture(err);
-          return;
+        if (nativeScreen) {
+          if (this.nativeCapture !== capture || !await this.sfuPublishNative(room, capture, layers)) return;
+        } else {
+          await local.publishTrack(track, this.sfuPublishOptions(source, track));
         }
       }
     }
@@ -1120,8 +1128,41 @@ export class KScreenEngine extends P2PEngine {
     }
   }
 
+  async sfuPublishNative(room, capture, layers) {
+    const source = this.sfu.lk.Track.Source.ScreenShare;
+    const alive = () => this.nativeCapture === capture && !capture.closed
+      && this.sfu?.room === room && room.state === 'connected';
+    for (;;) {
+      if (!alive()) return false;
+      // LiveKit queues an AddTrack using a CID it still knows. A fresh carrier
+      // gives every publication a new CID, even when the capture did not change.
+      const track = capture.createSfuTrack(layers.length);
+      const native = { capture, track, peer: null };
+      this.sfu.native = native;
+      try {
+        const wrapped = this.sfuNativeTrack(track, capture, layers.length);
+        await room.localParticipant.publishTrack(wrapped, this.sfuPublishOptions(source, track, capture, layers));
+        return alive();
+      } catch (err) {
+        if (this.sfu?.native === native) this.sfuDetachNative();
+        if (!alive()) return false;
+        if (layers.length && err.reason === this.sfu.lk.ConnectionErrorReason?.Timeout
+          && /publication of local track timed out/i.test(err.message)) {
+          this.log('O LiveKit não confirmou a publicação nativa. Tentando em camada única.', 'warn');
+          this.sfu.nativeSingleLayerCapture = capture;
+          layers = [];
+          continue;
+        }
+        await this.fallbackNativeCapture(err);
+        return false;
+      }
+    }
+  }
+
   sfuNativeLayers(capture) {
-    return capture?.simulcastSupported && isNativeHardwareEncoder(capture.encoder) ? nativeSimulcastLayers(capture.width, capture.height) : [];
+    if (!capture?.simulcastSupported || this.sfu?.nativeSingleLayerCapture === capture
+      || !isNativeHardwareEncoder(capture.encoder)) return [];
+    return nativeSimulcastLayers(capture.width, capture.height);
   }
 
   nativeCaptureSizeChanged(capture) {
