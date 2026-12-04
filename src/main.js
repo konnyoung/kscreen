@@ -5274,6 +5274,7 @@ const settings = initSettings({
     nativeEncoder: () => {
       const capture = engine.nativeCapture;
       if (!capture || capture.closed) return '';
+      if (capture.encoder === 'nvenc') return 'NVIDIA';
       return capture.encoder === 'amf' ? 'AMD' : capture.encoder === 'software' ? 'Processador' : '';
     },
     setNative: async (enabled) => {

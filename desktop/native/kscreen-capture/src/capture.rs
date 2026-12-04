@@ -49,7 +49,7 @@ pub struct Capture {
     session: GraphicsCaptureSession,
     pool: Direct3D11CaptureFramePool,
     pub device: ID3D11Device,
-    pub amd: bool,
+    pub vendor_id: u32,
     window: Option<HWND>,
     winrt_device: IDirect3DDevice,
     size: (u32, u32),
@@ -110,7 +110,7 @@ impl Capture {
             "Adaptador DXGI: {}",
             String::from_utf16_lossy(&adapter_desc.Description).trim_end_matches('\0')
         );
-        let amd = adapter_desc.VendorId == 0x1002;
+        let vendor_id = adapter_desc.VendorId;
         let adapter: IDXGIAdapter = adapter.cast()?;
         let mut device = None;
         unsafe {
@@ -167,7 +167,7 @@ impl Capture {
             session,
             pool,
             device,
-            amd,
+            vendor_id,
             window,
             winrt_device,
             size: (size.Width as u32, size.Height as u32),
@@ -352,7 +352,11 @@ impl Converter {
         }
     }
 
-    pub fn nv12(&self, frame: &Direct3D11CaptureFrame) -> Result<ID3D11Texture2D> {
+    pub fn nv12(
+        &self,
+        frame: &Direct3D11CaptureFrame,
+        reuse: Option<&ID3D11Texture2D>,
+    ) -> Result<ID3D11Texture2D> {
         let access: IDirect3DDxgiInterfaceAccess = frame.Surface()?.cast()?;
         let source: ID3D11Texture2D =
             unsafe { access.GetInterface().context("textura BGRA do WGC")? };
@@ -371,12 +375,17 @@ impl Converter {
             ..Default::default()
         };
         unsafe {
-            // One distinct texture per submission. The AMF surface retains it while encoding.
-            let mut texture = None;
-            self.device
-                .CreateTexture2D(&desc, None, Some(&mut texture))
-                .context("textura de saída NV12")?;
-            let texture = texture.unwrap();
+            let texture = if let Some(texture) = reuse {
+                texture.clone()
+            } else {
+                // AMF may retain the surface after submit. NVENC can reuse the texture
+                // because its synchronous output path has already unmapped it.
+                let mut texture = None;
+                self.device
+                    .CreateTexture2D(&desc, None, Some(&mut texture))
+                    .context("textura de saída NV12")?;
+                texture.unwrap()
+            };
             let mut input = None;
             let mut output = None;
             self.video

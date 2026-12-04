@@ -3,6 +3,7 @@
 mod amf;
 mod capture;
 mod mf;
+mod nvenc;
 
 use std::{
     env,
@@ -24,6 +25,12 @@ use windows::Win32::{
 
 const DEFAULT_FPS: u32 = 60;
 const DEFAULT_BITRATE: u32 = 12_000_000;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Profile {
+    High,
+    ConstrainedBaseline,
+}
 
 #[derive(Clone, Copy, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -132,17 +139,11 @@ fn nal_types(bytes: &[u8]) -> u32 {
 }
 
 impl Output<'_> {
-    fn encoder(
-        &mut self,
-        layer: usize,
-        encoder: &str,
-        profile: amf::Profile,
-        pts: i64,
-    ) -> Result<()> {
+    fn encoder(&mut self, layer: usize, encoder: &str, profile: Profile, pts: i64) -> Result<()> {
         if self.stream {
             let avc_profile = match profile {
-                amf::Profile::High => "high",
-                amf::Profile::ConstrainedBaseline => "constrained-baseline",
+                Profile::High => "high",
+                Profile::ConstrainedBaseline => "constrained-baseline",
             };
             let body = serde_json::to_vec(
                 &serde_json::json!({ "encoder": encoder, "avcProfile": avc_profile }),
@@ -198,34 +199,93 @@ impl Output<'_> {
     }
 }
 
+enum Hardware {
+    Nvenc(nvenc::Runtime),
+    Amf(amf::Runtime),
+}
+
+impl Hardware {
+    fn open(capture: &Capture, software: bool) -> Option<Self> {
+        if software {
+            return None;
+        }
+        // The encoding device must own the texture written by the video processor.
+        let (name, result) = match capture.vendor_id {
+            0x10de => (
+                "NVENC",
+                nvenc::Runtime::new(&capture.device).map(Self::Nvenc),
+            ),
+            0x1002 => ("AMF", amf::Runtime::new(&capture.device).map(Self::Amf)),
+            _ => return None,
+        };
+        match result {
+            Ok(runtime) => Some(runtime),
+            Err(err) => {
+                eprintln!("{name} indisponível, tentando Media Foundation: {err:#}");
+                None
+            }
+        }
+    }
+
+    fn encoder(
+        &self,
+        size: (u32, u32),
+        fps: u32,
+        bitrate: u32,
+        level: u32,
+        profile: Profile,
+    ) -> Result<Encoder<'_>> {
+        match self {
+            Self::Nvenc(runtime) => Ok(Encoder::Nvenc(Box::new(
+                runtime
+                    .encoder(size, fps, bitrate, level, profile)
+                    .context("NVENC")?,
+            ))),
+            Self::Amf(runtime) => Ok(Encoder::Amf(
+                runtime
+                    .encoder(size.0, size.1, fps, bitrate, level, profile)
+                    .context("AMF")?,
+            )),
+        }
+    }
+}
+
 enum Encoder<'a> {
+    Nvenc(Box<nvenc::Encoder<'a>>),
     Amf(amf::Encoder<'a>),
     Software(mf::Encoder),
 }
 
 impl<'a> Encoder<'a> {
     fn new(
-        amf: Option<&'a amf::Runtime>,
+        hardware: Option<&'a Hardware>,
         device: &ID3D11Device,
-        (width, height): (u32, u32),
+        size: (u32, u32),
         fps: u32,
         bitrate: u32,
-        profile: amf::Profile,
+        profile: Profile,
     ) -> Result<Self> {
-        if let Some(runtime) = amf {
-            match runtime.encoder(width, height, fps, bitrate, 52, profile) {
-                Ok(encoder) => return Ok(Self::Amf(encoder)),
-                Err(err) => eprintln!("AMF recusou o formato, tentando Media Foundation: {err:#}"),
+        if let Some(hardware) = hardware {
+            match hardware.encoder(size, fps, bitrate, 52, profile) {
+                Ok(encoder) => return Ok(encoder),
+                Err(err) if profile == Profile::ConstrainedBaseline => return Err(err),
+                Err(err) => eprintln!(
+                    "Encoder de placa recusou o formato, tentando Media Foundation: {err:#}"
+                ),
             }
         }
-        ensure!(profile == amf::Profile::High, "Simulcast requer AMF");
+        ensure!(
+            profile == Profile::High,
+            "Simulcast requer encoder de placa"
+        );
         Ok(Self::Software(
-            mf::Encoder::new(device, (width, height), fps, bitrate).context("Media Foundation")?,
+            mf::Encoder::new(device, size, fps, bitrate).context("Media Foundation")?,
         ))
     }
 
     fn id(&self) -> &'static str {
         match self {
+            Self::Nvenc(_) => "nvenc",
             Self::Amf(_) => "amf",
             Self::Software(_) => "software",
         }
@@ -233,34 +293,46 @@ impl<'a> Encoder<'a> {
 
     fn name(&self) -> &'static str {
         match self {
+            Self::Nvenc(_) => "NVENC",
             Self::Amf(_) => "AMF",
             Self::Software(_) => "Media Foundation (CPU)",
         }
     }
 
-    fn set_bitrate(&self, bitrate: u32) -> Result<()> {
+    fn reusable_texture(&self) -> Option<&ID3D11Texture2D> {
         match self {
+            Self::Nvenc(encoder) => encoder.texture(),
+            Self::Amf(_) | Self::Software(_) => None,
+        }
+    }
+
+    fn set_bitrate(&mut self, bitrate: u32) -> Result<()> {
+        match self {
+            Self::Nvenc(encoder) => encoder.set_bitrate(bitrate),
             Self::Amf(encoder) => encoder.set_bitrate(bitrate),
             Self::Software(encoder) => encoder.set_bitrate(bitrate),
         }
     }
 
-    fn submit(&self, texture: &ID3D11Texture2D, pts: i64, idr: bool) -> Result<bool> {
+    fn submit(&mut self, texture: &ID3D11Texture2D, pts: i64, idr: bool) -> Result<bool> {
         match self {
+            Self::Nvenc(encoder) => encoder.submit(texture, pts, idr),
             Self::Amf(encoder) => encoder.submit(texture, pts, idr),
             Self::Software(encoder) => encoder.submit(texture, pts, idr),
         }
     }
 
-    fn drain(&self) -> Result<()> {
+    fn drain(&mut self) -> Result<()> {
         match self {
+            Self::Nvenc(encoder) => encoder.drain(),
             Self::Amf(encoder) => encoder.drain(),
             Self::Software(encoder) => encoder.drain(),
         }
     }
 
-    fn output(&self, write: impl FnMut(i64, &[u8]) -> Result<()>) -> Result<bool> {
+    fn output(&mut self, write: impl FnMut(i64, &[u8]) -> Result<()>) -> Result<bool> {
         match self {
+            Self::Nvenc(encoder) => encoder.output(write),
             Self::Amf(encoder) => encoder.output(write),
             Self::Software(encoder) => encoder.output(write),
         }
@@ -271,7 +343,7 @@ struct Pipeline<'a> {
     input: (u32, u32),
     size: (u32, u32),
     target_height: u32,
-    profile: amf::Profile,
+    profile: Profile,
     fps: u32,
     bitrate: u32,
     converter: Converter,
@@ -333,17 +405,7 @@ fn record(
     output: &mut Output<'_>,
 ) -> Result<()> {
     let mut capture = Capture::new(source).context("WGC")?;
-    let amf = if capture.amd && !software {
-        match amf::Runtime::new(&capture.device) {
-            Ok(runtime) => Some(runtime),
-            Err(err) => {
-                eprintln!("AMF indisponível, tentando Media Foundation: {err:#}");
-                None
-            }
-        }
-    } else {
-        None
-    };
+    let hardware = Hardware::open(&capture, software);
     let mut pipeline: Option<Pipeline<'_>> = None;
     let mut layer_count = 0;
     let mut layers: [LowerLayer<'_>; SIMULCAST_LAYERS] = std::array::from_fn(|_| LowerLayer {
@@ -421,13 +483,13 @@ fn record(
             break;
         }
         // Deliver the lower access units before the original triggers the canvas paint.
-        for (index, layer) in layers[..layer_count].iter().enumerate() {
-            if let Some(p) = &layer.pipeline {
+        for (index, layer) in layers[..layer_count].iter_mut().enumerate() {
+            if let Some(p) = &mut layer.pipeline {
                 p.encoder
                     .output(|pts, bytes| output.write(index + 1, pts, p.size, bytes))?;
             }
         }
-        if let Some(p) = &pipeline {
+        if let Some(p) = &mut pipeline {
             p.encoder
                 .output(|pts, bytes| output.write(0, pts, p.size, bytes))?;
         }
@@ -471,9 +533,9 @@ fn record(
                 let settled = !capture.is_window()
                     || now.duration_since(size_changed_at) >= Duration::from_millis(500);
                 let profile = if layer_count > 0 {
-                    amf::Profile::ConstrainedBaseline
+                    Profile::ConstrainedBaseline
                 } else {
-                    amf::Profile::High
+                    Profile::High
                 };
                 if pipeline.as_ref().is_none_or(|p| {
                     p.profile != profile
@@ -486,7 +548,7 @@ fn record(
                     let converter = Converter::new(&capture.device, source, size, settings.fps)
                         .context("VideoProcessor")?;
                     let encoder = Encoder::new(
-                        amf.as_ref(),
+                        hardware.as_ref(),
                         &capture.device,
                         size,
                         settings.fps,
@@ -555,16 +617,21 @@ fn record(
                         .is_none_or(|p| p.size != size || p.fps != lower_fps)
                     {
                         layer.clear();
-                        let runtime = amf.as_ref().context("Simulcast requer AMF")?;
+                        let runtime = hardware
+                            .as_ref()
+                            .context("Simulcast requer encoder de placa")?;
                         let converter = Converter::new(&capture.device, source, size, lower_fps)
                             .with_context(|| format!("VideoProcessor da camada {number}"))?;
                         let encoder = runtime
-                            .encoder(size.0, size.1, lower_fps, bitrate, 31, profile)
-                            .with_context(|| format!("AMF da camada {number}"))?;
+                            .encoder(size, lower_fps, bitrate, 31, profile)
+                            .with_context(|| format!("encoder da camada {number}"))?;
                         eprintln!(
-                            "WGC + AMF camada {number}: {}×{} a {lower_fps} fps (nível 3.1)",
-                            size.0, size.1
+                            "WGC + {} camada {number}: {}×{} a {lower_fps} fps (nível 3.1)",
+                            encoder.name(),
+                            size.0,
+                            size.1
                         );
+                        output.encoder(number, encoder.id(), profile, pts)?;
                         layer.pipeline = Some(Pipeline {
                             input: source,
                             size,
@@ -573,9 +640,8 @@ fn record(
                             fps: lower_fps,
                             bitrate,
                             converter,
-                            encoder: Encoder::Amf(encoder),
+                            encoder,
                         });
-                        output.encoder(number, "amf", profile, pts)?;
                     }
                     let p = layer.pipeline.as_mut().unwrap();
                     if p.input != source {
@@ -589,13 +655,16 @@ fn record(
                     }
                     let texture = p
                         .converter
-                        .nv12(frame)
+                        .nv12(frame, p.encoder.reusable_texture())
                         .with_context(|| format!("BGRA → NV12 da camada {number}"))?;
                     if p.encoder.submit(&texture, pts, layer.needs_idr)? {
                         layer.needs_idr = false;
                     }
                 }
-                let texture = p.converter.nv12(frame).context("BGRA → NV12")?;
+                let texture = p
+                    .converter
+                    .nv12(frame, p.encoder.reusable_texture())
+                    .context("BGRA → NV12")?;
                 if p.encoder.submit(&texture, pts, needs_idr)? {
                     needs_idr = false;
                     if let Some(requested) = requested_idr.take() {
@@ -622,7 +691,7 @@ fn record(
             thread::sleep(delay);
         }
     }
-    if let Some(p) = pipeline {
+    if let Some(mut p) = pipeline {
         p.encoder.drain()?;
         let until = Instant::now() + Duration::from_secs(1);
         while !p

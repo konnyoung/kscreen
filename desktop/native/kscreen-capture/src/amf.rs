@@ -10,6 +10,8 @@ use windows::{
     core::{GUID, Interface, s, w},
 };
 
+use crate::Profile;
+
 // x64 C ABI from the AMD AMF SDK (Factory.h, Context.h, Component.h, Buffer.h,
 // Variant.h). Unused vtable slots retain their exact SDK positions.
 type Raw = *mut c_void;
@@ -147,12 +149,6 @@ impl Drop for Library {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Profile {
-    High = 100,
-    ConstrainedBaseline = 256,
-}
-
 pub struct Runtime {
     context: Object,
     factory: Raw,
@@ -222,10 +218,16 @@ impl Runtime {
             runtime: self,
         };
         for (name, value) in [
-            ("Usage", 1),                // ultra low latency
-            ("Profile", profile as i64), // High
-            ("RateControlMethod", 1),    // CBR
-            ("QualityPreset", 1),        // speed
+            ("Usage", 1), // ultra low latency
+            (
+                "Profile",
+                match profile {
+                    Profile::High => 100,
+                    Profile::ConstrainedBaseline => 256,
+                },
+            ), // High
+            ("RateControlMethod", 1), // CBR
+            ("QualityPreset", 1), // speed
             ("BPicturesPattern", 0),
             ("IDRPeriod", 0), // IDRs are requested explicitly.
             ("ProfileLevel", i64::from(level)),

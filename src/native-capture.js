@@ -5,6 +5,10 @@ const MAX_ACCESS_UNIT = 16 * 1024 * 1024;
 const LAYER_BITRATES = [0, 1_000_000, 3_000_000];
 const SFU_START_BITRATE = 4_000_000;
 
+export function isNativeHardwareEncoder(encoder) {
+  return encoder === 'nvenc' || encoder === 'amf';
+}
+
 export function nativeSimulcastLayers(width, height) {
   const short = Math.min(width, height);
   const long = Math.max(width, height);
@@ -213,7 +217,7 @@ export class NativeCapture {
           throw new Error('cabeçalho de controle inválido do helper');
         }
         if (layer) {
-          if (JSON.parse(new TextDecoder().decode(data)).encoder !== 'amf') {
+          if (!isNativeHardwareEncoder(JSON.parse(new TextDecoder().decode(data)).encoder)) {
             throw new Error('camada do helper sem encoder de placa');
           }
           this.layerEncoders.add(layer);
@@ -301,7 +305,7 @@ export class NativeCapture {
   }
 
   checkEncoder() {
-    if (this.encoder && this.encoder !== 'amf' && !(this.encoder === 'software' && this.allowSoftware !== false)) {
+    if (this.encoder && !isNativeHardwareEncoder(this.encoder) && !(this.encoder === 'software' && this.allowSoftware !== false)) {
       throw new Error('helper sem encoder de placa');
     }
   }

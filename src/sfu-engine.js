@@ -13,7 +13,7 @@
 // work unchanged.
 
 import { P2PEngine, preferHardwareCodecs, SHARE_AUDIO_QUALITIES, ICE_SERVERS } from './webrtc.js';
-import { nativeSimulcastLayers, preferNativeSfuCodec, prepareNativeSender } from './native-capture.js';
+import { isNativeHardwareEncoder, nativeSimulcastLayers, preferNativeSfuCodec, prepareNativeSender } from './native-capture.js';
 
 // Direct P2P test (see p2pTestStart): a direct route connects in a few seconds; past this it failed.
 const P2P_TEST_TIMEOUT_MS = 12_000;
@@ -1121,7 +1121,7 @@ export class KScreenEngine extends P2PEngine {
   }
 
   sfuNativeLayers(capture) {
-    return capture?.simulcastSupported && capture.encoder === 'amf' ? nativeSimulcastLayers(capture.width, capture.height) : [];
+    return capture?.simulcastSupported && isNativeHardwareEncoder(capture.encoder) ? nativeSimulcastLayers(capture.width, capture.height) : [];
   }
 
   nativeCaptureSizeChanged(capture) {

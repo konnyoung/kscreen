@@ -63,6 +63,16 @@ test('native capture permits Media Foundation software only in the test mode', (
   assert.equal(capture.encoder, 'software');
 });
 
+test('NVENC is accepted for the original stream and the SFU layers', () => {
+  const capture = reader();
+  const encoder = layer => message(3, { layer, body: Buffer.from('{"encoder":"nvenc"}') });
+  capture.read(encoder(0));
+  capture.read(encoder(1));
+  capture.read(encoder(2));
+  assert.equal(capture.encoder, 'nvenc');
+  assert.deepEqual([...capture.layerEncoders], [1, 2]);
+});
+
 test('a source change discards an incomplete access unit from the previous helper', () => {
   const capture = reader({ encoder: 'amf' });
   const old = message(1, { width: 640, height: 480, body: [0, 0, 1, 1] });
