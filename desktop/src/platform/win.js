@@ -57,6 +57,17 @@ module.exports = {
     systemPicker: false,
     native: {
       supported: () => existsSync(capturePath()),
+      // Capture devices Media Foundation opens natively: [{ id, name }].
+      listDevices: () => new Promise((resolve) => {
+        execFile(capturePath(), ['--list-devices'], { timeout: 8000, windowsHide: true }, (err, stdout) => {
+          try {
+            const list = err ? [] : JSON.parse(String(stdout));
+            resolve(Array.isArray(list) ? list.filter(d => typeof d?.id === 'string' && typeof d?.name === 'string') : []);
+          } catch {
+            resolve([]);
+          }
+        });
+      }),
       start(settings, { software = false } = {}) {
         const child = spawn(capturePath(), software ? ['--software'] : [], { windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
         child.stdin.on('error', () => {});

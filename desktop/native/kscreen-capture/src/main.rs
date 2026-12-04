@@ -5,12 +5,15 @@
 // The Linux helper is single-layer: parts of the shared protocol only serve Windows.
 #![cfg_attr(not(windows), allow(dead_code))]
 
+mod modes;
 mod protocol;
 
 #[cfg(windows)]
 mod amf;
 #[cfg(windows)]
 mod capture;
+#[cfg(windows)]
+mod device;
 #[cfg(windows)]
 mod mf;
 #[cfg(windows)]

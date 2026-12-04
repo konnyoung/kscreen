@@ -192,6 +192,8 @@ export class NativeCapture {
     });
     if (result.cancelled) return null;
     if (result.error) throw new Error(result.error);
+    // A camera only the browser can open: no helper was started.
+    if (result.camera) return result;
     this.allowSoftware = result.allowSoftware === true;
     this.simulcastSupported = result.simulcast === true;
     this.checkEncoder();
@@ -215,6 +217,7 @@ export class NativeCapture {
       const result = await this.bridge.switchSource({ ...settings, profile: this.profile });
       if (result.cancelled) return null;
       if (result.error) throw new Error(result.error);
+      if (result.camera) return result;
       const timer = setTimeout(() => {
         const err = new Error('helper sem quadros após trocar a fonte');
         reject(err);

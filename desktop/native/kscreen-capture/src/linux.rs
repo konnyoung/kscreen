@@ -1,5 +1,6 @@
 // Linux: the screen or window comes from xdg-desktop-portal (the system's own picker) as a
-// PipeWire stream, and GStreamer scales and encodes it on the GPU:
+// PipeWire stream, or a capture device (webcam, capture card, v4l2loopback) straight from V4L2,
+// and GStreamer scales and encodes it on the GPU:
 //   NVIDIA:      cudaupload ! cudaconvertscale ! nvh264enc   (NVENC)
 //   AMD / Intel: vapostproc ! vah264enc / vah264lpenc        (VA-API, GStreamer >= 1.22)
 //                vaapipostproc ! vaapih264enc                (older gstreamer-vaapi)
@@ -44,10 +45,11 @@ impl std::error::Error for Cancelled {}
 
 pub(crate) const CANCELLED_EXIT: i32 = 3;
 
-// Where the frames come from: the portal, or a moving test pattern (--test-source) to check
-// the encoders and the protocol without a desktop session.
+// Where the frames come from: the portal, a capture device, or a moving test pattern
+// (--test-source) to check the encoders and the protocol without a desktop session.
 enum Source {
     Portal(Portal),
+    Device(Device),
     Test,
 }
 
@@ -55,6 +57,7 @@ impl Source {
     fn description(&self) -> String {
         match self {
             Self::Portal(portal) => portal.source(),
+            Self::Device(device) => device.source(),
             Self::Test => {
                 "videotestsrc name=src is-live=true pattern=ball ! video/x-raw,width=1920,height=1080,framerate=60/1"
                     .into()
@@ -65,6 +68,7 @@ impl Source {
     fn size(&self) -> Option<(u32, u32)> {
         match self {
             Self::Portal(portal) => portal.size,
+            Self::Device(device) => Some(device.size),
             Self::Test => Some((1920, 1080)),
         }
     }
@@ -171,6 +175,175 @@ impl Portal {
             size,
             _session: end_tx,
         })
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Capture devices
+// ---------------------------------------------------------------------------------------------
+
+#[derive(serde::Serialize)]
+struct DeviceInfo {
+    // The V4L2 node, /dev/videoN.
+    id: String,
+    name: String,
+}
+
+// A V4L2 node path, the only thing the page can name: it goes into a pipeline description.
+fn valid_device_path(path: &str) -> bool {
+    path.strip_prefix("/dev/video")
+        .is_some_and(|n| !n.is_empty() && n.len() <= 4 && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn v4l2_devices() -> Vec<(String, gst::Device)> {
+    let Some(provider) = gst::DeviceProviderFactory::by_name("v4l2deviceprovider") else {
+        return Vec::new();
+    };
+    let mut seen = std::collections::HashSet::new();
+    provider
+        .devices()
+        .into_iter()
+        .filter_map(|device| {
+            let properties = device.properties()?;
+            let path = properties
+                .get::<String>("device.path")
+                .or_else(|_| properties.get::<String>("api.v4l2.path"))
+                .ok()?;
+            (valid_device_path(&path) && seen.insert(path.clone())).then_some((path, device))
+        })
+        .collect()
+}
+
+fn list_devices() -> Vec<DeviceInfo> {
+    v4l2_devices()
+        .into_iter()
+        .filter(|(_, device)| device.caps().is_some_and(|caps| !modes_of(&caps).is_empty()))
+        .map(|(id, device)| DeviceInfo {
+            id,
+            name: device.display_name().to_string(),
+        })
+        .collect()
+}
+
+// One mode the device offers, with what the pipeline needs to ask for it exactly.
+struct DeviceMode {
+    mode: crate::modes::Mode,
+    // "video/x-raw" + format, or "image/jpeg".
+    media: String,
+    rate: gst::Fraction,
+}
+
+fn fractions(structure: &gst::StructureRef) -> Vec<gst::Fraction> {
+    let Ok(value) = structure.value("framerate") else {
+        return Vec::new();
+    };
+    if let Ok(rate) = value.get::<gst::Fraction>() {
+        return vec![rate];
+    }
+    if let Ok(list) = value.get::<gst::List>() {
+        return list.iter().filter_map(|v| v.get::<gst::Fraction>().ok()).collect();
+    }
+    if let Ok(range) = value.get::<gst::FractionRange>() {
+        return vec![range.max()];
+    }
+    Vec::new()
+}
+
+fn modes_of(caps: &gst::Caps) -> Vec<DeviceMode> {
+    let mut modes = Vec::new();
+    for structure in caps.iter() {
+        let media = match structure.name().as_str() {
+            "image/jpeg" => "image/jpeg".to_string(),
+            "video/x-raw" => match structure.get::<&str>("format") {
+                Ok(format) if format.bytes().all(|b| b.is_ascii_alphanumeric()) => {
+                    format!("video/x-raw,format={format}")
+                }
+                _ => continue,
+            },
+            _ => continue,
+        };
+        let (Ok(width), Ok(height)) = (structure.get::<i32>("width"), structure.get::<i32>("height")) else {
+            continue;
+        };
+        if width <= 0 || height <= 0 {
+            continue;
+        }
+        let rank = match media.as_str() {
+            "video/x-raw,format=NV12" => 3,
+            "video/x-raw,format=YUY2" => 2,
+            "image/jpeg" => 1,
+            _ => 0,
+        };
+        for rate in fractions(structure) {
+            if rate.numer() <= 0 || rate.denom() <= 0 {
+                continue;
+            }
+            modes.push(DeviceMode {
+                mode: crate::modes::Mode {
+                    width: width as u32,
+                    height: height as u32,
+                    fps: f64::from(rate.numer()) / f64::from(rate.denom()),
+                    rank,
+                },
+                media: media.clone(),
+                rate,
+            });
+        }
+    }
+    modes
+}
+
+struct Device {
+    path: String,
+    caps: String,
+    jpeg: bool,
+    size: (u32, u32),
+}
+
+impl Device {
+    fn open(path: &str, fps: u32) -> Result<Self> {
+        ensure!(valid_device_path(path), "dispositivo inválido: {path}");
+        let (_, device) = v4l2_devices()
+            .into_iter()
+            .find(|(p, _)| p == path)
+            .with_context(|| format!("dispositivo {path} não encontrado"))?;
+        let caps = device.caps().context("o dispositivo não informou formatos")?;
+        let modes = modes_of(&caps);
+        let plain: Vec<_> = modes.iter().map(|m| m.mode).collect();
+        let chosen = crate::modes::best_mode(&plain, fps)
+            .map(|index| &modes[index])
+            .context("nenhum formato de vídeo utilizável no dispositivo")?;
+        let mode = chosen.mode;
+        eprintln!(
+            "Dispositivo {}: {}×{} a {:.2} fps ({})",
+            device.display_name(),
+            mode.width,
+            mode.height,
+            mode.fps,
+            chosen.media
+        );
+        Ok(Self {
+            path: path.to_string(),
+            caps: format!(
+                "{},width={},height={},framerate={}/{}",
+                chosen.media,
+                mode.width,
+                mode.height,
+                chosen.rate.numer(),
+                chosen.rate.denom()
+            ),
+            jpeg: chosen.media == "image/jpeg",
+            size: (mode.width, mode.height),
+        })
+    }
+
+    fn source(&self) -> String {
+        format!(
+            "v4l2src name=src device={} do-timestamp=true ! {}{}",
+            self.path,
+            self.caps,
+            if self.jpeg { " ! jpegdec" } else { "" }
+        )
     }
 }
 
@@ -564,8 +737,15 @@ fn open_pipeline(
 // Main loop
 // ---------------------------------------------------------------------------------------------
 
+// What to capture, decided by the command line or the page's start.
+enum Pick {
+    Portal,
+    Device(String),
+    Test,
+}
+
 fn record(
-    test_source: bool,
+    pick: Pick,
     software: bool,
     only: Option<&str>,
     mut settings: Settings,
@@ -574,10 +754,10 @@ fn record(
     output: &mut Output<'_>,
 ) -> Result<()> {
     let list = candidates(software, only);
-    let source = if test_source {
-        Source::Test
-    } else {
-        Source::Portal(Portal::open()?)
+    let source = match pick {
+        Pick::Test => Source::Test,
+        Pick::Device(path) => Source::Device(Device::open(&path, settings.fps)?),
+        Pick::Portal => Source::Portal(Portal::open()?),
     };
     let mut pipeline = open_pipeline(&source, &list, settings, output)?;
     let start = Instant::now();
@@ -657,7 +837,7 @@ fn list_encoders() {
             eprintln!("  {:<28} falta {missing:?}", candidate.name);
         }
     }
-    for element in ["pipewiresrc", "h264parse", "videorate"] {
+    for element in ["pipewiresrc", "v4l2src", "jpegdec", "h264parse", "videorate"] {
         if gst::ElementFactory::find(element).is_none() {
             eprintln!("Falta o elemento {element} (plugin do GStreamer)");
         }
@@ -682,12 +862,13 @@ fn run() -> Result<()> {
     let mut software = false;
     let mut test_source = false;
     let mut only = None;
+    let mut device = None;
     let mut settings = Settings::default();
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--help" => {
                 eprintln!(
-                    "kscreen-capture [--list] [--out arquivo.h264 --seconds N] [--test-source] [--software] [--encoder nvenc|vaapi|software|<elemento>] [--fps N] [--height N] [--bitrate BPS]"
+                    "kscreen-capture [--list] [--list-devices] [--out arquivo.h264 --seconds N] [--test-source | --device /dev/videoN] [--software] [--encoder nvenc|vaapi|software|<elemento>] [--fps N] [--height N] [--bitrate BPS]"
                 );
                 return Ok(());
             }
@@ -703,6 +884,10 @@ fn run() -> Result<()> {
                 test_source = true;
                 continue;
             }
+            "--list-devices" => {
+                println!("{}", serde_json::to_string(&list_devices())?);
+                return Ok(());
+            }
             _ => {}
         }
         let value = args
@@ -712,6 +897,7 @@ fn run() -> Result<()> {
             "--out" => out = Some(value),
             "--seconds" => seconds = Some(value.parse::<u64>()?),
             "--encoder" => only = Some(value),
+            "--device" => device = Some(value),
             "--fps" => settings.fps = value.parse()?,
             "--height" => settings.height = value.parse()?,
             "--bitrate" => settings.bitrate = value.parse()?,
@@ -728,8 +914,13 @@ fn run() -> Result<()> {
             stream: false,
             frames: 0,
         };
+        let pick = match (test_source, device) {
+            (true, _) => Pick::Test,
+            (false, Some(path)) => Pick::Device(path),
+            (false, None) => Pick::Portal,
+        };
         return record(
-            test_source,
+            pick,
             software,
             only.as_deref(),
             settings,
@@ -740,19 +931,26 @@ fn run() -> Result<()> {
     }
     ensure!(seconds.is_none(), "--seconds exige --out");
     let rx = commands();
-    // The page's start carries the settings; the source is always picked in the portal.
+    // The page's start carries the settings and, for a device, its node; a screen or window is
+    // picked in the portal.
     match rx.recv_timeout(Duration::from_secs(30)) {
         Ok(Command::Start {
             settings: requested,
+            device: start_device,
             ..
         }) => {
+            let pick = match (test_source, start_device.or(device)) {
+                (true, _) => Pick::Test,
+                (false, Some(path)) => Pick::Device(path),
+                (false, None) => Pick::Portal,
+            };
             let mut output = Output {
                 writer: BufWriter::new(Box::new(io::stdout().lock())),
                 stream: true,
                 frames: 0,
             };
             let result = record(
-                test_source,
+                pick,
                 software,
                 only.as_deref(),
                 requested.validate()?,
@@ -783,5 +981,27 @@ mod tests {
         // Hardware first: the software encoders close the list.
         let first_software = CANDIDATES.iter().position(|c| c.id == "software").unwrap();
         assert!(CANDIDATES[first_software..].iter().all(|c| c.id == "software"));
+    }
+
+    #[test]
+    fn device_paths_and_modes() {
+        assert!(valid_device_path("/dev/video0"));
+        assert!(valid_device_path("/dev/video12"));
+        assert!(!valid_device_path("/dev/video"));
+        assert!(!valid_device_path("/dev/video0 ! filesink location=/x"));
+        assert!(!valid_device_path("/dev/sda"));
+        gst::init().unwrap();
+        let caps: gst::Caps = "video/x-raw,format=YUY2,width=1920,height=1080,framerate={ 60/1, 30/1 }; \
+             image/jpeg,width=3840,height=2160,framerate=30/1; \
+             video/x-raw,format=NV12,width=1280,height=720,framerate=(fraction)[ 1/1, 120/1 ]"
+            .parse()
+            .unwrap();
+        let modes = modes_of(&caps);
+        assert_eq!(modes.len(), 4);
+        let plain: Vec<_> = modes.iter().map(|m| m.mode).collect();
+        let best = &modes[crate::modes::best_mode(&plain, 60).unwrap()];
+        assert_eq!((best.mode.width, best.media.as_str()), (1920, "video/x-raw,format=YUY2"));
+        let best = &modes[crate::modes::best_mode(&plain, 30).unwrap()];
+        assert_eq!((best.mode.width, best.media.as_str()), (3840, "image/jpeg"));
     }
 }

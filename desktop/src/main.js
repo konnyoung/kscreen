@@ -460,6 +460,8 @@ ipcMain.handle('picker:init', async (event) => {
     // Wayland (and Linux native capture): the screen/window is picked in the system dialog,
     // after our settings.
     systemPicker: (picker.native && !!NATIVE_CAPTURE?.systemPicker) || platform.capture.systemPicker,
+    // Capture cards and webcams: only through our native capture's picker.
+    devices: !!(picker.native && NATIVE_CAPTURE?.listDevices),
     settings: picker.settings,
     audioExclude: audioExcludeList()
   };
@@ -516,12 +518,34 @@ ipcMain.handle('picker:sources', async (event) => {
     });
 });
 
+// Capture devices the helper can open natively, as picker cards ("device:<id>").
+ipcMain.handle('picker:devices', async (event) => {
+  if (!pickerSender(event) || !picker.native || !NATIVE_CAPTURE?.listDevices) return [];
+  const activePicker = picker;
+  const list = await NATIVE_CAPTURE.listDevices();
+  if (picker !== activePicker) return [];
+  picker.devices = new Set(list.map(d => d.id));
+  return list.map(d => ({ id: `device:${d.id}`, name: String(d.name).slice(0, 120) }));
+});
+
+// A device or input name as the browser labels it (matched again in the page).
+function deviceLabel(value) {
+  return typeof value === 'string' && value.length && value.length <= 200 ? value : null;
+}
+
 ipcMain.on('picker:choose', (event, choice) => {
   if (!pickerSender(event)) return;
   if (!choice || typeof choice.id !== 'string') return closePicker(null);
+  const device = choice.id.startsWith('device:') || choice.id.startsWith('camera:');
+  if (device && !picker.native) return closePicker(null);
+  if (choice.id.startsWith('device:') && !picker.devices?.has(choice.id.slice(7))) return closePicker(null);
+  if (choice.id.startsWith('camera:') && !deviceLabel(choice.id.slice(7))) return closePicker(null);
   const exclude = Array.isArray(choice.audioExclude) ? choice.audioExclude.filter(n => typeof n === 'string' && EXE_NAME.test(n)).slice(0, 32) : audioExcludeList();
-  saveSettings({ shareAudio: !!choice.audio, audioExclude: exclude });
-  closePicker({ id: choice.id, audio: !!choice.audio, ...cleanShareSettings(choice) });
+  if (!device) saveSettings({ shareAudio: !!choice.audio, audioExclude: exclude });
+  closePicker({
+    id: choice.id, audio: !device && !!choice.audio, audioInput: device ? deviceLabel(choice.audioInput) : null,
+    ...cleanShareSettings(choice)
+  });
 });
 
 ipcMain.on('picker:cancel', (event) => {
@@ -706,13 +730,19 @@ async function selectNativeCapture(event, input, switching) {
       audioRequested: true, settings: cleanShareSettings(input), native: true
     });
     if (!choice || !stillHere()) return { cancelled: true };
-    let source = {};
-    if (!NATIVE_CAPTURE.systemPicker) {
+    // A camera Media Foundation can't open (DirectShow only): the page captures it through
+    // Chromium, and the helper isn't started.
+    if (choice.id.startsWith('camera:')) {
+      return { ...cleanShareSettings(choice), audio: false, camera: choice.id.slice(7), audioInput: choice.audioInput };
+    }
+    const device = choice.id.startsWith('device:') ? choice.id.slice(7) : null;
+    let source = device ? { device } : {};
+    if (!device && !NATIVE_CAPTURE.systemPicker) {
       const sources = await desktopCapturer.getSources({ types: ['screen', 'window'], thumbnailSize: { width: 0, height: 0 } });
       source = nativeSource(sources.find(s => s.id === choice.id), sources);
       if (!source) return { error: 'Fonte selecionada não encontrada' };
     }
-    const audio = choice.audio && await platform.audio.supported();
+    const audio = !device && choice.audio && await platform.audio.supported();
     if (!stillHere()) return { cancelled: true };
     stopGameWatch(id);
     audioGrants.delete(id);
@@ -771,7 +801,10 @@ async function selectNativeCapture(event, input, switching) {
         if (details.isMainFrame && !details.isSameDocument) stopNativeCapture(id);
       });
     }
-    return { ...settings, audio, allowSoftware: ALLOW_NATIVE_SOFTWARE, simulcast: NATIVE_CAPTURE.simulcast !== false };
+    return {
+      ...settings, audio, device: !!device, audioInput: device ? choice.audioInput : null,
+      allowSoftware: ALLOW_NATIVE_SOFTWARE, simulcast: NATIVE_CAPTURE.simulcast !== false
+    };
   } finally {
     nativePickers.delete(sender);
   }
@@ -887,14 +920,20 @@ const ALLOWED_PERMISSIONS = new Set([
   'screen-wake-lock', 'speaker-selection', 'pointerLock', 'keyboardLock'
 ]);
 
+// The picker's device previews (and their names) need the camera and microphone list.
+function pickerMedia(wc, permission) {
+  return permission === 'media' && !!wc && !!picker?.native && wc === picker.window.webContents;
+}
+
 function configureSession(ses) {
   ses.setPermissionRequestHandler((wc, permission, callback, details) => {
-    callback(ALLOWED_PERMISSIONS.has(permission) && isAppUrl(details.requestingUrl || wc.getURL()));
+    callback(pickerMedia(wc, permission)
+      || (ALLOWED_PERMISSIONS.has(permission) && isAppUrl(details.requestingUrl || wc.getURL())));
   });
   // Normalized: Electron may pass the origin with a trailing slash, which used to hide
   // the mic/camera/speaker list (enumerateDevices) from the site.
-  ses.setPermissionCheckHandler((wc, permission, origin, details) =>
-    ALLOWED_PERMISSIONS.has(permission) && isAppUrl(origin || details?.requestingUrl || wc?.getURL() || ''));
+  ses.setPermissionCheckHandler((wc, permission, origin, details) => pickerMedia(wc, permission)
+    || (ALLOWED_PERMISSIONS.has(permission) && isAppUrl(origin || details?.requestingUrl || wc?.getURL() || '')));
   ses.setDisplayMediaRequestHandler(handleDisplayMedia);
 }
 

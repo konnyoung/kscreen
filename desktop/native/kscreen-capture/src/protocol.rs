@@ -88,6 +88,8 @@ pub(crate) enum Command {
         monitor: Option<usize>,
         origin: Option<[i32; 2]>,
         window: Option<usize>,
+        // A capture device: the Media Foundation symbolic link (Windows) or /dev/videoN (Linux).
+        device: Option<String>,
         #[serde(flatten)]
         settings: Settings,
     },

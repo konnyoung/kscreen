@@ -1,6 +1,7 @@
 // Screen capture on Windows. Whole monitors use DXGI Desktop Duplication, which shows no
 // capture border on Windows 10; windows (and monitors where duplication is refused) use
-// Windows.Graphics.Capture. KSCREEN_CAPTURE_WGC=1 forces WGC for monitors too.
+// Windows.Graphics.Capture. KSCREEN_CAPTURE_WGC=1 forces WGC for monitors too. Capture devices
+// (cards, webcams) come from Media Foundation (device.rs).
 use std::{
     sync::{
         Arc,
@@ -26,7 +27,7 @@ use windows::{
             Direct3D11::*,
             Dxgi::{
                 Common::*, CreateDXGIFactory1, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_NOT_FOUND,
-                DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO, DXGI_OUTPUT_DESC, IDXGIAdapter,
+                DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO, DXGI_OUTPUT_DESC, IDXGIAdapter, IDXGIAdapter1,
                 IDXGIDevice, IDXGIFactory1, IDXGIOutput, IDXGIOutput1, IDXGIOutputDuplication,
                 IDXGISurface1,
             },
@@ -51,6 +52,8 @@ pub enum Source {
     Index(usize),
     Origin(i32, i32),
     Window(usize),
+    // Media Foundation symbolic link, and the frame rate to pick the device's mode by.
+    Device(String, u32),
 }
 
 // A captured picture: a WGC frame, or the helper's own copy of the duplicated desktop.
@@ -82,10 +85,70 @@ pub struct Capture {
 enum Backend {
     Wgc(Wgc),
     Duplication(Box<Duplication>),
+    Device(Box<crate::device::Device>),
+}
+
+fn create_device(adapter: &IDXGIAdapter1) -> Result<(ID3D11Device, u32)> {
+    let adapter_desc = unsafe { adapter.GetDesc1()? };
+    eprintln!(
+        "Adaptador DXGI: {}",
+        String::from_utf16_lossy(&adapter_desc.Description).trim_end_matches('\0')
+    );
+    let adapter: IDXGIAdapter = adapter.cast()?;
+    let mut device = None;
+    unsafe {
+        D3D11CreateDevice(
+            &adapter,
+            D3D_DRIVER_TYPE_UNKNOWN,
+            Default::default(),
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+            Some(&[D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0]),
+            D3D11_SDK_VERSION,
+            Some(&mut device),
+            None,
+            None,
+        )?;
+    }
+    let device = device.unwrap();
+    let multithread: ID3D11Multithread = device.cast()?;
+    let _ = unsafe { multithread.SetMultithreadProtected(true) };
+    Ok((device, adapter_desc.VendorId))
 }
 
 impl Capture {
+    // A capture device has no monitor: it runs on the GPU with a hardware encoder (NVIDIA, then
+    // AMD), or the first real adapter.
+    fn device(link: &str, fps: u32) -> Result<Self> {
+        let factory: IDXGIFactory1 = unsafe { CreateDXGIFactory1()? };
+        let mut adapters = Vec::new();
+        for index in 0.. {
+            match unsafe { factory.EnumAdapters1(index) } {
+                Ok(adapter) => adapters.push(adapter),
+                Err(err) if err.code() == DXGI_ERROR_NOT_FOUND => break,
+                Err(err) => return Err(err.into()),
+            }
+        }
+        let vendor = |a: &IDXGIAdapter1| unsafe { a.GetDesc1() }.map_or(0, |d| d.VendorId);
+        let adapter = [0x10de, 0x1002]
+            .iter()
+            .find_map(|id| adapters.iter().find(|a| vendor(a) == *id))
+            .or_else(|| adapters.iter().find(|a| vendor(a) != 0x1414))
+            .context("nenhuma placa de vídeo")?;
+        let (device, vendor_id) = create_device(adapter)?;
+        let capture = crate::device::Device::open(link, &device, fps)?;
+        Ok(Self {
+            size: capture.size,
+            backend: Backend::Device(Box::new(capture)),
+            device,
+            vendor_id,
+            window: None,
+        })
+    }
+
     pub fn new(source: Source) -> Result<Self> {
+        if let Source::Device(link, fps) = &source {
+            return Self::device(link, *fps);
+        }
         let dxgi_factory: IDXGIFactory1 = unsafe { CreateDXGIFactory1()? };
         let primary = unsafe { MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY) };
         let mut monitors = Vec::new();
@@ -126,34 +189,12 @@ impl Capture {
                     unsafe { MonitorFromWindow(window.unwrap(), MONITOR_DEFAULTTONEAREST) };
                 monitors.iter().find(|(_, _, d)| d.Monitor == target)
             }
+            Source::Device(..) => unreachable!(),
         };
         let Some((adapter, output, desc)) = selected else {
             bail!("monitor não encontrado no DXGI")
         };
-        let adapter_desc = unsafe { adapter.GetDesc1()? };
-        eprintln!(
-            "Adaptador DXGI: {}",
-            String::from_utf16_lossy(&adapter_desc.Description).trim_end_matches('\0')
-        );
-        let vendor_id = adapter_desc.VendorId;
-        let adapter: IDXGIAdapter = adapter.cast()?;
-        let mut device = None;
-        unsafe {
-            D3D11CreateDevice(
-                &adapter,
-                D3D_DRIVER_TYPE_UNKNOWN,
-                Default::default(),
-                D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
-                Some(&[D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0]),
-                D3D11_SDK_VERSION,
-                Some(&mut device),
-                None,
-                None,
-            )?;
-        }
-        let device = device.unwrap();
-        let multithread: ID3D11Multithread = device.cast()?;
-        let _ = unsafe { multithread.SetMultithreadProtected(true) };
+        let (device, vendor_id) = create_device(adapter)?;
 
         if window.is_none() && std::env::var_os("KSCREEN_CAPTURE_WGC").is_none() {
             match Duplication::new(&device, output, desc) {
@@ -185,6 +226,7 @@ impl Capture {
         match self.backend {
             Backend::Wgc(_) => "WGC",
             Backend::Duplication(_) => "Desktop Duplication",
+            Backend::Device(_) => "Dispositivo",
         }
     }
 
@@ -218,6 +260,7 @@ impl Capture {
                 duplication.last_cursor = None;
                 Ok(())
             }
+            Backend::Device(_) => Ok(()),
         }
     }
 
@@ -225,10 +268,16 @@ impl Capture {
         match &mut self.backend {
             Backend::Wgc(wgc) => wgc.latest(current)?,
             Backend::Duplication(duplication) => duplication.latest(&self.device, current)?,
+            Backend::Device(device) => {
+                if let Some(texture) = device.latest()? {
+                    *current = Some(Frame::Texture(texture));
+                }
+            }
         }
         self.size = match &self.backend {
             Backend::Wgc(wgc) => wgc.size,
             Backend::Duplication(duplication) => duplication.size,
+            Backend::Device(device) => device.size,
         };
         Ok(())
     }

@@ -306,6 +306,18 @@ module.exports = {
       // Single layer: the SFU gets one H.264 stream.
       simulcast: false,
       supported: () => !inFlatpak && fs.existsSync(nativeCapturePath()),
+      // V4L2 capture devices (webcams, capture cards, v4l2loopback): [{ id: '/dev/videoN', name }].
+      // These skip the portal: the helper opens the node itself.
+      listDevices: () => new Promise((resolve) => {
+        execFile(nativeCapturePath(), ['--list-devices'], { timeout: 8000 }, (err, stdout) => {
+          try {
+            const list = err ? [] : JSON.parse(String(stdout));
+            resolve(Array.isArray(list) ? list.filter(d => typeof d?.id === 'string' && typeof d?.name === 'string') : []);
+          } catch {
+            resolve([]);
+          }
+        });
+      }),
       start(settings, { software = false } = {}) {
         const child = spawn(nativeCapturePath(), software ? ['--software'] : [], { stdio: ['pipe', 'pipe', 'pipe'] });
         child.on('error', () => {});

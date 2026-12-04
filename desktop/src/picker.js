@@ -25,6 +25,16 @@ let refreshTimer = 0;
 const state = { resolution: '1080', fps: 60, audioQuality: 'max', audio: true, audioAvailable: true, appExclusion: true, exclude: [] };
 let systemPicker = false;
 let appNames = new Map(); // exe -> display name
+// Capture devices (Dispositivos tab): the helper's list, with Chromium's camera for the preview.
+let devicesEnabled = false;
+let devices = [];
+let devicesLoading = null;
+const previews = new Map(); // card id -> MediaStream
+let audioInputs = [];
+let audioInput = '';
+let audioInputTouched = false;
+
+const allSources = () => [...sources, ...devices];
 
 // --- settings -------------------------------------------------------------
 
@@ -37,7 +47,11 @@ function renderSettings() {
   $('mode-name').textContent = preset === 'custom' ? 'Personalizada' : PRESETS[preset].name;
   const label = RESOLUTIONS.find(([k]) => k === state.resolution)[1];
   const parts = [label, `${state.fps}fps`];
-  if (state.audioAvailable) {
+  const deviceTab = tab === 'device';
+  $('device-audio-wrap').hidden = !deviceTab;
+  if (deviceTab) {
+    parts.push(audioInput ? audioInput : 'sem áudio');
+  } else if (state.audioAvailable) {
     if (!state.audio) parts.push('sem som');
     else if (!state.exclude.length) parts.push('com som do PC');
     else {
@@ -57,8 +71,10 @@ function renderSettings() {
   audio.classList.toggle('on', state.audio && state.audioAvailable);
   audio.setAttribute('aria-checked', String(state.audio && state.audioAvailable));
   audio.classList.toggle('disabled', !state.audioAvailable);
-  audio.hidden = !state.audioAvailable;
-  $('open-apps').hidden = !state.audioAvailable || !state.appExclusion;
+  // A device brings its own audio input (footer), not the PC's sound.
+  audio.hidden = !state.audioAvailable || deviceTab;
+  $('open-aq').hidden = !state.audioAvailable || deviceTab;
+  $('open-apps').hidden = !state.audioAvailable || !state.appExclusion || deviceTab;
   $('open-apps').classList.toggle('disabled', !state.audio);
   for (const el of menus.apps.querySelectorAll('.item')) el.classList.toggle('on', isExcluded(el.dataset.exe));
 }
@@ -169,27 +185,137 @@ document.addEventListener('pointerdown', (e) => {
 
 // --- sources --------------------------------------------------------------
 
-function share() {
-  if (systemPicker) selected = 'system';
-  if (!selected) return;
-  window.picker.choose({ id: selected, audio: state.audio && state.audioAvailable, resolution: state.resolution, fps: state.fps, audioQuality: state.audioQuality, audioExclude: state.exclude });
+let sharing = false;
+
+async function share() {
+  if (systemPicker && tab !== 'device') selected = 'system';
+  if (!selected || sharing) return;
+  sharing = true;
+  const device = selected.startsWith('device:') || selected.startsWith('camera:');
+  // The helper opens the device next: our previews must have let go of it.
+  if (previews.size) {
+    stopPreviews();
+    await new Promise(r => setTimeout(r, 300));
+  }
+  window.picker.choose({
+    id: selected, audio: !device && state.audio && state.audioAvailable, resolution: state.resolution, fps: state.fps,
+    audioQuality: state.audioQuality, audioExclude: state.exclude, audioInput: device ? audioInput : null
+  });
+}
+
+// --- devices --------------------------------------------------------------------------------
+
+function stopPreviews() {
+  for (const stream of previews.values()) stream.getTracks().forEach(t => t.stop());
+  previews.clear();
+}
+
+// Words of a device's name that identify it ("MS2130", "DroidCam"), to match names that differ.
+const nameWords = (name) => String(name).toLowerCase().replace(/\([0-9a-f]{4}:[0-9a-f]{4}\)/g, ' ').split(/[^a-z0-9]+/).filter(w => w.length > 2 && !['video', 'audio', 'digital', 'interface', 'input', 'microphone', 'microfone', 'capture', 'usb', 'device'].includes(w));
+
+function sameDevice(a, b) {
+  const x = String(a).toLowerCase().trim();
+  const y = String(b).toLowerCase().trim();
+  return x === y || x.startsWith(y + ' (') || y.startsWith(x + ' (');
+}
+
+async function mediaList() {
+  let list = await navigator.mediaDevices.enumerateDevices().catch(() => []);
+  // Names only show after a camera was opened once.
+  if (list.some(d => d.kind === 'videoinput' && !d.label)) {
+    try {
+      const probe = await navigator.mediaDevices.getUserMedia({ video: true });
+      probe.getTracks().forEach(t => t.stop());
+      list = await navigator.mediaDevices.enumerateDevices();
+    } catch { /* no camera permission: no previews */ }
+  }
+  return list;
+}
+
+function loadDevices() {
+  devicesLoading ??= (async () => {
+    const [native, media] = await Promise.all([window.picker.devices().catch(() => []), mediaList()]);
+    const cameras = media.filter(d => d.kind === 'videoinput' && d.label);
+    const used = new Set();
+    const next = native.map(d => {
+      const camera = cameras.find(c => !used.has(c.deviceId) && sameDevice(c.label, d.name));
+      if (camera) used.add(camera.deviceId);
+      return { id: d.id, type: 'device', name: d.name, cameraId: camera?.deviceId || null };
+    });
+    // Cameras Media Foundation doesn't see (DirectShow only): through the browser.
+    for (const camera of cameras) {
+      if (used.has(camera.deviceId)) continue;
+      next.push({ id: `camera:${camera.label}`, type: 'device', name: camera.label.replace(/\s*\([0-9a-f]{4}:[0-9a-f]{4}\)$/i, ''), detail: 'pelo navegador', cameraId: camera.deviceId });
+    }
+    devices = next;
+    audioInputs = media.filter(d => d.kind === 'audioinput' && d.label && d.deviceId !== 'default' && d.deviceId !== 'communications');
+    $('device-audio').replaceChildren(new Option('Sem áudio', ''), ...audioInputs.map(d => new Option(d.label, d.label)));
+    pickAudioFor(selected);
+    devicesLoading = null;
+    if (tab === 'device') {
+      render();
+      if (!devices.some(d => d.id === selected)) select(devices[0]?.id || null);
+      startPreviews();
+    }
+  })();
+  return devicesLoading;
+}
+
+// The device's own audio by default (a capture card's "Digital Audio Interface (MS2130)").
+function pickAudioFor(id) {
+  if (audioInputTouched) return;
+  const device = devices.find(d => d.id === id);
+  const words = device ? nameWords(device.name) : [];
+  const match = words.length && audioInputs.find(d => nameWords(d.label).some(w => words.includes(w)));
+  audioInput = match ? match.label : '';
+  $('device-audio').value = audioInput;
+  renderSettings();
+}
+
+async function startPreviews() {
+  for (const device of devices) {
+    if (tab !== 'device') return;
+    if (!device.cameraId || previews.has(device.id)) continue;
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        video: { deviceId: { exact: device.cameraId }, width: { ideal: 480 }, height: { ideal: 270 }, frameRate: { ideal: 15 } }
+      });
+      if (tab !== 'device' || sharing) {
+        stream.getTracks().forEach(t => t.stop());
+        return;
+      }
+      previews.set(device.id, stream);
+      render();
+    } catch {
+      // Busy or gone (OBS Virtual Camera with OBS closed): no preview.
+      device.cameraId = null;
+      render();
+    }
+  }
 }
 
 function select(id) {
   selected = id;
   for (const el of grid.children) if (el.dataset) el.setAttribute('aria-pressed', String(el.dataset.id === id));
-  shareBtn.disabled = !selected;
+  // The portal's tab needs no pick here: its dialog opens next.
+  shareBtn.disabled = !selected && !(systemPicker && tab !== 'device');
+  if (tab === 'device') pickAudioFor(id);
 }
 
 function setTab(next) {
   tab = next;
   for (const t of tabs) t.setAttribute('aria-selected', String(t.dataset.tab === tab));
+  document.body.classList.toggle('device-tab', tab === 'device');
+  if (tab !== 'device') stopPreviews();
+  if (systemPicker) shareBtn.lastChild.textContent = tab === 'device' ? ' Ao vivo' : ' Escolher tela';
   grid.replaceChildren();
   render();
-  if (!sources.some(s => s.id === selected && s.type === tab)) {
-    const first = sources.find(s => s.type === tab);
+  renderSettings();
+  if (!allSources().some(s => s.id === selected && s.type === tab)) {
+    const first = allSources().find(s => s.type === tab);
     select(first ? first.id : null);
   }
+  if (tab === 'device') loadDevices();
 }
 
 function card(source) {
@@ -201,7 +327,8 @@ function card(source) {
 
   const thumb = document.createElement('div');
   thumb.className = 'thumb';
-  if (source.thumbnail) thumb.style.backgroundImage = `url("${source.thumbnail}")`;
+  if (source.type === 'device') updatePreview(thumb, source);
+  else if (source.thumbnail) thumb.style.backgroundImage = `url("${source.thumbnail}")`;
   else {
     thumb.classList.add('empty');
     thumb.textContent = 'Sem prévia';
@@ -214,6 +341,8 @@ function card(source) {
     icon.src = source.icon;
     icon.alt = '';
     label.append(icon);
+  } else if (source.type === 'device') {
+    label.insertAdjacentHTML('beforeend', '<svg class="device-icon" width="18" height="18" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M4 6h11a2 2 0 0 1 2 2v1.5l4-2.5v10l-4-2.5V16a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2Z"/></svg>');
   } else if (source.type === 'window') {
     label.append(Object.assign(document.createElement('i'), { className: 'ph' }));
   }
@@ -232,14 +361,32 @@ function card(source) {
   return el;
 }
 
+function updatePreview(thumb, source) {
+  const stream = previews.get(source.id);
+  const video = thumb.querySelector('video');
+  if (stream && video?.srcObject === stream) return;
+  if (stream) {
+    const el = Object.assign(document.createElement('video'), { muted: true, autoplay: true, playsInline: true });
+    el.srcObject = stream;
+    thumb.classList.remove('empty');
+    thumb.replaceChildren(el);
+  } else {
+    thumb.classList.add('empty');
+    thumb.textContent = source.cameraId ? 'Abrindo...' : 'Sem prévia';
+  }
+}
+
 function render() {
-  const list = sources.filter(s => s.type === tab);
+  const list = tab === 'device' ? devices : sources.filter(s => s.type === tab);
   $('count-screen').textContent = String(sources.filter(s => s.type === 'screen').length || '');
   $('count-window').textContent = String(sources.filter(s => s.type === 'window').length || '');
+  $('count-device').textContent = String(devices.length || '');
   if (!list.length) {
     const empty = document.createElement('p');
     empty.className = 'empty-msg';
-    empty.textContent = tab === 'screen' ? 'Nenhuma tela encontrada.' : 'Nenhum aplicativo aberto para compartilhar.';
+    empty.textContent = tab === 'device'
+      ? (devicesLoading ? 'Procurando dispositivos...' : 'Nenhuma placa de captura ou câmera encontrada.')
+      : tab === 'screen' ? 'Nenhuma tela encontrada.' : 'Nenhum aplicativo aberto para compartilhar.';
     grid.replaceChildren(empty);
     return;
   }
@@ -248,7 +395,8 @@ function render() {
   grid.replaceChildren(...list.map(s => {
     const old = existing.get(s.id);
     if (!old) return card(s);
-    if (s.thumbnail) old.querySelector('.thumb').style.backgroundImage = `url("${s.thumbnail}")`;
+    if (s.type === 'device') updatePreview(old.querySelector('.thumb'), s);
+    else if (s.thumbnail) old.querySelector('.thumb').style.backgroundImage = `url("${s.thumbnail}")`;
     return old;
   }));
 }
@@ -263,9 +411,9 @@ async function refresh() {
   // First load: no apps open -> show the screens tab instead of an empty page.
   if (!selected && tab === 'window' && !sources.some(s => s.type === 'window')) setTab('screen');
   render();
-  if (selected && !sources.some(s => s.id === selected)) select(null);
+  if (selected && !allSources().some(s => s.id === selected)) select(null);
   if (!selected) {
-    const first = sources.find(s => s.type === tab);
+    const first = allSources().find(s => s.type === tab);
     if (first) select(first.id);
   }
   refreshTimer = setTimeout(refresh, 2500);
@@ -273,19 +421,25 @@ async function refresh() {
 
 tabs.forEach(t => t.addEventListener('click', () => setTab(t.dataset.tab)));
 shareBtn.addEventListener('click', share);
-$('cancel').addEventListener('click', () => window.picker.cancel());
-$('close').addEventListener('click', () => window.picker.cancel());
+$('cancel').addEventListener('click', () => { stopPreviews(); window.picker.cancel(); });
+$('close').addEventListener('click', () => { stopPreviews(); window.picker.cancel(); });
+$('device-audio').addEventListener('change', (e) => {
+  audioInput = e.target.value;
+  audioInputTouched = true;
+  renderSettings();
+});
 
 document.addEventListener('keydown', (e) => {
   if (e.key === 'Escape') {
     if (!menus.main.hidden) toggleMenu(false);
-    else window.picker.cancel();
+    else { stopPreviews(); window.picker.cancel(); }
   } else if (e.key === 'Enter' && menus.main.hidden) {
     e.preventDefault();
     share();
   } else if (e.key === 'Tab' && e.ctrlKey) {
     e.preventDefault();
-    setTab(tab === 'screen' ? 'window' : 'screen');
+    const order = [...(systemPicker ? [] : ['window']), 'screen', ...(devicesEnabled ? ['device'] : [])];
+    setTab(order[(order.indexOf(tab) + 1) % order.length]);
   }
 });
 
@@ -303,14 +457,19 @@ document.addEventListener('keydown', (e) => {
     exclude: Array.isArray(init.audioExclude) ? init.audioExclude : []
   });
   systemPicker = !!init.systemPicker;
+  devicesEnabled = !!init.devices;
+  $('tab-device').hidden = !devicesEnabled;
   if (!RESOLUTIONS.some(([k]) => k === state.resolution)) state.resolution = '1080';
   if (!FPS.includes(state.fps)) state.fps = 60;
   if (!AUDIO_QUALITIES.some(([k]) => k === state.audioQuality)) state.audioQuality = 'max';
   renderSettings();
   if (systemPicker) {
     document.body.classList.add('system-picker');
-    shareBtn.disabled = false;
-    shareBtn.lastChild.textContent = ' Escolher tela';
+    document.body.classList.toggle('with-devices', devicesEnabled);
+    const screenTab = document.querySelector('.tab[data-tab="screen"]');
+    const label = [...screenTab.childNodes].find(n => n.nodeType === Node.TEXT_NODE && n.textContent.trim());
+    if (label) label.textContent = ' Tela ou janela ';
+    setTab('screen');
     return;
   }
   refresh();

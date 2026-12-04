@@ -539,6 +539,7 @@ fn run() -> Result<()> {
     let mut seconds = None;
     let mut monitor = None;
     let mut window = None;
+    let mut device = None;
     let mut software = false;
     let mut settings = Settings::default();
     while let Some(arg) = args.next() {
@@ -552,6 +553,12 @@ fn run() -> Result<()> {
             software = true;
             continue;
         }
+        // Capture devices Media Foundation can open, as JSON on stdout.
+        if arg == "--list-devices" {
+            let _winrt = WinRt::new()?;
+            println!("{}", serde_json::to_string(&crate::device::list()?)?);
+            return Ok(());
+        }
         let value = args
             .next()
             .with_context(|| format!("falta valor para {arg}"))?;
@@ -560,6 +567,7 @@ fn run() -> Result<()> {
             "--seconds" => seconds = Some(value.parse::<u64>()?),
             "--monitor" => monitor = Some(value.parse()?),
             "--window" => window = Some(value.parse()?),
+            "--device" => device = Some(value),
             "--fps" => settings.fps = value.parse()?,
             "--height" => settings.height = value.parse()?,
             "--bitrate" => settings.bitrate = value.parse()?,
@@ -571,7 +579,10 @@ fn run() -> Result<()> {
         monitor.is_none() || window.is_none(),
         "--monitor e --window são exclusivos"
     );
-    let default_source = window.map_or(Source::Index(monitor.unwrap_or(0)), Source::Window);
+    let default_source = match device {
+        Some(link) => Source::Device(link, settings.fps),
+        None => window.map_or(Source::Index(monitor.unwrap_or(0)), Source::Window),
+    };
     // Electron sends physical desktop coordinates for its monitor selection.
     let _ = unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
     let _winrt = WinRt::new()?;
@@ -601,13 +612,15 @@ fn run() -> Result<()> {
                 monitor: index,
                 origin,
                 window,
+                device,
                 settings,
             }) => {
-                let target = match (index, origin, window) {
-                    (None, None, None) => default_source,
-                    (Some(index), None, None) => Source::Index(index),
-                    (None, Some([x, y]), None) => Source::Origin(x, y),
-                    (None, None, Some(window)) => Source::Window(window),
+                let target = match (index, origin, window, device) {
+                    (None, None, None, None) => default_source,
+                    (Some(index), None, None, None) => Source::Index(index),
+                    (None, Some([x, y]), None, None) => Source::Origin(x, y),
+                    (None, None, Some(window), None) => Source::Window(window),
+                    (None, None, None, Some(link)) => Source::Device(link, settings.fps),
                     _ => bail!("start aceita apenas uma fonte"),
                 };
                 let mut output = Output {
@@ -648,6 +661,7 @@ mod tests {
             monitor: None,
             origin: None,
             window: Some(1234),
+            device: None,
             settings,
         } = command
         else {

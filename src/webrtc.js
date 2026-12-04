@@ -1972,6 +1972,10 @@ export class P2PEngine {
       });
       if (!settings) throw new DOMException('Seleção cancelada.', 'NotAllowedError');
       if (this.activeRoomId !== room) throw new DOMException('A sala mudou.', 'AbortError');
+      if (settings.camera) {
+        capture.close();
+        return await this.captureCameraDevice(settings);
+      }
       await this.applyNativeChoice(capture, settings);
       if (this.activeRoomId !== room) {
         this.stopDesktopSystemAudio();
@@ -2004,12 +2008,80 @@ export class P2PEngine {
     this.onShareSettingsChange(this.shareSettings);
     this.captureHidden = capture.paused;
     if (settings.audio) await this.attachDesktopSystemAudio(capture.stream);
+    else if (settings.audioInput) await this.attachInputAudio(capture.stream, settings.audioInput);
+    if (settings.device) this.log('Transmitindo um dispositivo pela captura nativa.', 'success');
+  }
+
+  // "Dispositivos" tab, a camera Media Foundation can't open (OBS Virtual Camera on Windows 10):
+  // Chromium captures and encodes it, like a browser webcam.
+  async captureCameraDevice(settings) {
+    this.shareSettings = validShareSettings({ ...this.shareSettings, ...settings });
+    this.onShareSettingsChange(this.shareSettings);
+    this.captureHidden = false;
+    const list = await navigator.mediaDevices.enumerateDevices();
+    const camera = list.find(d => d.kind === 'videoinput' && d.label === settings.camera);
+    if (!camera) throw new Error(`dispositivo "${settings.camera}" não encontrado`);
+    const preset = SHARE_RESOLUTIONS[this.shareSettings.resolution];
+    const stream = await navigator.mediaDevices.getUserMedia({
+      video: {
+        deviceId: { exact: camera.deviceId },
+        height: { ideal: preset?.height || 2160 },
+        frameRate: { ideal: this.shareSettings.fps }
+      }
+    });
+    const [track] = stream.getVideoTracks();
+    try { track.contentHint = 'motion'; } catch { /* optional */ }
+    if (settings.audioInput) await this.attachInputAudio(stream, settings.audioInput);
+    stream.kscreenCamera = true;
+    this.log(`Transmitindo "${settings.camera}" pelo navegador (sem captura nativa para esse dispositivo).`, 'warn');
+    return stream;
+  }
+
+  // The audio input picked with a device (a capture card's own audio), untouched: no echo
+  // cancellation, noise suppression or gain control, in stereo.
+  async attachInputAudio(stream, label) {
+    try {
+      const list = await navigator.mediaDevices.enumerateDevices();
+      const input = list.find(d => d.kind === 'audioinput' && d.label === label);
+      if (!input) throw new Error('entrada não encontrada');
+      const audio = await navigator.mediaDevices.getUserMedia({
+        audio: {
+          deviceId: { exact: input.deviceId },
+          echoCancellation: false, noiseSuppression: false, autoGainControl: false,
+          channelCount: { ideal: 2 }, sampleRate: { ideal: 48000 }
+        }
+      });
+      for (const track of audio.getAudioTracks()) stream.addTrack(track);
+      this.log(`Áudio da transmissão: ${label}.`, 'success');
+    } catch (err) {
+      this.log(`Não foi possível capturar o áudio "${label}": ${err.message}`, 'warn');
+    }
   }
 
   async switchNativeSource(capture) {
     const settings = await capture.switchSource({ ...this.shareSettings, bitrate: this.getTargetBitrate() });
     if (!settings) throw new DOMException('Seleção cancelada.', 'NotAllowedError');
     if (this.nativeCapture !== capture || capture.closed) throw new DOMException('Captura encerrada.', 'AbortError');
+    if (settings.camera) {
+      // From the native capture to a camera through the browser.
+      const stream = await this.captureCameraDevice(settings);
+      if (this.nativeCapture !== capture || capture.closed) {
+        stream.getTracks().forEach(track => track.stop());
+        throw new DOMException('Captura encerrada.', 'AbortError');
+      }
+      const old = this.localStream;
+      this.stopDesktopSystemAudio();
+      this.nativeCapture = null;
+      capture.close();
+      this.onNativeCaptureChange();
+      for (const track of old?.getTracks() || []) {
+        track.onended = null;
+        track.stop();
+      }
+      this.goLive(stream);
+      this.log('Fonte da transmissão alterada.', 'success');
+      return stream;
+    }
     this.stopDesktopSystemAudio();
     for (const track of capture.stream.getAudioTracks()) {
       capture.stream.removeTrack(track);
@@ -2064,6 +2136,28 @@ export class P2PEngine {
     const old = this.localStream;
     const native = this.nativeCapture;
     if (native && !native.closed) return this.switchNativeSource(native);
+    // A camera through the browser: the next source comes from the native picker again.
+    const bridge = window.kscreenDesktop?.nativeVideo;
+    const room = this.activeRoomId;
+    if (old.kscreenCamera && bridge && room && this.nativeCaptureEnabled) {
+      const stream = await this.captureNativeDisplay(bridge, room);
+      if (this.localStream !== old || this.activeRoomId !== room) {
+        if (!stream.kscreenCamera) {
+          const native = this.nativeCapture;
+          this.nativeCapture = null;
+          native?.close();
+        }
+        stream.getTracks().forEach(track => track.stop());
+        return this.localStream;
+      }
+      for (const track of old.getTracks()) {
+        track.onended = null;
+        track.stop();
+      }
+      this.goLive(stream);
+      this.log('Fonte da transmissão alterada.', 'success');
+      return stream;
+    }
     const stream = await this.captureDisplay({ beforeAudio: () => this.stopDesktopSystemAudio() });
     if (native && this.localStream !== old) {
       stream.getTracks().forEach(track => track.stop());
