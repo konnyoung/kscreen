@@ -320,8 +320,15 @@ export function createSfuManager({ rooms, env, sendJson, readJson, log = console
   // destination: a symmetric NAT (4G/5G CGNAT) only meets a cone NAT that lets anyone in, which
   // home routers rarely do, so symmetric + anything is predicted to fail; "blocked" has no public
   // route at all. Same public address = same network (LAN works); IPv6 on both sides may work.
-  function predictedPairs(room) {
+  // A pair the prediction got wrong: a real direct test (see p2pTest in src/sfu-engine.js)
+  // connected. Pairs whose test is still running or failed stay predicted.
+  function predictedPairs(room, { withTested = false } = {}) {
     if (!config.settings.predictP2P) return [];
+    const pairs = predictedRaw(room);
+    return withTested ? pairs : pairs.filter(([a, b]) => testResult(room, a, b)?.ok !== true);
+  }
+
+  function predictedRaw(room) {
     const list = [...room.peers.values()].filter(p => p.net);
     const pairs = [];
     for (let i = 0; i < list.length; i++) {
@@ -362,6 +369,55 @@ export function createSfuManager({ rooms, env, sendJson, readJson, log = console
     }
   }
 
+  // --- direct P2P tests ---
+  // The prediction is a guess from the NAT probe and is often wrong (port-preserving NATs look
+  // "symmetric"). In the SFU, each predicted pair runs a real direct connection in the background;
+  // the result holds while both stay on the same networks (same rule as failHistory).
+  const pairKey = (a, b) => [a, b].sort().join('|');
+
+  function testResult(room, a, b) {
+    const r = room.p2pTests?.get(pairKey(a.id, b.id));
+    if (!r) return null;
+    const [x, y] = [a, b].sort((p, q) => (p.id < q.id ? -1 : 1));
+    return r.netA === netKey(x) && r.netB === netKey(y) ? r : null;
+  }
+
+  function pruneTests(room) {
+    for (const [key, r] of room.p2pTests || []) {
+      const [x, y] = key.split('|').map(id => room.peers.get(id));
+      if (!x || !y || netKey(x) !== r.netA || netKey(y) !== r.netB) room.p2pTests.delete(key);
+    }
+  }
+
+  // Ids this peer should test now: predicted pairs (SFU room) with no result for these networks.
+  function testsFor(room, peer) {
+    if (room.mode !== 'sfu' || !peer.p2pTest || peer.net?.nat === 'relay') return [];
+    const ids = [];
+    for (const [a, b] of predictedPairs(room, { withTested: true })) {
+      const other = a === peer ? b : b === peer ? a : null;
+      if (!other?.p2pTest || other.net?.nat === 'relay' || testResult(room, a, b)) continue;
+      ids.push(other.id);
+    }
+    return ids.slice(0, 8);
+  }
+
+  // results: [[otherId, ok]] from the poll. A success from either side wins over a failure.
+  function reportTests(room, peer, results) {
+    room.p2pTests ||= new Map();
+    let changed = false;
+    for (const [id, ok] of results) {
+      const other = room.peers.get(id);
+      if (!other || other === peer) continue;
+      const current = testResult(room, peer, other);
+      if (current && (current.ok || !ok)) continue;
+      const [x, y] = [peer, other].sort((p, q) => (p.id < q.id ? -1 : 1));
+      room.p2pTests.set(pairKey(peer.id, other.id), { ok, netA: netKey(x), netB: netKey(y) });
+      changed = true;
+      log.log(`[SFU] Teste de P2P direto entre "${peer.name}" e "${other.name}" na sala ${room.id}: ${ok ? 'conectou (previsão ignorada)' : 'não conectou'}.`);
+    }
+    if (changed) evaluate(room);
+  }
+
   // What keeps this room from working in P2P right now.
   function p2pBlockers(room) {
     return room.failHistory?.size || failedPairs(room).length || predictedPairs(room).length;
@@ -379,7 +435,9 @@ export function createSfuManager({ rooms, env, sendJson, readJson, log = console
     const predicted = predictedPairs(room);
     if (predicted.length) {
       const who = [...new Set(predicted.flat().filter(p => p.net.nat !== 'cone'))];
-      return `rede sem P2P: ${who.map(p => `${p.name} (${NAT_LABEL[p.net.nat]})`).join(', ')}`;
+      const testing = predicted.filter(([a, b]) => !testResult(room, a, b) && a.p2pTest && b.p2pTest && a.net.nat !== 'relay' && b.net.nat !== 'relay');
+      const tested = testing.length ? `testando P2P direto entre ${testing.slice(0, 3).map(([a, b]) => `${a.name} e ${b.name}`).join(', ')}` : 'teste de P2P direto não conectou';
+      return `rede sem P2P: ${who.map(p => `${p.name} (${NAT_LABEL[p.net.nat]})`).join(', ')} · ${tested}`;
     }
     if (room.failHistory?.size) return `falha real de P2P entre ${[...room.failHistory.values()].map(f => `${name(f.a)} e ${name(f.b)}`).join(', ')} (vale até alguém trocar de rede ou sair)`;
     if (!['size', 'fail', 'restored'].includes(room.modeCause)) return `entrou no SFU por "${room.modeReason || room.modeCause || '?'}"`;
@@ -415,6 +473,7 @@ export function createSfuManager({ rooms, env, sendJson, readJson, log = console
     if (!room.peers.size) return false;
     const { meshMax, meshReturn } = config.settings;
     rememberFails(room);
+    pruneTests(room);
     if (room.modeLock) {
       if (room.modeLock === 'sfu' && (!available() || !allCapable(room))) return false;
       return setMode(room, room.modeLock, 'definido no painel admin', 'admin');
@@ -774,6 +833,8 @@ export function createSfuManager({ rooms, env, sendJson, readJson, log = console
     available,
     modeOnCreate,
     evaluate,
+    testsFor,
+    reportTests,
     roomKey,
     tokenFor,
     reportTraffic,

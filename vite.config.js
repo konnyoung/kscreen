@@ -928,6 +928,8 @@ function createSignalingMiddleware(env) {
           // without re-joining (hybrid). Older SFU pages switch by re-joining (see the poll).
           sfuCapable: data.sfu === true,
           hybrid: data.hybrid === true,
+          // Runs a direct P2P test when the room is in the SFU only by prediction (p2pTest).
+          p2pTest: data.p2pTest === true,
           state: existing?.state || null,
           fails: existing?.fails || new Set(),
           // Server-only (not in the roster): predicts pairs that can't do direct P2P.
@@ -1040,6 +1042,11 @@ function createSignalingMiddleware(env) {
             sfu.evaluate(room);
           }
         }
+        // Results of direct P2P tests ("id.1" connected, "id.0" didn't): see testsFor.
+        const tests = String(url.searchParams.get('nt') || '').split(',').slice(0, 16)
+          .map(part => /^(.+)\.([01])$/.exec(part)).filter(m => m && cleanPeerId(m[1]))
+          .map(m => [cleanPeerId(m[1]), m[2] === '1']);
+        if (tests.length) sfu.reportTests(room, peer, tests);
         // kbps sent/received through the media server ("up.down"), summed per node.
         const traffic = /^(\d{1,7})\.(\d{1,7})$/.exec(url.searchParams.get('sfu') || '');
         if (traffic && room.mode === 'sfu') sfu.reportTraffic(peer, traffic[1], traffic[2]);
@@ -1051,7 +1058,8 @@ function createSignalingMiddleware(env) {
         }
         const signals = peer.queue;
         peer.queue = [];
-        sendJson(res, 200, { signals, peers: roster(room), mode: room.mode, ...(room.mode === 'sfu' ? { sfu: sfu.roomKey(room) } : {}) });
+        const p2pTest = sfu.testsFor(room, peer);
+        sendJson(res, 200, { signals, peers: roster(room), mode: room.mode, ...(room.mode === 'sfu' ? { sfu: sfu.roomKey(room) } : {}), ...(p2pTest.length ? { p2pTest } : {}) });
         return;
       }
 

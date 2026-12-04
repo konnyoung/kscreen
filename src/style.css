@@ -4008,3 +4008,55 @@ input:focus-visible + .k-switch { outline: 2px solid var(--accent); outline-offs
   .admin-row .sfu-room-actions { justify-content: flex-start; }
 }
 .admin-row-sub .limited { color: var(--yellow); }
+
+/* "Estatísticas para nerds": over the watched stream's video, following its card. */
+.nerd-stats {
+  position: fixed;
+  z-index: 280;
+  box-sizing: border-box;
+  width: max-content;
+  min-width: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding: 8px 10px 10px;
+  border-radius: 8px;
+  background: rgba(8, 9, 11, 0.82);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  backdrop-filter: blur(6px);
+  color: var(--text-primary);
+  font: 11px/1.45 var(--font-mono);
+  box-shadow: 0 6px 24px rgba(0, 0, 0, 0.45);
+}
+.nerd-stats.hidden, .nerd-stats.nerd-offscreen { display: none; }
+.nerd-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 4px; }
+.nerd-title { font: 600 12px var(--font-ui); color: var(--text-primary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.nerd-buttons { display: flex; gap: 2px; flex: none; }
+.nerd-btn {
+  display: grid; place-items: center;
+  width: 22px; height: 22px; border: 0; border-radius: 4px; padding: 0;
+  background: transparent; color: var(--text-secondary); font-size: 16px; line-height: 1; cursor: pointer;
+}
+.nerd-btn.hidden { display: none; }
+.nerd-btn:hover { background: var(--bg-hover); color: var(--text-primary); }
+.nerd-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.nerd-section { margin: 8px 0 2px; color: var(--accent); font: 600 10px var(--font-ui); text-transform: uppercase; letter-spacing: 0.06em; }
+.nerd-row { display: flex; gap: 12px; justify-content: space-between; }
+.nerd-label { color: var(--text-secondary); white-space: nowrap; }
+.nerd-value { text-align: right; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
+.nerd-wait { color: var(--text-secondary); padding: 4px 0; }
+
+/* Thumbnail summary: a few lines, clicks go through to the card (only the buttons take them). */
+.nerd-stats.nerd-compact {
+  display: flex; align-items: flex-start; gap: 4px;
+  overflow: hidden;
+  padding: 3px 3px 3px 7px;
+  border-radius: 6px;
+  font-size: 10px; line-height: 1.4;
+  pointer-events: none;
+}
+.nerd-compact .nerd-head { order: 2; margin: 0; }
+.nerd-compact .nerd-title { display: none; }
+.nerd-compact .nerd-btn { width: 18px; height: 18px; font-size: 14px; pointer-events: auto; }
+.nerd-compact .nerd-body { order: 1; min-width: 0; padding-top: 1px; }
+.nerd-line { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-variant-numeric: tabular-nums; }
+.nerd-compact .nerd-wait { padding: 0; }

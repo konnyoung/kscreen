@@ -12,7 +12,12 @@
 // messages behind objects that behave like RTCDataChannel, so setupDataChannel and P2PFiles
 // work unchanged.
 
-import { P2PEngine, SHARE_AUDIO_QUALITIES } from './webrtc.js';
+import { P2PEngine, SHARE_AUDIO_QUALITIES, ICE_SERVERS } from './webrtc.js';
+
+// Direct P2P test (see p2pTestStart): a direct route connects in a few seconds; past this it failed.
+const P2P_TEST_TIMEOUT_MS = 12_000;
+// The server lists a pair until both results arrive: no new test for the same person before this.
+const P2P_TEST_COOLDOWN_MS = 30_000;
 
 const MIC_BITRATE = 64_000;
 // P2P -> SFU without a gap: open P2P connections stay up (still carrying video, voice and
@@ -157,6 +162,11 @@ export class KScreenEngine extends P2PEngine {
     this.sfuStatsInterval = null;
     // P2P -> SFU handoffs in progress: peer id -> { mesh, peer, got, sentReady, timer }
     this.handoffs = new Map();
+    // Direct P2P tests: peer id -> { pc, connId, timer, pending } while running;
+    // peer id -> { ok, at } once done (reported with the poll, see pollQuery).
+    this.p2pTests = new Map();
+    this.p2pTestResults = new Map();
+    this.p2pTestSent = '';
     // A room that may need the media server: load its client ahead, so switching costs no download.
     this.netProbe?.then((net) => { if (net && net.nat !== 'cone') this.sfuPreload(); });
   }
@@ -177,11 +187,13 @@ export class KScreenEngine extends P2PEngine {
     // mode/sfuNode: after a server restart the room is recreated by whoever re-joins first, and
     // must come back in the mode (and on the media server) everyone is already using.
     const node = this.sfuKey?.split('@')[0];
-    return { sfu: true, hybrid: true, ...(this.roomMode ? { mode: this.roomMode } : {}), ...(node ? { sfuNode: node } : {}) };
+    return { sfu: true, hybrid: true, p2pTest: true, ...(this.roomMode ? { mode: this.roomMode } : {}), ...(node ? { sfuNode: node } : {}) };
   }
 
   async register() {
     const data = await super.register();
+    // The server may have lost the test results (restart): send them again.
+    this.p2pTestSent = '';
     this.applyRoomMode(data.mode, data.sfu);
     return data;
   }
@@ -189,6 +201,8 @@ export class KScreenEngine extends P2PEngine {
   // The poll carries the room's mode and, in the SFU, which media server ("node@rev").
   handlePollExtras(data) {
     if (data?.mode) this.applyRoomMode(data.mode, data.sfu);
+    // In the SFU only because the network probe predicted no P2P: test it for real.
+    if (Array.isArray(data?.p2pTest)) for (const id of data.p2pTest.slice(0, 8)) this.p2pTestStart(id);
     // In the SFU, check the network again every 30 s: it may allow P2P now (5G -> Wi-Fi), and
     // not every browser says when the network changes (Safari on iPhone never does).
     if (this.isSfu() && Date.now() - this.netAt > SFU_NET_RECHECK_MS) this.refreshNetwork(true);
@@ -224,7 +238,112 @@ export class KScreenEngine extends P2PEngine {
   pollQuery() {
     let query = super.pollQuery();
     if (this.isSfu() && this.sfuTraffic) query += `&sfu=${this.sfuTraffic.up}.${this.sfuTraffic.down}`;
+    const tests = [...this.p2pTestResults].filter(([id]) => this.roster.has(id)).map(([id, r]) => `${id}.${r.ok ? 1 : 0}`).join(',');
+    if (tests && tests !== this.p2pTestSent) query += `&nt=${encodeURIComponent(tests)}`;
+    this.p2pTestSent = tests;
     return query;
+  }
+
+  // --- DIRECT P2P TEST ---
+  // The network probe (probeNetwork) only guesses: many NATs that look "symmetric" keep the port
+  // and connect fine. When the room is in the SFU because of that guess, the server lists the pairs
+  // to test (poll "p2pTest") and each pair opens a throwaway direct connection (STUN only, no
+  // media). If it connects, the server drops the prediction and the room goes back to P2P.
+  // Signals use lane "test": the main connection never sees them, and old pages ignore lanes.
+
+  p2pTestStart(id) {
+    if (!this.roster.has(id) || this.p2pTests.has(id) || this.forceRelay()) return;
+    const last = this.p2pTestResults.get(id);
+    if (last && Date.now() - last.at < P2P_TEST_COOLDOWN_MS) return;
+    this.p2pTestResults.delete(id);
+    const test = { pc: null, connId: null, pending: [], timer: null };
+    test.timer = setTimeout(() => this.p2pTestFinish(id, test, false), P2P_TEST_TIMEOUT_MS);
+    this.p2pTests.set(id, test);
+    this.log(`Testando P2P direto com "${this.peerName(id)}"...`);
+    // Same rule as the mesh: the smaller id dials, the other waits for the offer.
+    if (this.myPeerId < id) this.p2pTestDial(id, test).catch(() => this.p2pTestFinish(id, test, false));
+  }
+
+  p2pTestConnection(id, test, connId) {
+    const pc = new RTCPeerConnection({ iceServers: ICE_SERVERS });
+    test.pc = pc;
+    test.connId = connId;
+    pc.onicecandidate = ({ candidate }) => {
+      if (candidate && this.p2pTests.get(id) === test) this.sendSignal(id, 'candidate', { connId, lane: 'test', candidate: candidate.toJSON() });
+    };
+    pc.onconnectionstatechange = () => {
+      // No TURN in ICE_SERVERS: "connected" can only be a direct route.
+      if (pc.connectionState === 'connected') this.p2pTestFinish(id, test, true);
+      else if (pc.connectionState === 'failed') this.p2pTestFinish(id, test, false);
+    };
+    return pc;
+  }
+
+  async p2pTestDial(id, test) {
+    const connId = `t${Math.random().toString(36).slice(2, 10)}`;
+    const pc = this.p2pTestConnection(id, test, connId);
+    pc.createDataChannel('test');
+    await pc.setLocalDescription(await pc.createOffer());
+    if (this.p2pTests.get(id) !== test) return;
+    this.sendSignal(id, 'offer', { connId, lane: 'test', description: pc.localDescription });
+  }
+
+  async p2pTestSignal({ fromPeerId: id, type, payload }) {
+    let test = this.p2pTests.get(id);
+    if (type === 'offer') {
+      // The other side started first (we may not have the server's list yet): join in.
+      if (!test) {
+        if (this.forceRelay() || !this.roster.has(id)) return;
+        // They are testing now: no cooldown on our side.
+        this.p2pTestResults.delete(id);
+        this.p2pTestStart(id);
+        test = this.p2pTests.get(id);
+        if (!test) return;
+      }
+      if (test.pc) {
+        if (test.connId === payload.connId) return;
+        try { test.pc.close(); } catch { /* already closed */ }
+      }
+      const pc = this.p2pTestConnection(id, test, payload.connId);
+      await pc.setRemoteDescription(payload.description);
+      await pc.setLocalDescription(await pc.createAnswer());
+      if (this.p2pTests.get(id) !== test) return;
+      this.sendSignal(id, 'answer', { connId: payload.connId, lane: 'test', description: pc.localDescription });
+      for (const c of test.pending.splice(0)) await pc.addIceCandidate(c).catch(() => {});
+      return;
+    }
+    if (!test) return;
+    if (type === 'answer' && test.pc && test.connId === payload.connId && test.pc.signalingState === 'have-local-offer') {
+      await test.pc.setRemoteDescription(payload.description);
+      for (const c of test.pending.splice(0)) await test.pc.addIceCandidate(c).catch(() => {});
+      return;
+    }
+    if (type === 'candidate' && payload.candidate) {
+      if (test.pc?.remoteDescription && test.connId === payload.connId) await test.pc.addIceCandidate(payload.candidate).catch(() => {});
+      else if (test.pending.length < 50) test.pending.push(payload.candidate);
+    }
+  }
+
+  p2pTestFinish(id, test, ok) {
+    if (this.p2pTests.get(id) !== test) return;
+    this.p2pTests.delete(id);
+    clearTimeout(test.timer);
+    // Closed a moment later: the other side may be a few hundred ms behind in seeing "connected".
+    const pc = test.pc;
+    if (pc) setTimeout(() => { try { pc.close(); } catch { /* already closed */ } }, 3000);
+    if (!this.activeRoomId) return;
+    this.p2pTestResults.set(id, { ok, at: Date.now() });
+    this.log(ok
+      ? `P2P direto com "${this.peerName(id)}" funciona: a previsão de rede estava errada, a sala pode voltar para P2P.`
+      : `Teste de P2P direto com "${this.peerName(id)}" não conectou: a sala continua no servidor de mídia.`, ok ? 'info' : 'warn');
+  }
+
+  p2pTestStopAll() {
+    for (const [id, test] of [...this.p2pTests]) {
+      this.p2pTests.delete(id);
+      clearTimeout(test.timer);
+      try { test.pc?.close(); } catch { /* already closed */ }
+    }
   }
 
   async joinRoom(...args) {
@@ -243,6 +362,7 @@ export class KScreenEngine extends P2PEngine {
   switchMode(mode) {
     this.log(`A sala mudou para ${mode === 'sfu' ? 'o servidor de mídia (SFU)' : 'P2P direto'}. Reconectando...`, 'warn');
     this.sfuEndAllHandoffs();
+    this.p2pTestStopAll();
     for (const [id, peer] of [...this.peers]) {
       // To the SFU: working P2P connections stay until the media server shows the same person
       // (sfuAddPeer takes them over), so streams and voice never stop. The rest goes now.
@@ -271,6 +391,9 @@ export class KScreenEngine extends P2PEngine {
 
   disconnect(options) {
     this.sfuEndAllHandoffs();
+    this.p2pTestStopAll();
+    this.p2pTestResults.clear();
+    this.p2pTestSent = '';
     super.disconnect(options);
     this.sfuClose();
     this.roomMode = null;
@@ -298,6 +421,8 @@ export class KScreenEngine extends P2PEngine {
   }
 
   async handleIncomingSignal(msg) {
+    // Test connections (lane "test") first: never the main connection's offer/answer/candidate.
+    if (msg?.payload?.lane === 'test' && msg.fromPeerId && msg.payload.connId) return this.p2pTestSignal(msg);
     if (this.isSfu()) return;
     return super.handleIncomingSignal(msg);
   }
@@ -382,21 +507,37 @@ export class KScreenEngine extends P2PEngine {
   // Black screen (see checkVideoHealth): subscribe again, which makes the server ask the sender
   // for a keyframe. From the second try on, take the lighter layer (half size), which is what
   // switching to 480p did by hand.
-  healVideo(peer, tries = 1) {
-    if (!this.isSfu()) return super.healVideo(peer, tries);
+  healVideo(peer, tries = 1, flow = null) {
+    if (!this.isSfu() || !peer.virtual) return super.healVideo(peer, tries, flow);
     const lk = this.sfu?.lk;
     const publication = lk && peer.participant?.getTrackPublication(lk.Track.Source.ScreenShare);
     if (!publication) return;
+    // The streamer's log says who has a black screen and why (it was silent before).
+    this.askVideoFix(peer, 'report', flow);
     // 2nd try: 720p (within H.264 level 3.1); 3rd on: 360p.
     if (tries >= 2) {
       const low = tries >= 3;
       publication.setVideoQuality(low ? lk.VideoQuality.LOW : lk.VideoQuality.MEDIUM);
+      peer.forcedQuality = true;
       this.log(`Recebendo a transmissão de "${peer.name}" em ${low ? '360p' : '720p'}.`, 'warn');
     }
     publication.setSubscribed(false);
     setTimeout(() => {
       if (this.peers.get(peer.id) === peer && this.watching.has(peer.id)) publication.setSubscribed(true);
     }, 500);
+  }
+
+  // The lighter layer above used to stick for as long as one watched: after packet loss on the
+  // server it stayed at 360p for good. Once the picture has been fine for a while, the best layer
+  // the connection fits (the server still picks it) is back.
+  videoRecovered(peer) {
+    if (!this.isSfu() || !peer.forcedQuality) return;
+    const lk = this.sfu?.lk;
+    const publication = lk && peer.participant?.getTrackPublication(lk.Track.Source.ScreenShare);
+    if (!publication) return;
+    peer.forcedQuality = false;
+    publication.setVideoQuality(lk.VideoQuality.HIGH);
+    this.log(`Transmissão de "${peer.name}" estável: voltando à melhor qualidade.`);
   }
 
   restartIce() {
@@ -643,6 +784,7 @@ export class KScreenEngine extends P2PEngine {
       }
     };
     if (mesh) this.sfuAdoptMesh(peer, mesh);
+    else this.seedServerState(peer);
     this.peers.set(id, peer);
     peer.dc = new PeerChannel(this, id, TOPIC_CONTROL);
     this.setupDataChannel(peer, peer.dc);
@@ -937,21 +1079,26 @@ export class KScreenEngine extends P2PEngine {
     if (source === S.ScreenShare) {
       const fps = this.shareSettings.fps;
       const { width = 1920, height = 1080 } = track.getSettings();
-      // The server forwards one copy: 1080p60 looks fine at 8 Mbps. Bigger bursts only make the
-      // keyframes huge, and a lost keyframe is a black screen until the next one arrives.
-      const bitrate = Math.min(this.getTargetBitrate(), height > 1100 ? 12_000_000 : 8_000_000);
+      // The server forwards one copy. 8 Mbps at 1080p60 made fast games blur and fall to 720p.
+      // Still capped below the mesh ceiling: bigger keyframes are more likely to lose a packet,
+      // and every viewer's copy goes through the server's link.
+      const bitrate = Math.min(this.getTargetBitrate(), height > 1100 ? 20_000_000 : 14_000_000);
       const short = Math.min(width, height);
       const scaled = (lines) => {
         const k = lines / short;
         return [Math.round(width * k / 2) * 2, Math.round(height * k / 2) * 2];
       };
       // Simulcast ladder, so every viewer always has a version that fits:
-      // 360p at ~0.5 Mbps (always), 720p (when the source is bigger) and the original on top.
+      // 360p at ~1 Mbps (always), 720p at ~4.5 Mbps (when the source is bigger) and the original on top.
       // Both lower layers stay within H.264 level 3.1 (up to 720p), what browsers announce and
       // some hardware decoders enforce: above it they show nothing.
       const layers = [];
-      if (short > 400) layers.push(new VideoPreset(...scaled(360), fps > 30 ? 700_000 : 500_000, Math.min(fps, 30)));
-      if (short > 800) layers.push(new VideoPreset(...scaled(720), fps > 30 ? 2_500_000 : 1_500_000, fps));
+      // Software simulcast choked this device's CPU (see sfuCheckSimulcastCpu): one layer only.
+      if (this.sfuSingleLayer) {
+        return { source, name: 'screen', videoCodec: 'h264', simulcast: false, screenShareEncoding: { maxBitrate: bitrate, maxFramerate: fps, priority: 'high' }, degradationPreference: 'maintain-framerate' };
+      }
+      if (short > 400) layers.push(new VideoPreset(...scaled(360), fps > 30 ? 1_000_000 : 700_000, Math.min(fps, 30)));
+      if (short > 800) layers.push(new VideoPreset(...scaled(720), fps > 30 ? 4_500_000 : 3_000_000, fps));
       return {
         source,
         name: 'screen',
@@ -1007,6 +1154,59 @@ export class KScreenEngine extends P2PEngine {
     this.sfuTraffic = { up: kbps(sent, last.sent), down: kbps(received, last.received) };
   }
 
+  // "Estatísticas para nerds" through the media server: the subscribed stream tracks' own reports,
+  // and which simulcast layer the server is sending us.
+  async nerdReports(peer) {
+    if (!peer.virtual) return super.nerdReports(peer);
+    const lk = this.sfu?.lk;
+    const S = lk?.Track.Source;
+    const get = async (source) => {
+      try { return await peer.participant?.getTrackPublication(source)?.track?.getRTCStatsReport?.() || null; } catch { return null; }
+    };
+    const publication = S && peer.participant?.getTrackPublication(S.ScreenShare);
+    const quality = publication?.videoQuality;
+    const layer = quality == null ? null : { [lk.VideoQuality.LOW]: 'baixa', [lk.VideoQuality.MEDIUM]: 'média', [lk.VideoQuality.HIGH]: 'alta' }[quality] || null;
+    return { video: S ? await get(S.ScreenShare) : null, audio: S ? await get(S.ScreenShareAudio) : null, route: 'SFU', layer };
+  }
+
+  async sfuForceKeyframe(sender) {
+    if (!sender?.track || this.sfuForcingKeyframe) return;
+    this.sfuForcingKeyframe = true;
+    try {
+      let params = sender.getParameters();
+      if (!params?.encodings?.length) return;
+      const active = params.encodings.map(e => e.active !== false);
+      params.encodings.forEach(e => { e.active = false; });
+      await sender.setParameters(params);
+      await new Promise(r => setTimeout(r, 120));
+      params = sender.getParameters();
+      params.encodings.forEach((e, i) => { e.active = active[i] ?? true; });
+      await sender.setParameters(params);
+    } catch { /* republishing: the next round tries again */ } finally {
+      this.sfuForcingKeyframe = false;
+    }
+  }
+
+  // H.264 simulcast in Chrome runs one software encoder (OpenH264) per layer: the GPU encoder
+  // isn't used with simulcast. Three encodes of a big screen saturate the CPU, and the browser
+  // drops the top layer and the resolution (seen: a 2580x1080 share sent as 1720x720, "limited by
+  // CPU", with a perfect network). After ~10 s of that, the screen is published again as one layer,
+  // which the GPU encoder can take (or at least one software encode instead of three). Kept for
+  // the rest of the session: the next share starts with one layer. Viewers then lose the lighter
+  // layers, as in P2P.
+  sfuCheckSimulcastCpu(sending) {
+    if (this.sfuSingleLayer || !sending) return;
+    const software = /SimulcastEncoderAdapter|OpenH264|libvpx/i.test(sending.decoder || '') && sending.diag?.hardware !== true;
+    const cpu = sending.limitation === 'cpu' || (sending.diag?.cpuPct ?? 0) >= 50;
+    this.sfuCpuStrikes = software && cpu ? (this.sfuCpuStrikes || 0) + 1 : 0;
+    if (this.sfuCpuStrikes < 5) return;
+    this.sfuSingleLayer = true;
+    this.sfuCpuStrikes = 0;
+    this.log(`Tela limitada pelo processador (encoder por software: ${sending.decoder}). Transmitindo em camada única para o servidor de mídia, sem as versões mais leves.`, 'warn');
+    this.sfuRepublish.add('screen_share');
+    this.sfuSync();
+  }
+
   async sfuCollectStats() {
     const room = this.sfu?.room;
     if (!this.isSfu() || !room || room.state !== 'connected') return;
@@ -1017,6 +1217,14 @@ export class KScreenEngine extends P2PEngine {
     if (screen && this.localStream) {
       try { sending = this.videoFlow(await screen.getRTCStatsReport(), 'outbound-rtp', this.sfuSending); } catch { /* republishing */ }
       this.sfuSending = sending;
+      this.sfuCheckSimulcastCpu(sending);
+      // Same resolution lock as the mesh (see videoDegradation); a republish starts unlocked.
+      this.tuneDegradation(sending);
+      // Same keyframe watchdog as the mesh (keyframeOwed): the server forwards the viewers' PLIs.
+      // One publication for everyone, so its encodings restart together (a ~0.1 s hiccup).
+      this.sfuKeyWatch ||= { name: null };
+      if (this.keyframeOwed(this.sfuKeyWatch, sending)) this.sfuForceKeyframe(screen.sender);
+      await this.syncDegradation(screen.sender);
     }
     for (const peer of this.peers.values()) {
       if (!peer.virtual) continue;

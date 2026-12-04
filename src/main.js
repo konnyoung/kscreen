@@ -1166,6 +1166,7 @@ function getParticipantList() {
 
   for (const p of engine.peers.values()) {
     if (p.preview) lastPreviews.set(p.id, p.preview);
+    else if (!p.isStreaming) lastPreviews.delete(p.id);
     list.push({
       id: p.id,
       name: p.name || 'Amigo',
@@ -1181,7 +1182,8 @@ function getParticipantList() {
       screenAudioTrack: p.screenAudioTrack || p.transceivers?.screenAudio?.receiver.track || null,
       micTrack: p.micTrack || p.transceivers?.mic?.receiver.track || null,
       watching: engine.watching.has(p.id),
-      preview: p.preview,
+      // A new connection to them (SFU <-> P2P) has no preview yet: keep the last one meanwhile.
+      preview: p.preview || (p.isStreaming ? lastPreviews.get(p.id) || null : null),
       cameraOn: !!(p.cameraOn && p.cameraStream),
       cameraStream: p.cameraStream,
       status: p.status,
@@ -1433,6 +1435,12 @@ function checkRoomSounds() {
   for (const p of engine.peers.values()) {
     if (p.status === 'connected' || soundState.connected.has(p.id)) connected.add(p.id);
     if (p.isStreaming) streaming.add(p.id);
+  }
+  // Between connections (SFU <-> P2P, reconnecting) they are still in the room: no leave/join
+  // or stream stop/start sounds for that.
+  for (const g of engine.ghosts?.() || []) {
+    if (soundState.connected.has(g.id)) connected.add(g.id);
+    if (g.state?.s) streaming.add(g.id);
   }
   if (!settling) {
     if ([...connected].some(id => !soundState.connected.has(id))) playSound('join');
@@ -3004,6 +3012,13 @@ function openContextMenu(e, id, tileId = `${id}:user`) {
   $('ctx-row-popout').classList.toggle('hidden', !canPop);
   $('ctx-row-popout').textContent = tr(popouts.has(tileId) ? 'Trazer de volta' : 'Abrir em outra janela');
   $('ctx-row-watch').classList.toggle('hidden', !canStop);
+  // Stats of a stream we receive (ours has nothing to receive).
+  // Optional: a page whose HTML is older than this script has no such item, and the menu must still open.
+  const nerdRow = $('ctx-row-nerd');
+  if (nerdRow) {
+    nerdRow.classList.toggle('hidden', !canStop);
+    nerdRow.textContent = tr(nerdTarget?.tileId === tileId ? 'Ocultar estatísticas para nerds' : 'Estatísticas para nerds');
+  }
   $('ctx-sep-watch').classList.toggle('hidden', !canStop && !canPop);
   // A stream's menu has nothing between the volume and the view options: one separator.
   $('ctx-sep-person').classList.toggle('hidden', !remote || screen);
@@ -3066,6 +3081,208 @@ $('ctx-row-profile')?.addEventListener('click', () => {
   const info = id && peerProfile(id);
   if (info) openProfile(info, { x: rect.left, y: rect.top });
 });
+
+// "Estatísticas para nerds": everything about the stream being watched, over its video (like
+// YouTube's). One panel at a time, following the stream's card wherever the layout puts it.
+let nerdTarget = null; // { pid, tileId, timer, frame, stats, compact, expanded }
+const nerdPanel = $('nerd-stats');
+const nerdBody = $('nerd-body');
+const nerdExpand = $('nerd-expand');
+// Below this the card is a thumbnail (strip, phone): a short summary that lets clicks through.
+// The whole panel is ~400×475: on a smaller card (a phone on its side, 474×267) it hid ~80% of it.
+const NERD_FULL_MIN = { width: 560, height: 320 };
+
+$('ctx-row-nerd')?.addEventListener('click', () => {
+  const pid = contextMenuTargetId;
+  const tileId = contextMenuTileId;
+  closeContextMenu();
+  if (nerdTarget?.tileId === tileId) closeNerdStats();
+  else if (pid) openNerdStats(pid, tileId);
+});
+$('nerd-close')?.addEventListener('click', () => closeNerdStats());
+// Small card: the summary can open into the whole panel (over the page, inside the window).
+nerdExpand?.addEventListener('click', () => {
+  if (!nerdTarget) return;
+  nerdTarget.expanded = !nerdTarget.expanded;
+  nerdTarget.compact = null; // repaint in the new mode
+  placeNerdStats();
+});
+
+function openNerdStats(pid, tileId) {
+  if (!nerdPanel || !nerdBody) return;
+  closeNerdStats();
+  nerdTarget = { pid, tileId, timer: null, frame: 0, stats: undefined, compact: null, expanded: false };
+  nerdPanel.classList.remove('hidden');
+  const tick = async () => {
+    const target = nerdTarget;
+    if (!target) return;
+    // Stopped watching or left: the panel goes with the stream.
+    if (!engine.watching.has(target.pid) || !engine.peers.has(target.pid)) return closeNerdStats();
+    const stats = await engine.nerdStats(target.pid).catch(() => null);
+    if (nerdTarget !== target) return;
+    target.stats = stats;
+    paintNerdStats();
+    target.timer = setTimeout(tick, 1000);
+  };
+  tick();
+  const follow = () => {
+    if (!nerdTarget) return;
+    placeNerdStats();
+    nerdTarget.frame = requestAnimationFrame(follow);
+  };
+  follow();
+}
+
+function closeNerdStats() {
+  if (!nerdTarget) return;
+  clearTimeout(nerdTarget.timer);
+  cancelAnimationFrame(nerdTarget.frame);
+  const peer = engine.peers.get(nerdTarget.pid);
+  if (peer) peer.nerdPrev = null;
+  nerdTarget = null;
+  nerdPanel.classList.add('hidden');
+}
+
+function paintNerdStats() {
+  const t = nerdTarget;
+  if (!t) return;
+  nerdBody.innerHTML = t.stats === undefined
+    ? `<div class="nerd-wait">${escapeHtml(tr('Medindo...'))}</div>`
+    : t.compact ? renderNerdSummary(t.stats) : renderNerdStats(t.stats);
+}
+
+// Over the top-left corner of the stream's biggest visible card (grid and spotlight may both show it).
+function placeNerdStats() {
+  const t = nerdTarget;
+  let best = null;
+  let area = 0;
+  for (const card of document.querySelectorAll(`[data-id="${CSS.escape(t.tileId)}"]`)) {
+    const r = card.getBoundingClientRect();
+    if (r.width * r.height > area && card.offsetParent !== null) {
+      best = r;
+      area = r.width * r.height;
+    }
+  }
+  // In another window the card here is only a placeholder.
+  const away = !best || popouts.has(t.tileId);
+  nerdPanel.classList.toggle('nerd-offscreen', away);
+  if (away) return;
+
+  const small = best.width < NERD_FULL_MIN.width || best.height < NERD_FULL_MIN.height;
+  const compact = small && !t.expanded;
+  if (compact !== t.compact) {
+    t.compact = compact;
+    nerdPanel.classList.toggle('nerd-compact', compact);
+    paintNerdStats();
+  }
+  nerdExpand?.classList.toggle('hidden', !small);
+  if (nerdExpand) {
+    const label = tr(t.expanded ? 'Mostrar resumo' : 'Mostrar tudo');
+    nerdExpand.title = label;
+    nerdExpand.setAttribute('aria-label', label);
+    nerdExpand.setAttribute('aria-pressed', String(!!t.expanded));
+  }
+
+  const vw = window.innerWidth;
+  const vh = window.innerHeight;
+  let maxW;
+  let maxH;
+  let inset;
+  if (!small) {
+    // Big card: the whole panel, inside the card.
+    inset = 10;
+    maxW = best.width - inset * 2;
+    maxH = best.height - inset * 2;
+  } else if (compact) {
+    inset = 6;
+    maxW = best.width - inset * 2;
+    maxH = best.height - inset * 2;
+  } else {
+    // Small card, expanded: may cover the page around it, never leaves the window.
+    inset = 6;
+    maxW = Math.min(420, vw - 16);
+    maxH = Math.min(Math.round(vh * 0.7), vh - 16);
+  }
+  nerdPanel.style.maxWidth = `${Math.max(0, maxW)}px`;
+  nerdPanel.style.maxHeight = `${Math.max(0, maxH)}px`;
+  const w = nerdPanel.offsetWidth;
+  const h = nerdPanel.offsetHeight;
+  const left = Math.min(Math.max(8, best.left + inset), Math.max(8, vw - w - 8));
+  const top = Math.min(Math.max(8, best.top + inset), Math.max(8, vh - h - 8));
+  nerdPanel.style.left = `${left}px`;
+  nerdPanel.style.top = `${top}px`;
+}
+
+// Thumbnail: what tells a good stream from a bad one, in two or three short lines.
+function renderNerdSummary(s) {
+  if (!s || (!s.video && !s.audio)) return `<div class="nerd-wait">${escapeHtml(tr('Sem dados ainda.'))}</div>`;
+  const v = s.video || {};
+  const c = s.connection || {};
+  const has = (x) => x !== null && x !== undefined && x !== '';
+  const mbps = (kbps) => (!has(kbps) ? null : kbps >= 1000 ? `${(kbps / 1000).toFixed(1)} Mbps` : `${kbps} kbps`);
+  const line = (...parts) => {
+    const text = parts.filter(has).join(' · ');
+    return text ? `<div class="nerd-line">${escapeHtml(text)}</div>` : '';
+  };
+  return [
+    line(v.width ? `${v.width}×${v.height}` : null, has(v.fps) ? `${v.fps} FPS` : null, mbps(v.kbps)),
+    line(v.codec?.split(' · ')[0], has(v.lossPct) ? `${tr('perda')} ${v.lossPct}%` : null, has(v.bufferMs) ? `buffer ${Math.round(v.bufferMs)} ms` : null),
+    line(c.route, c.layer ? `${tr('camada')} ${tr(c.layer)}` : null, has(c.rttMs) ? `RTT ${c.rttMs} ms` : null)
+  ].join('');
+}
+
+function renderNerdStats(s) {
+  if (!s || (!s.video && !s.audio)) return `<div class="nerd-wait">${escapeHtml(tr('Sem dados da transmissão ainda.'))}</div>`;
+  const has = (v) => v !== null && v !== undefined && v !== '';
+  const mbps = (kbps) => (!has(kbps) ? null : kbps >= 1000 ? `${(kbps / 1000).toFixed(1)} Mbps` : `${kbps} kbps`);
+  const ms = (v) => (has(v) ? `${v} ms` : null);
+  const pct = (v) => (has(v) ? `${v}%` : null);
+  const yes = (v) => (v == null ? null : v ? tr('placa de vídeo') : tr('processador'));
+  const join = (...parts) => parts.filter(has).join(' · ') || null;
+  const section = (title, rows) => {
+    const body = rows.filter(([, value]) => has(value))
+      .map(([label, value]) => `<div class="nerd-row"><span class="nerd-label">${escapeHtml(tr(label))}</span><span class="nerd-value">${escapeHtml(String(value))}</span></div>`)
+      .join('');
+    return body ? `<div class="nerd-section">${escapeHtml(tr(title))}</div>${body}` : '';
+  };
+  const v = s.video || {};
+  const a = s.audio || {};
+  const c = s.connection || {};
+  return [
+    section('Vídeo', [
+      ['Resolução', v.width ? `${v.width}×${v.height}` : null],
+      ['Quadros por segundo', v.fps],
+      ['Bitrate', mbps(v.kbps)],
+      ['Codec', v.codec],
+      ['Decodificador', join(v.decoder, yes(v.hardware))],
+      ['Tempo por quadro', ms(v.decodeMs)],
+      ['Qualidade (QP médio)', v.qp],
+      ['Buffer', join(ms(v.bufferMs), has(v.bufferTargetMs) ? `${tr('alvo')} ${v.bufferTargetMs} ms` : null)],
+      ['Jitter', ms(v.jitterMs)],
+      ['Perda de pacotes', join(pct(v.lossPct), has(v.packetsLost) ? `${v.packetsLost} ${tr('no total')}` : null)],
+      ['Quadros', join(has(v.framesDecoded) ? `${v.framesDecoded} ${tr('decodificados')}` : null, has(v.framesDropped) ? `${v.framesDropped} ${tr('descartados')}` : null, has(v.keyFrames) ? `${v.keyFrames} keyframes` : null)],
+      ['Travadas', has(v.freezes) ? `${v.freezes} (${v.freezeSeconds ?? 0} s)` : null],
+      ['Pedidos de reenvio', join(has(v.nack) ? `${v.nack} NACK` : null, has(v.pli) ? `${v.pli} PLI` : null)]
+    ]),
+    section('Áudio da transmissão', [
+      ['Codec', a.codec],
+      ['Bitrate', mbps(a.kbps)],
+      ['Buffer', ms(a.bufferMs)],
+      ['Jitter', ms(a.jitterMs)],
+      ['Perda de pacotes', pct(a.lossPct)],
+      ['Áudio reconstruído', pct(a.concealedPct)],
+      ['Nível', pct(a.level)]
+    ]),
+    section('Conexão', [
+      ['Rota', c.route],
+      ['Camada pedida ao servidor', c.layer],
+      ['Protocolo', join(c.protocol, c.ipv6 == null ? null : c.ipv6 ? 'IPv6' : 'IPv4')],
+      ['Candidatos', c.candidates],
+      ['RTT', ms(c.rttMs)],
+      ['Banda de entrada estimada', mbps(c.incomingKbps)]
+    ])
+  ].join('');
+}
 
 // "Abrir em outra janela": the stream in a window of its own (or back, if it already is).
 $('ctx-row-popout')?.addEventListener('click', () => {

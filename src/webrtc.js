@@ -43,6 +43,8 @@ const RESTART_WATCHDOG_MS = 15000;
 // Direct routes connect in a few seconds (1–3 s is typical); past this the attempt failed. Most
 // impossible pairs never get here: probeNetwork predicts them and the room starts in the SFU.
 const CONNECT_TIMEOUT_MS = 10000;
+// After starting to watch (or a P2P <-> SFU move), how long before a missing picture counts as a black screen.
+const VIDEO_HEALTH_GRACE_MS = 10000;
 // The answering side has no say in rebuilding: past this it asks the dialing side to (redial).
 const RESPONDER_TIMEOUT_MS = CONNECT_TIMEOUT_MS + 5000;
 // A pair whose first direct try fails is "sem conexão" right away: reported to the server (which
@@ -187,11 +189,37 @@ export function preferHardwareCodecs(transceivers) {
   }
 }
 
-// Screen content needs strong minimum bitrate (2.5 Mbps) to avoid blurry text during BWE ramp-up
-export const MAX_RECEIVE_BITRATE = 16_000_000;
+// The receiving browser only lip-syncs audio and video that come in the same stream (same msid).
+// Each transceiver used to get a stream of its own, so the stream audio played as soon as it
+// arrived while a 1440p video took longer to arrive and decode: out of sync. Grouped, the viewer's
+// browser delays whichever is early (usually the audio, by a little more video latency). It is
+// only the stream id in the SDP: viewers on older versions sync too.
+export function groupScreenSenders(transceivers) {
+  const { video, screenAudio } = transceivers || {};
+  if (!video?.sender?.setStreams || !screenAudio?.sender?.setStreams) return;
+  try {
+    const stream = new MediaStream();
+    video.sender.setStreams(stream);
+    screenAudio.sender.setStreams(stream);
+  } catch { /* old browser: unsynced, as before */ }
+}
 
+// Ceiling we advertise as receivers (b=AS): what the other side may send us. Older versions
+// advertise 16 Mbps, so they keep receiving at most that.
+export const MAX_RECEIVE_BITRATE = 30_000_000;
+
+// Instant Replay's bitrate (it caps it again on its own). Unchanged on purpose: clips have a size
+// budget.
 export function targetBitrate(width, height, fps) {
-  return Math.round(Math.min(MAX_RECEIVE_BITRATE, Math.max(2_500_000, width * height * fps * 0.08)));
+  return Math.round(Math.min(16_000_000, Math.max(2_500_000, width * height * fps * 0.08)));
+}
+
+// Live stream ceiling. Games need ~0.12 bits per pixel per frame in H.264 or the encoder blurs
+// fast scenes and drops to 720p; below 60 FPS each frame changes more, so 30 FPS counts as 40.
+// 60 FPS: 720p ≈ 6.6 Mbps, 1080p ≈ 15 Mbps, 2560×1080 ≈ 20 Mbps, 1440p ≈ 26.5 Mbps.
+// It is only a ceiling: congestion control still lowers it when the network can't carry it.
+export function streamBitrate(width, height, fps) {
+  return Math.round(Math.min(MAX_RECEIVE_BITRATE, Math.max(3_000_000, width * height * Math.max(fps, 40) * 0.12)));
 }
 
 // Enhances SDP for screen sharing:
@@ -200,70 +228,67 @@ export function targetBitrate(width, height, fps) {
 // encoder from backing off when the link can't carry it, which congests the connection and
 // makes the framerate stutter (worst in fast games).
 // Also covers VP8 (which lacks an a=fmtp line by default in Chromium).
+// Each m-section is handled on its own. It used to remember payload types for the whole SDP, so
+// VP8 (96) got its parameters in the screen section but not in the camera one: the same payload
+// type with two different descriptions in one BUNDLE group, which Chromium logs as a "codec
+// collision" (INVALID_PARAMETER) and a stricter browser may refuse outright.
 export function enhanceSdpForScreenShare(sdp, bitrateBps = 6_000_000) {
   if (!sdp || typeof sdp !== 'string') return sdp;
   const lines = sdp.split('\r\n');
+  // A trailing CRLF leaves an empty last item: keep it last.
+  const tail = lines[lines.length - 1] === '' ? lines.pop() : null;
   const bitrateKbps = Math.round(bitrateBps / 1000);
-  let inVideo = false;
+  const params = `x-google-start-bitrate=4000;x-google-max-bitrate=${bitrateKbps}`;
   const newLines = [];
-  const primaryVideoPts = new Set();
-  const fmtpHandledPts = new Set();
+  let inVideo = false;
+  let mediaPts = new Set(); // this section's video codecs (not rtx/red/ulpfec)
+  let withFmtp = new Set(); // this section's payload types that already have an a=fmtp line
 
-  function flushMissingFmtp() {
-    for (const pt of primaryVideoPts) {
-      if (!fmtpHandledPts.has(pt)) {
-        newLines.push(`a=fmtp:${pt} x-google-start-bitrate=4000;x-google-max-bitrate=${bitrateKbps}`);
-        fmtpHandledPts.add(pt);
+  function endSection() {
+    if (inVideo) {
+      for (const pt of mediaPts) {
+        if (!withFmtp.has(pt)) newLines.push(`a=fmtp:${pt} ${params}`);
       }
     }
+    mediaPts = new Set();
+    withFmtp = new Set();
   }
 
-  for (let line of lines) {
-    if (line.startsWith('m=video')) {
-      inVideo = true;
+  for (const line of lines) {
+    if (line.startsWith('m=')) {
+      endSection();
+      inVideo = line.startsWith('m=video');
       newLines.push(line);
-      newLines.push(`b=AS:${bitrateKbps}`);
-      newLines.push(`b=TIAS:${bitrateBps}`);
-      continue;
-    } else if (line.startsWith('m=')) {
-      if (inVideo) flushMissingFmtp();
-      inVideo = false;
-    }
-
-    if (inVideo && (line.startsWith('b=AS:') || line.startsWith('b=TIAS:'))) {
+      if (inVideo) {
+        newLines.push(`b=AS:${bitrateKbps}`);
+        newLines.push(`b=TIAS:${bitrateBps}`);
+      }
       continue;
     }
+    if (!inVideo) {
+      newLines.push(line);
+      continue;
+    }
+    if (line.startsWith('b=AS:') || line.startsWith('b=TIAS:')) continue;
 
-    if (inVideo && line.startsWith('a=rtpmap:')) {
-      const match = line.match(/^a=rtpmap:(\d+)\s+([A-Za-z0-9_-]+)\//i);
-      if (match) {
-        const pt = match[1];
-        const codec = match[2].toUpperCase();
-        if (['VP8', 'VP9', 'H264', 'AV1', 'H265'].includes(codec)) {
-          primaryVideoPts.add(pt);
-        }
+    const rtpmap = line.match(/^a=rtpmap:(\d+)\s+([A-Za-z0-9_-]+)\//i);
+    if (rtpmap && ['VP8', 'VP9', 'H264', 'AV1', 'H265'].includes(rtpmap[2].toUpperCase())) mediaPts.add(rtpmap[1]);
+
+    const fmtp = line.match(/^a=fmtp:(\d+)\s*(.*)$/);
+    if (fmtp) {
+      const pt = fmtp[1];
+      withFmtp.add(pt);
+      if (mediaPts.has(pt) && !line.includes('x-google-start-bitrate')) {
+        const rest = fmtp[2].trim();
+        const sep = rest && !rest.endsWith(';') ? ';' : '';
+        newLines.push(`a=fmtp:${pt} ${rest ? rest + sep : ''}${params}`);
+        continue;
       }
     }
-
-    if (inVideo && line.startsWith('a=fmtp:')) {
-      const match = line.match(/^a=fmtp:(\d+)\s*(.*)$/);
-      if (match) {
-        const pt = match[1];
-        fmtpHandledPts.add(pt);
-        if (!line.includes('x-google-start-bitrate')) {
-          const rest = match[2].trim();
-          const sep = rest && !rest.endsWith(';') ? ';' : '';
-          newLines.push(`a=fmtp:${pt} ${rest ? rest + sep : ''}x-google-start-bitrate=4000;x-google-max-bitrate=${bitrateKbps}`);
-          continue;
-        }
-      }
-    }
-
     newLines.push(line);
   }
-
-  if (inVideo) flushMissingFmtp();
-
+  endSection();
+  if (tail !== null) newLines.push(tail);
   return newLines.join('\r\n');
 }
 
@@ -991,6 +1016,7 @@ export class P2PEngine {
       timers: {},
       stats: { pingMs: 0, rttMs: 0, isIpv6: false, isRelay: false, connectionShort: 'Conectando...', connectionName: 'Estabelecendo rota P2P' }
     };
+    this.seedServerState(peer);
     this.peers.set(peer.id, peer);
 
     // Pre-negotiated channel: both sides create it, no ondatachannel race.
@@ -1013,6 +1039,7 @@ export class P2PEngine {
       const camera = pc.addTransceiver(cameraTrack || 'video', { direction: 'sendrecv' });
       peer.transceivers = { video, screenAudio, mic, camera };
       preferHardwareCodecs(peer.transceivers);
+      groupScreenSenders(peer.transceivers);
       this.bindRemoteVideoStreams(peer);
       this.attachLocalTracks(peer);
     }
@@ -1081,6 +1108,7 @@ export class P2PEngine {
       if (transceiver) transceiver.direction = 'sendrecv';
     }
     preferHardwareCodecs(peer.transceivers);
+    groupScreenSenders(peer.transceivers);
     this.bindRemoteVideoStreams(peer);
     this.attachLocalTracks(peer);
   }
@@ -1158,8 +1186,9 @@ export class P2PEngine {
     const width = actual.width || preset.width || 1920;
     const height = actual.height || preset.height || 1080;
     const viewers = this.bitrateViewers();
-    const perViewer = viewers > 1 ? 1.5 / Math.min(viewers, 4) : 1;
-    return Math.round(targetBitrate(width, height, fps) * perViewer);
+    // Mesh: one upload per viewer. Two viewers keep the full ceiling; from three on it is shared.
+    const perViewer = viewers > 2 ? 2 / Math.min(viewers, 4) : 1;
+    return Math.round(streamBitrate(width, height, fps) * perViewer);
   }
 
   async applyVideoEncoding(peer) {
@@ -1172,10 +1201,14 @@ export class P2PEngine {
       const { fps } = this.shareSettings;
       params.encodings[0].maxBitrate = this.getTargetBitrate();
       params.encodings[0].maxFramerate = fps;
-      // Never lock the scale: the encoder drops resolution to keep the FPS steady.
-      delete params.encodings[0].scaleResolutionDownBy;
+      // No fixed scale (the encoder adapts), except for a viewer whose decoder needed a smaller
+      // picture (video_fix "limit"): that one connection is capped, the others are untouched.
+      const limit = peer.videoLimit;
+      const height = track.getSettings().height || 0;
+      if (limit && height > limit) params.encodings[0].scaleResolutionDownBy = height / limit;
+      else delete params.encodings[0].scaleResolutionDownBy;
       try {
-        params.degradationPreference = 'maintain-framerate';
+        params.degradationPreference = this.videoDegradation();
       } catch { /* read-only in some browsers */ }
 
       try {
@@ -1186,6 +1219,54 @@ export class P2PEngine {
         await sender.setParameters(params).catch(() => {});
       }
     } catch { /* Not negotiated yet; applied again once connected. */ }
+  }
+
+  // Chrome lowers the resolution whenever it thinks the encoder is overloaded, even with a GPU
+  // encoder that keeps up and a network carrying 28 Mbps (2580×1080 fell to 1720×720). With a GPU
+  // encoder the resolution and framerate are locked; if the sent FPS then really sinks below what
+  // is captured, the lock is dropped for this share and Chrome adapts again.
+  videoDegradation() {
+    const d = this.degradation;
+    const track = this.localStream?.getVideoTracks()[0];
+    return d && d.track === track?.id && d.hardware && !d.failed ? 'maintain-framerate-and-resolution' : 'maintain-framerate';
+  }
+
+  // One sample of what we send per stats round.
+  tuneDegradation(flow) {
+    const track = this.localStream?.getVideoTracks()[0];
+    if (!track || !flow?.diag) return;
+    if (this.degradation?.track !== track.id) this.degradation = { track: track.id, hardware: false, failed: false, slow: 0 };
+    const d = this.degradation;
+    if (d.failed) return;
+    if (!d.hardware) {
+      // Only browsers that may name the encoder say this (the desktop app always does).
+      if (flow.diag.hardware !== true) return;
+      d.hardware = true;
+      this.log('Encoder de vídeo pela placa: resolução travada na escolhida.');
+      return;
+    }
+    // A still screen captures few frames: only count it when the capture keeps up and the encoder doesn't.
+    const capture = flow.diag.captureFps;
+    const slow = capture != null && flow.fps != null && capture >= this.shareSettings.fps * 0.8 && flow.fps < capture * 0.75;
+    d.slow = slow ? d.slow + 1 : 0;
+    if (d.slow < 3) return;
+    d.failed = true;
+    this.log(`O encoder não manteve o FPS com a resolução travada (${flow.fps} de ${capture} FPS): a resolução volta a se ajustar.`, 'warn');
+  }
+
+  // Applies the current choice to a video sender, only when it differs.
+  async syncDegradation(sender) {
+    if (!sender?.track) return;
+    const wanted = this.videoDegradation();
+    try {
+      const params = sender.getParameters();
+      if (!params?.encodings?.length || (params.degradationPreference ?? 'maintain-framerate') === wanted) return;
+      params.degradationPreference = wanted;
+      await sender.setParameters(params);
+    } catch {
+      // Browsers that don't know the lock reject it: don't ask again during this share.
+      if (wanted !== 'maintain-framerate' && this.degradation) this.degradation.failed = true;
+    }
   }
 
   videoConstraints() {
@@ -1475,7 +1556,8 @@ export class P2PEngine {
       // chat-media TURN link is gone, so older pages never try to open one with us.
       // handoff: when the room moves P2P -> SFU we keep this connection until both sides see each
       // other through the media server (see sfu-engine.js, sfuHandoffCheck).
-      this.sendTo(peer, { type: 'caps', handoff: true });
+      // videoFix: understands video_fix (black-screen recovery asked by a viewer, see healVideo).
+      this.sendTo(peer, { type: 'caps', handoff: true, videoFix: 1 });
       this.sendTo(peer, { type: 'screen_status', streaming: !!this.localStream, hasAudio: !!this.localStream?.getAudioTracks().length });
       this.sendTo(peer, this.voiceState());
       this.sendTo(peer, { type: 'watching', ids: [...this.watching] });
@@ -1490,6 +1572,7 @@ export class P2PEngine {
       }
       if (msg.type === 'caps') {
         peer.canHandoff = !!msg.handoff;
+        peer.canVideoFix = msg.videoFix >= 1;
         return;
       }
       if (msg.type === 'handoff_ready') {
@@ -1516,6 +1599,8 @@ export class P2PEngine {
           to.preview = image;
           this.notifyPeersUpdate();
         }
+      } else if (msg.type === 'video_fix') {
+        this.handleVideoFix(to, msg);
       } else if (msg.type === 'bye') {
         this.markDeparted(to.id);
         this.removePeer(to.id);
@@ -1566,6 +1651,10 @@ export class P2PEngine {
     const now = this.isWatchedBy(peer);
     if (this.localStream && was !== now) {
       if (now) this.log(`"${peer.name}" está assistindo.`);
+      this.watchTrace(peer, now);
+      // A new viewer needs a keyframe to start from, and our GPU encoder may not send one (see
+      // keyframeOwed): give it one as soon as the video is attached.
+      if (now) setTimeout(() => { if (this.isWatchedBy(peer)) this.forceKeyframe(peer); }, 400);
       this.attachLocalTracks(peer);
       // Fewer or more viewers changes the bitrate each one gets.
       for (const other of this.peers.values()) if (other !== peer && this.isWatchedBy(other)) this.applyVideoEncoding(other);
@@ -1574,10 +1663,68 @@ export class P2PEngine {
     this.notifyPeersUpdate();
   }
 
+  // Streamer side, works whatever version the viewer runs. Older viewers recover a black screen by
+  // stopping and resuming watching within a second: the streamer only saw "X está assistindo"
+  // again and nothing else. Now the log says so, with what we were sending them; and a viewer who
+  // started watching but got nothing sent within 8 s is reported too.
+  watchTrace(peer, watching) {
+    const now = Date.now();
+    if (!watching) {
+      peer.unwatchedAt = now;
+      peer.sendingAtStop = peer.stats?.sending || null;
+      return;
+    }
+    if (peer.unwatchedAt && now - peer.unwatchedAt < 3000) {
+      this.log(`"${peer.name}" parou e voltou a assistir em seguida: provável tela preta do lado dela. Enviando para ela: ${this.describeSending(peer.sendingAtStop)}.`, 'warn');
+    }
+    peer.unwatchedAt = 0;
+    const started = peer.watchStartedAt = now;
+    setTimeout(async () => {
+      if (peer.watchStartedAt !== started || !this.isWatchedBy(peer) || !this.localStream || this.peers.get(peer.id) !== peer) return;
+      let out = null;
+      try {
+        (await peer.pc?.getStats())?.forEach(s => { if (s.type === 'outbound-rtp' && s.kind === 'video') out = s; });
+      } catch { /* closed */ }
+      if (out && !out.framesSent) {
+        this.log(`Nenhum quadro de vídeo saiu para "${peer.name}" em 8 s desde que começou a assistir (${out.qualityLimitationReason || '?'}).`, 'warn');
+      }
+    }, 8000);
+  }
+
+  describeSending(flow) {
+    if (!flow) return 'sem medição ainda';
+    const d = flow.diag || {};
+    const parts = [
+      flow.width ? `${flow.codec || '?'} ${flow.width}×${flow.height}` : null,
+      flow.fps != null ? `${flow.fps} FPS` : null,
+      flow.kbps != null ? `${(flow.kbps / 1000).toFixed(1)} Mbps` : null,
+      d.availableKbps != null ? `banda estimada ${(d.availableKbps / 1000).toFixed(1)} Mbps` : null,
+      d.lossPct != null ? `perda ${d.lossPct}%` : null,
+      d.pli ? `${d.pli} PLI` : null,
+      d.nack ? `${d.nack} NACK` : null,
+      d.rttMs != null ? `RTT ${d.rttMs} ms` : null
+    ];
+    return parts.filter(Boolean).join(', ') || 'sem medição ainda';
+  }
+
   // The server's copy of a person's state (see localState), used while there's no channel to them.
   // Only real changes are applied, so the same copy every poll doesn't spam the log. It is checked
   // every time (not only when its version changes): a video track that "unmutes" without a working
   // connection used to mark people as streaming, and the server's copy has to correct that.
+  // A new connection object (the room moved SFU <-> P2P, or the connection was rebuilt) starts
+  // with the server's copy of their state, silently: the person is the same, and their stream
+  // card must not vanish until the next poll or the control channel says they stream.
+  seedServerState(peer) {
+    const state = this.roster.get(peer.id)?.state;
+    if (!state) return;
+    peer.statusFromChannel = true;
+    peer.isStreaming = !!state.s;
+    peer.micMuted = !!state.m;
+    peer.deafened = !!state.d;
+    peer.cameraOn = !!state.c;
+    if (Array.isArray(state.w)) peer.watching = new Set(state.w.filter(id => typeof id === 'string').slice(0, 32));
+  }
+
   applyServerState(peer, state) {
     if (!state) return;
     // From here on the server, not the track heuristic in handleRemoteTrack, says who streams.
@@ -2296,6 +2443,13 @@ export class P2PEngine {
           this.checkVideoHealth(peer);
         } catch { /* closed during getStats */ }
       }
+      if (this.localStream) {
+        this.tuneDegradation([...this.peers.values()].map(p => p.stats?.sending).find(Boolean));
+        for (const peer of this.peers.values()) {
+          if (this.keyframeOwed(peer, peer.stats?.sending)) this.forceKeyframe(peer);
+        }
+        for (const peer of this.peers.values()) await this.syncDegradation(peer.transceivers?.video?.sender);
+      }
       this.notifyPeersUpdate();
     }, 2000);
   }
@@ -2366,6 +2520,7 @@ export class P2PEngine {
       const remote = [...(report.values?.() || [])].find(s => s.type === 'remote-inbound-rtp' && s.localId === rtp.id);
       Object.assign(raw, {
         framesEncoded: num(rtp.framesEncoded),
+        keyFrames: num(rtp.keyFramesEncoded),
         encodeTime: num(rtp.totalEncodeTime),
         retransmitted: num(rtp.retransmittedBytesSent),
         bytes: num(rtp.bytesSent),
@@ -2420,6 +2575,120 @@ export class P2PEngine {
     return { raw, diag };
   }
 
+  // "Estatísticas para nerds": the stats reports of the stream we watch from this person (video and
+  // stream audio). Mesh: the receivers' own reports. The SFU overrides this.
+  async nerdReports(peer) {
+    const t = peer.transceivers;
+    const get = async (receiver) => {
+      try { return receiver ? await receiver.getStats() : null; } catch { return null; }
+    };
+    return { video: await get(t?.video?.receiver), audio: await get(t?.screenAudio?.receiver), route: peer.stats?.isRelay ? 'TURN' : 'P2P' };
+  }
+
+  // Everything about the watched stream, measured since the previous call, without anything that
+  // identifies the network (no IP, port or ICE credentials: only the candidate types).
+  async nerdStats(peerId) {
+    const peer = this.peers.get(peerId);
+    if (!peer) return null;
+    const { video, audio, route, layer } = await this.nerdReports(peer);
+    const prev = peer.nerdPrev || {};
+    const num = (v) => (typeof v === 'number' && Number.isFinite(v) ? v : null);
+    const find = (report, type, kind) => {
+      let best = null;
+      report?.forEach(s => {
+        if (s.type === type && (s.kind ?? s.mediaType) === kind && (!best || (s.bytesReceived || 0) > (best.bytesReceived || 0))) best = s;
+      });
+      return best;
+    };
+    const delta = (cur, old, key) => (old && num(cur?.[key]) != null && num(old[key]) != null && cur[key] >= old[key] ? cur[key] - old[key] : null);
+    const rate = (cur, old) => {
+      const bytes = delta(cur, old, 'bytesReceived');
+      const ms = cur && old ? cur.timestamp - old.timestamp : 0;
+      return bytes != null && ms > 0 ? Math.round(bytes * 8 / ms) : null;
+    };
+    const perUnit = (cur, old, timeKey, countKey, scale = 1000) => {
+      const t = delta(cur, old, timeKey);
+      const n = delta(cur, old, countKey);
+      return t != null && n ? Math.round(t / n * scale * 10) / 10 : null;
+    };
+    const lossPct = (cur, old) => {
+      const lost = delta(cur, old, 'packetsLost');
+      const got = delta(cur, old, 'packetsReceived');
+      return lost != null && got != null && lost + got > 0 ? Math.round(lost / (lost + got) * 1000) / 10 : null;
+    };
+    const codecOf = (report, rtp) => {
+      const c = rtp?.codecId && report.get?.(rtp.codecId);
+      if (!c) return null;
+      const profile = /profile-level-id=([0-9a-f]{6})/i.exec(c.sdpFmtpLine || '')?.[1];
+      return [c.mimeType?.replace(/^(video|audio)\//i, ''), profile && `perfil ${profile}`, c.channels > 1 && `${c.channels} canais`, c.clockRate && `${c.clockRate / 1000} kHz`]
+        .filter(Boolean).join(' · ');
+    };
+
+    const v = find(video, 'inbound-rtp', 'video');
+    const a = find(audio, 'inbound-rtp', 'audio');
+    const vo = prev.video;
+    const ao = prev.audio;
+    peer.nerdPrev = { video: v && { ...v }, audio: a && { ...a } };
+
+    // The connection the video arrives on: protocol and candidate types only.
+    let connection = null;
+    const report = video || audio;
+    if (report) {
+      let pair = null;
+      report.forEach(s => {
+        if (s.type === 'transport' && s.selectedCandidatePairId) pair = report.get(s.selectedCandidatePairId) || pair;
+      });
+      if (!pair) report.forEach(s => { if (s.type === 'candidate-pair' && s.nominated && s.state === 'succeeded') pair = s; });
+      const local = pair && report.get(pair.localCandidateId);
+      const remote = pair && report.get(pair.remoteCandidateId);
+      connection = {
+        route,
+        layer: layer || null,
+        protocol: (local?.relayProtocol || local?.protocol || '').toUpperCase() || null,
+        candidates: local && remote ? `${local.candidateType} → ${remote.candidateType}` : null,
+        ipv6: local?.address ? local.address.includes(':') : null,
+        rttMs: num(pair?.currentRoundTripTime) != null ? Math.round(pair.currentRoundTripTime * 1000) : null,
+        incomingKbps: num(pair?.availableIncomingBitrate) != null ? Math.round(pair.availableIncomingBitrate / 1000) : null
+      };
+    }
+
+    return {
+      video: v && {
+        codec: codecOf(video, v),
+        width: v.frameWidth || null,
+        height: v.frameHeight || null,
+        fps: num(v.framesPerSecond) != null ? Math.round(v.framesPerSecond) : null,
+        kbps: rate(v, vo),
+        decoder: v.decoderImplementation || null,
+        hardware: typeof v.powerEfficientDecoder === 'boolean' ? v.powerEfficientDecoder : null,
+        decodeMs: perUnit(v, vo, 'totalDecodeTime', 'framesDecoded'),
+        bufferMs: perUnit(v, vo, 'jitterBufferDelay', 'jitterBufferEmittedCount'),
+        bufferTargetMs: perUnit(v, vo, 'jitterBufferTargetDelay', 'jitterBufferEmittedCount'),
+        qp: (() => { const q = delta(v, vo, 'qpSum'); const f = delta(v, vo, 'framesDecoded'); return q != null && f ? Math.round(q / f) : null; })(),
+        jitterMs: num(v.jitter) != null ? Math.round(v.jitter * 1000) : null,
+        lossPct: lossPct(v, vo),
+        packetsLost: num(v.packetsLost),
+        framesDecoded: num(v.framesDecoded),
+        framesDropped: num(v.framesDropped),
+        keyFrames: num(v.keyFramesDecoded),
+        freezes: num(v.freezeCount),
+        freezeSeconds: num(v.totalFreezesDuration) != null ? Math.round(v.totalFreezesDuration * 10) / 10 : null,
+        nack: num(v.nackCount),
+        pli: num(v.pliCount)
+      },
+      audio: a && {
+        codec: codecOf(audio, a),
+        kbps: rate(a, ao),
+        bufferMs: perUnit(a, ao, 'jitterBufferDelay', 'jitterBufferEmittedCount'),
+        jitterMs: num(a.jitter) != null ? Math.round(a.jitter * 1000) : null,
+        lossPct: lossPct(a, ao),
+        concealedPct: (() => { const c = delta(a, ao, 'concealedSamples'); const t = delta(a, ao, 'totalSamplesReceived'); return c != null && t ? Math.round(c / t * 1000) / 10 : null; })(),
+        level: num(a.audioLevel) != null ? Math.round(a.audioLevel * 100) : null
+      },
+      connection
+    };
+  }
+
   // Black screen while watching: frames reach us but the decoder shows none, or nothing was ever
   // decoded. Happened with H.264 at high resolutions (480p fixed it: a fresh stream). Logs why
   // and asks for a fresh stream (new keyframe); see healVideo.
@@ -2444,10 +2713,16 @@ export class P2PEngine {
       health.since = 0;
       if (newDecoded > 0) {
         health.okSince ||= now;
-        if (now - health.okSince > 30000) health.tries = 0;
+        if (now - health.okSince > 30000 && health.tries) {
+          health.tries = 0;
+          this.videoRecovered(peer);
+        }
       }
       return;
     }
+    // Starting to watch, or the room just moved between P2P and the SFU: the first keyframe can
+    // take a few seconds (more with loss). That is not a black screen yet.
+    if (now - health.watchedAt < VIDEO_HEALTH_GRACE_MS) return;
     health.okSince = 0;
     health.since ||= now;
     if (now - health.since < 4000) return;
@@ -2455,12 +2730,28 @@ export class P2PEngine {
     health.tries++;
     const what = newReceived > 0 ? `chegam ${newReceived} quadros mas nenhum é decodificado` : 'nenhum quadro chegou';
     this.log(`Tela preta na transmissão de "${peer.name}": ${what} (${flow.codec || '?'} ${flow.width || '?'}×${flow.height || '?'}, decodificador ${flow.decoder || '?'}, ${flow.kbps ?? '?'} kbps). Recuperando (${health.tries})...`, 'warn');
-    this.healVideo(peer, health.tries);
+    this.healVideo(peer, health.tries, flow);
   }
 
-  // Mesh: stop and resume watching, so the sender restarts the stream with a keyframe.
-  healVideo(peer) {
+  // The picture has been fine for a while after a recovery (the SFU restores its quality here).
+  videoRecovered() {}
+
+  // Mesh black screen (frames arrive but nothing decodes, or nothing arrives). Stopping and
+  // resuming watching, as before, sends NO new keyframe (measured: keyFramesDecoded unchanged), so
+  // a stuck decoder stayed stuck and the streamer saw the viewer leave and come back forever.
+  // Now, step by step:
+  //   1-2: ask the streamer for a keyframe (it restarts the encoder for this connection only);
+  //   3:   stop using the codec that fails here (H.264 hardware decoders that reject a stream):
+  //        renegotiate without it (plain SDP, works with older streamers too), at up to 720p;
+  //   4+:  keyframes again.
+  // Streamers without videoFix (older versions) get the old stop/resume.
+  healVideo(peer, tries = 1, flow = null) {
     if (!this.watching.has(peer.id)) return;
+    if (tries === 3 && this.fallbackCodec(peer, flow?.codec)) {
+      this.askVideoFix(peer, 'limit', flow, { height: 720 });
+      return;
+    }
+    if (this.askVideoFix(peer, 'keyframe', flow)) return;
     this.watching.delete(peer.id);
     this.broadcastWatching();
     setTimeout(() => {
@@ -2469,6 +2760,120 @@ export class P2PEngine {
       this.broadcastWatching();
       this.notifyPeersUpdate();
     }, 800);
+  }
+
+  // What the streamer's log shows about our black screen. No network details.
+  videoFixInfo(flow) {
+    if (!flow) return null;
+    return {
+      codec: flow.codec || null,
+      width: flow.width || null,
+      height: flow.height || null,
+      decoder: flow.decoder || null,
+      received: flow.framesReceived ?? null,
+      decoded: flow.framesDecoded ?? null,
+      device: navigator.userAgentData?.mobile ? 'mobile' : /Android|iPhone|iPad/i.test(navigator.userAgent) ? 'mobile' : 'desktop',
+      app: !!window.kscreenDesktop
+    };
+  }
+
+  // Returns whether the streamer understands it (caps) and it was sent.
+  askVideoFix(peer, action, flow, extra = {}) {
+    if (!peer.canVideoFix || peer.dc?.readyState !== 'open') return false;
+    this.sendTo(peer, { type: 'video_fix', action, info: this.videoFixInfo(flow), ...extra });
+    return true;
+  }
+
+  // Our decoder can't show this codec from them: take it out of this connection and renegotiate.
+  // Their encoder for us then uses the next one we offer (VP8 first: every browser decodes it in
+  // software). Once per connection; the others keep their codec.
+  fallbackCodec(peer, codec) {
+    const transceiver = peer.transceivers?.video;
+    const bad = String(codec || '').toLowerCase();
+    if (!bad || peer.codecFallback || !transceiver?.setCodecPreferences || !peer.pc) return false;
+    let codecs;
+    try {
+      codecs = RTCRtpReceiver.getCapabilities?.('video')?.codecs;
+    } catch { /* old browser */ }
+    if (!codecs?.length) return false;
+    const media = (c) => !/^video\/(rtx|red|ulpfec|flexfec-03)$/i.test(c.mimeType);
+    const keep = codecs.filter(c => c.mimeType.toLowerCase() !== `video/${bad}`);
+    const rank = (c) => ['video/vp8', 'video/vp9', 'video/av1', 'video/h264', 'video/h265'].indexOf(c.mimeType.toLowerCase());
+    const ordered = [...keep.filter(media).sort((a, b) => (rank(a) < 0 ? 99 : rank(a)) - (rank(b) < 0 ? 99 : rank(b))), ...keep.filter(c => !media(c))];
+    if (!ordered.some(media)) return false;
+    try {
+      transceiver.setCodecPreferences(ordered);
+    } catch (err) {
+      this.log(`Não deu para trocar o codec com "${peer.name}": ${err.message}`, 'warn');
+      return false;
+    }
+    peer.codecFallback = bad;
+    this.log(`O decodificador daqui não mostra ${codec} de "${peer.name}": trocando de codec só nesta conexão.`, 'warn');
+    peer.pc.onnegotiationneeded?.();
+    return true;
+  }
+
+  // A viewer's black-screen recovery (their healVideo). Logged here, where the streamer looks.
+  handleVideoFix(peer, msg) {
+    const i = msg.info && typeof msg.info === 'object' ? msg.info : {};
+    const size = i.width ? `${i.width}×${i.height}` : '?';
+    const where = [i.device === 'mobile' ? 'celular' : i.device === 'desktop' ? 'computador' : null, i.app ? 'app' : 'site'].filter(Boolean).join(', ');
+    const what = `${String(i.codec || '?').slice(0, 12)} ${size}, decodificador ${String(i.decoder || '?').slice(0, 40)}, ${Number(i.received) || 0} quadros recebidos e ${Number(i.decoded) || 0} decodificados`;
+    const action = msg.action === 'limit' ? `limitando a transmissão para essa pessoa a ${Number(msg.height) || 720}p`
+      : msg.action === 'keyframe' ? 'enviando um quadro completo novo' : 'servidor de mídia recuperando';
+    this.log(`Tela preta em "${peer.name}" (${where}): ${what}. ${action[0].toUpperCase()}${action.slice(1)}.`, 'warn');
+    if (peer.virtual || !this.localStream) return; // media server: the viewer re-subscribes itself
+    if (msg.action === 'keyframe') this.forceKeyframe(peer);
+    else if (msg.action === 'limit') {
+      const h = Math.round(Number(msg.height));
+      peer.videoLimit = h >= 240 && h <= 2160 ? h : 720;
+      this.applyVideoEncoding(peer);
+      this.forceKeyframe(peer);
+    }
+  }
+
+  // Keyframe watchdog (streamer side, any viewer version, mesh and SFU). A receiver that can't
+  // decode (lost packet of a keyframe, joined mid-stream) asks for a keyframe with an RTCP PLI.
+  // The GPU encoders don't answer it: measured 5 PLIs with the keyframe count stuck at 3, and a
+  // viewer ("Fatal", 3440×1440) with 829 frames received and 0 decoded, black until a forced
+  // keyframe. So: PLIs arrived since the last round but no keyframe left -> force one. Given the
+  // flow measured this round (videoFlow), returns whether a keyframe is owed.
+  keyframeOwed(holder, flow) {
+    const pli = flow?.raw?.pli;
+    const keys = flow?.raw?.keyFrames;
+    if (pli == null || keys == null) return false;
+    const last = holder.keyWatch;
+    holder.keyWatch = { pli, keys, at: last?.at || 0 };
+    if (!last || pli <= last.pli || keys > last.keys) return false;
+    const now = Date.now();
+    if (now - holder.keyWatch.at < 1500) return false; // the one we forced is still on its way
+    holder.keyWatch.at = now;
+    if (!holder.keyWatchLogged) {
+      holder.keyWatchLogged = true;
+      this.log(`O encoder não respondeu a um pedido de quadro completo${holder.name ? ` de "${holder.name}"` : ''}: enviando um novo à força (e daqui em diante, sempre que preciso).`, 'warn');
+    }
+    return true;
+  }
+
+  // Restarts our encoder for this one connection: the next frame is a full keyframe (with the
+  // codec headers), which a decoder that lost track can start from. Measured: +1 keyframe sent
+  // and decoded right away; waiting for the receiver's own PLI did not bring one.
+  async forceKeyframe(peer) {
+    const sender = peer.transceivers?.video?.sender;
+    if (!sender?.track || peer.forcingKeyframe) return;
+    peer.forcingKeyframe = true;
+    try {
+      let params = sender.getParameters();
+      if (!params?.encodings?.length) return;
+      params.encodings[0].active = false;
+      await sender.setParameters(params);
+      await new Promise(r => setTimeout(r, 120));
+      params = sender.getParameters();
+      params.encodings[0].active = true;
+      await sender.setParameters(params);
+    } catch { /* renegotiating or closed: the next request tries again */ } finally {
+      peer.forcingKeyframe = false;
+    }
   }
 
   // The route each connection actually uses (from the selected ICE pair), sent with the poll so

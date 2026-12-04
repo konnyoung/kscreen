@@ -683,6 +683,7 @@
         <div class="ctx-separator" id="ctx-sep-profile"></div>
         <button type="button" class="ctx-item ctx-watch-stop" id="ctx-row-watch" role="menuitem">Parar de assistir</button>
         <button type="button" class="ctx-item" id="ctx-row-popout" role="menuitem">Abrir em outra janela</button>
+        <button type="button" class="ctx-item" id="ctx-row-nerd" role="menuitem">Estatísticas para nerds</button>
         <div class="ctx-separator" id="ctx-sep-watch"></div>
         <div class="ctx-volume-box" id="ctx-volume-box">
           <div class="ctx-volume-title">Volume</div>
@@ -699,6 +700,19 @@
         <div class="ctx-separator" id="ctx-sep-view"></div>
         <label class="ctx-check"><span>Mostrar participantes sem vídeo</span><input type="checkbox" id="ctx-show-novideo"><span class="ctx-box" aria-hidden="true"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3.4" stroke-linecap="round" stroke-linejoin="round"><polyline points="5 12.5 10 17.5 19 7"/></svg></span></label>
       </div>
+    </div>
+
+    <div id="nerd-stats" class="nerd-stats hidden" role="dialog" aria-label="Estatísticas para nerds">
+      <div class="nerd-head">
+        <span class="nerd-title">Estatísticas para nerds</span>
+        <span class="nerd-buttons">
+          <button type="button" class="nerd-btn nerd-expand" id="nerd-expand" title="Mostrar tudo" aria-label="Mostrar tudo" aria-pressed="false">
+            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7"/></svg>
+          </button>
+          <button type="button" class="nerd-btn nerd-close" id="nerd-close" title="Fechar" aria-label="Fechar">×</button>
+        </span>
+      </div>
+      <div class="nerd-body" id="nerd-body"></div>
     </div>
 
     <script type="module" src="/src/main.js"></script>
