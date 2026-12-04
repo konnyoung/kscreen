@@ -15,8 +15,8 @@
     "icon": "electron scripts/make-icon.js",
     "build:audio": "node scripts/build-audio.js",
     "build:capture": "cargo build --release --manifest-path native/kscreen-capture/Cargo.toml",
-    "dist": "npm run build:audio && electron-builder --win",
-    "dist:dir": "npm run build:audio && electron-builder --win --dir",
+    "dist": "npm run build:audio && npm run build:capture && electron-builder --win",
+    "dist:dir": "npm run build:audio && npm run build:capture && electron-builder --win --dir",
     "dist:linux": "electron-builder --linux AppImage flatpak",
     "dist:linux:docker": "node scripts/dist-linux-docker.js"
   },
@@ -60,6 +60,10 @@
         {
           "from": "native/kscreen-audio.exe",
           "to": "kscreen-audio.exe"
+        },
+        {
+          "from": "native/kscreen-capture/target/release/kscreen-capture.exe",
+          "to": "kscreen-capture.exe"
         }
       ]
     },

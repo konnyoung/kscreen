@@ -303,11 +303,6 @@ document.addEventListener('keydown', (e) => {
     exclude: Array.isArray(init.audioExclude) ? init.audioExclude : []
   });
   systemPicker = !!init.systemPicker;
-  if (init.monitorsOnly) {
-    const windows = tabs.find(t => t.dataset.tab === 'window');
-    windows.hidden = true;
-    setTab('screen');
-  }
   if (!RESOLUTIONS.some(([k]) => k === state.resolution)) state.resolution = '1080';
   if (!FPS.includes(state.fps)) state.fps = 60;
   if (!AUDIO_QUALITIES.some(([k]) => k === state.audioQuality)) state.audioQuality = 'max';

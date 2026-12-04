@@ -224,7 +224,11 @@ export class InstantReplay {
   watch() {
     const stream = this.engine.localStream;
     if (!stream) {
-      if (this.recorder) this.stop();
+      if (this.recorder || this.nativeHotkey) this.stop();
+      return;
+    }
+    if (this.engine.nativeCapture) {
+      this.start();
       return;
     }
     const track = stream.getVideoTracks()[0];
@@ -270,7 +274,22 @@ export class InstantReplay {
   }
 
   async start() {
-    if (this.recorder || !this.enabled) return;
+    if (!this.enabled) return;
+    if (this.engine.nativeCapture) {
+      if (this.recorder) this.stop();
+      if (!this.nativeHotkey) {
+        this.nativeHotkey = true;
+        // Keep the configured shortcut available for the explanatory toast.
+        const result = await this.bridge.setActive(true).catch(() => null);
+        if (this.nativeHotkey) {
+          this.hotkeyRegistered = !!result?.registered;
+          this.onChange();
+        }
+      }
+      return;
+    }
+    if (this.nativeHotkey) this.stop();
+    if (this.recorder) return;
     const track = this.engine.localStream?.getVideoTracks()[0];
     if (!track || track.readyState !== 'live') return;
     if (!this.supported) {
@@ -314,9 +333,10 @@ export class InstantReplay {
 
   stop({ quiet = false } = {}) {
     const r = this.recorder;
-    if (!r) return;
+    if (!r && !this.nativeHotkey) return;
     this.recorder = null;
-    r.close();
+    this.nativeHotkey = false;
+    r?.close();
     this.stopPcAudio();
     if (!quiet) {
       this.bridge.setActive(false).catch(() => {});
@@ -348,6 +368,10 @@ export class InstantReplay {
 
   // Saves the last `seconds` (default: the configured length). Saves queue up, one at a time.
   save(seconds = this.settings.seconds) {
+    if (this.engine.nativeCapture) {
+      this.toast('Clipes indisponíveis durante a captura nativa.');
+      return Promise.resolve(null);
+    }
     const r = this.recorder;
     if (!r?.ready || !r.gops.length) {
       this.toast(this.enabled ? 'O Instant Replay ainda não gravou nada. Tente de novo em alguns segundos.' : 'O Instant Replay está desligado.');

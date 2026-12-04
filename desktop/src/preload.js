@@ -9,6 +9,7 @@ ipcRenderer.on('system-audio:data', (_event, chunk) => onData?.(chunk));
 ipcRenderer.on('system-audio:ended', () => onEnded?.());
 let nativeHandlers = null;
 ipcRenderer.on('native-capture:data', (_event, chunk) => nativeHandlers?.data(chunk));
+ipcRenderer.on('native-capture:reset', () => nativeHandlers?.reset?.());
 ipcRenderer.on('native-capture:ended', (_event, code) => nativeHandlers?.ended(code));
 let onPaused = null;
 ipcRenderer.on('share:paused', (_event, paused) => onPaused?.(!!paused));
@@ -26,6 +27,9 @@ contextBridge.exposeInMainWorld('kscreenDesktop', {
   nativeCapture: true,
   nativeVideo: {
     enabled: () => ipcRenderer.invoke('native-capture:available'),
+    settings: () => ipcRenderer.invoke('native-capture:settings'),
+    setEnabled: (enabled) => ipcRenderer.invoke('native-capture:set-enabled', !!enabled),
+    switchSource: (settings) => ipcRenderer.invoke('native-capture:switch', settings),
     start: async (settings, handlers) => {
       nativeHandlers = handlers;
       const result = await ipcRenderer.invoke('native-capture:start', settings);

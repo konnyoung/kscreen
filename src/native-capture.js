@@ -1,3 +1,5 @@
+import { NativePreview } from './native-preview.js';
+
 const HEADER_BYTES = 20;
 const MAX_ACCESS_UNIT = 16 * 1024 * 1024;
 
@@ -31,11 +33,13 @@ export function prepareNativeSender(peer) {
 }
 
 export class NativeCapture {
-  constructor(bridge, { onError, onKeyframe, onPaused, onLog, maxBitrate }) {
+  constructor(bridge, { onError, onKeyframe, onPaused, onEncoder, onSize, onLog, maxBitrate }) {
     this.bridge = bridge;
     this.onError = onError;
     this.onKeyframe = onKeyframe;
     this.onPaused = onPaused;
+    this.onEncoder = onEncoder;
+    this.onSize = onSize;
     this.onLog = onLog;
     this.unknownTypes = new Set();
     this.paused = false;
@@ -53,6 +57,11 @@ export class NativeCapture {
     this.context.fillRect(0, 0, 64, 36);
     this.stream = this.canvas.captureStream(0);
     this.track = this.stream.getVideoTracks()[0];
+    if (typeof VideoDecoder === 'function' && typeof EncodedVideoChunk === 'function') {
+      this.preview = new NativePreview(err => this.onLog('Prévia da captura nativa indisponível: ' + err.message), () => this.keyframe());
+    } else {
+      this.onLog('Prévia da captura nativa exige WebCodecs.');
+    }
   }
 
   async start(settings) {
@@ -67,6 +76,7 @@ export class NativeCapture {
       if (this.closed || this.failed) return;
       this.failed = true;
       this.failure = err;
+      this.switchWait?.reject(err);
       if (this.ready) this.onError(err);
       else rejectFirst(err);
     };
@@ -75,6 +85,7 @@ export class NativeCapture {
         if (this.closed || this.failed) return;
         try { this.read(chunk); } catch (err) { failed(err); }
       },
+      reset: () => this.resetSource(),
       ended: (code) => failed(new Error(`helper terminou (${code ?? 'sem código'})`))
     });
     if (result.cancelled) return null;
@@ -90,6 +101,46 @@ export class NativeCapture {
     return result;
   }
 
+  async switchSource(settings) {
+    if (this.closed || this.switchWait) return null;
+    let resolve, reject;
+    const first = new Promise((ok, fail) => { resolve = ok; reject = fail; });
+    first.catch(() => {});
+    this.switchWait = { resolve, reject };
+    try {
+      const result = await this.bridge.switchSource(settings);
+      if (result.cancelled) return null;
+      if (result.error) throw new Error(result.error);
+      const timer = setTimeout(() => {
+        const err = new Error('helper sem quadros após trocar a fonte');
+        reject(err);
+        if (!this.closed) this.onError(err);
+      }, 6000);
+      try { await first; } finally { clearTimeout(timer); }
+      if (this.failure) throw this.failure;
+      if (this.closed) return null;
+      return result;
+    } finally {
+      this.switchWait = null;
+    }
+  }
+
+  resetSource() {
+    this.pending = new Uint8Array();
+    this.encoder = null;
+    this.lastIdrRequest = 0;
+    this.lastBitrate = null;
+    this.lastFrame = performance.now();
+    this.firstFrame = this.switchWait?.resolve;
+    this.waitingForIdr = true;
+    this.preview?.reset();
+    for (const { worker } of this.senders.values()) worker.postMessage({ reset: true });
+    if (this.paused) {
+      this.paused = false;
+      this.onPaused(false);
+    }
+  }
+
   read(chunk) {
     const bytes = new Uint8Array(this.pending.length + chunk.length);
     bytes.set(this.pending);
@@ -100,6 +151,7 @@ export class NativeCapture {
       const size = view.getUint32(offset + 16, true);
       const type = bytes[offset];
       const flag = bytes[offset + 2];
+      const timestamp = Number(view.getBigUint64(offset + 4, true));
       const width = view.getUint16(offset + 12, true);
       const height = view.getUint16(offset + 14, true);
       if (size > MAX_ACCESS_UNIT) throw new Error('mensagem grande demais no helper');
@@ -114,6 +166,7 @@ export class NativeCapture {
           throw new Error('cabeçalho de controle inválido do helper');
         }
         this.waitingForIdr = true;
+        this.preview?.reset();
         for (const { worker } of this.senders.values()) worker.postMessage({ reset: true });
         this.lastFrame = performance.now();
         if (type === 2) {
@@ -127,6 +180,7 @@ export class NativeCapture {
         } else {
           this.encoder = JSON.parse(new TextDecoder().decode(data)).encoder;
           this.checkEncoder();
+          this.onEncoder?.(this.encoder);
         }
         continue;
       }
@@ -143,8 +197,11 @@ export class NativeCapture {
       const key = flag === 1;
       if (this.paused || (this.waitingForIdr && !key)) continue;
       this.waitingForIdr = false;
-      this.width = width;
-      this.height = height;
+      if (this.width !== width || this.height !== height) {
+        this.width = width;
+        this.height = height;
+        this.onSize?.();
+      }
       this.lastFrame = performance.now();
       if (key) {
         this.firstFrame?.();
@@ -159,6 +216,7 @@ export class NativeCapture {
         worker.postMessage({ key, data: copy }, [copy]);
       }
       if (this.senders.size) this.drawCarrierFrame();
+      this.preview?.submit(data, key, timestamp);
     }
     this.pending = offset === bytes.length ? new Uint8Array() : bytes.slice(offset);
   }
@@ -264,6 +322,8 @@ export class NativeCapture {
   close() {
     if (this.closed) return;
     this.closed = true;
+    this.switchWait?.reject(new DOMException("Captura encerrada.", "AbortError"));
+    this.preview?.close();
     clearInterval(this.statsTimer);
     for (const peer of this.senders.keys()) this.detach(peer);
     this.track.stop();

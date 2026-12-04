@@ -476,6 +476,7 @@ export class P2PEngine {
     this.onLocalStream = options.onLocalStream || (() => {});
     this.onShareSettingsChange = options.onShareSettingsChange || (() => {});
     this.onCapturePaused = options.onCapturePaused || (() => {});
+    this.onNativeCaptureChange = options.onNativeCaptureChange || (() => {});
     this.capturePaused = false;
     this.captureHidden = false; // last signal from the app (may arrive before the share is live)
     // Desktop app: a fullscreen game is captured through its monitor; while the game isn't in
@@ -1215,8 +1216,13 @@ export class P2PEngine {
       // No fixed scale (the encoder adapts), except for a viewer whose decoder needed a smaller
       // picture (video_fix "limit"): that one connection is capped, the others are untouched.
       const limit = peer.videoLimit;
-      const height = track.getSettings().height || 0;
-      if (limit && height > limit) params.encodings[0].scaleResolutionDownBy = height / limit;
+      const native = this.nativeCapture;
+      const height = native ? native.height : track.getSettings().height || 0;
+      if (native && limit && height > limit && this.isWatchedBy(peer)) {
+        this.fallbackNativeCapture(new Error('Um viewer precisa de uma resolução menor'));
+        return;
+      }
+      if (!native && limit && height > limit) params.encodings[0].scaleResolutionDownBy = height / limit;
       else delete params.encodings[0].scaleResolutionDownBy;
       try {
         params.degradationPreference = this.nativeCapture ? 'maintain-framerate-and-resolution' : this.videoDegradation();
@@ -1798,7 +1804,10 @@ export class P2PEngine {
   }
 
   async capturePreview() {
-    const track = this.localStream?.getVideoTracks()[0];
+    const native = this.nativeCapture;
+    if (native && !native.preview?.ready) return null;
+    const stream = native ? native.preview.stream : this.localStream;
+    const track = stream?.getVideoTracks()[0];
     if (!track || track.readyState !== 'live' || this.capturePaused) return null;
     if (this.previewCache?.track === track && Date.now() - this.previewCache.time < 3000) return this.previewCache.image;
     if (!this.previewVideo) {
@@ -1823,7 +1832,6 @@ export class P2PEngine {
   }
 
   async sendPreview(peer, tries = 0) {
-    if (this.nativeCapture) return;
     const image = await this.capturePreview().catch(() => null);
     // Right after going live the capture may not have a frame yet: try again shortly, or the
     // card would stay empty until the next round (5 min).
@@ -1912,6 +1920,16 @@ export class P2PEngine {
       onPaused: (paused) => {
         if (this.nativeCapture === capture) this.setCapturePaused(paused);
       },
+      onEncoder: () => {
+        if (this.nativeCapture === capture) this.onNativeCaptureChange();
+      },
+      onSize: () => {
+        if (this.nativeCapture !== capture) return;
+        this.onNativeCaptureChange();
+        for (const peer of this.peers.values()) {
+          if (peer.videoLimit && this.isWatchedBy(peer)) this.applyVideoEncoding(peer);
+        }
+      },
       onLog: (message) => this.log(message, 'warn'),
       maxBitrate: () => this.getTargetBitrate()
     });
@@ -1924,21 +1942,46 @@ export class P2PEngine {
       const settings = await capture.start({ ...this.shareSettings, bitrate: this.getTargetBitrate() });
       if (!settings) throw new DOMException('Seleção cancelada.', 'NotAllowedError');
       if (this.activeRoomId !== room || this.isSfu?.()) throw new Error('a sala saiu do modo P2P');
-      this.shareSettings = validShareSettings({ ...this.shareSettings, ...settings });
-      this.onShareSettingsChange(this.shareSettings);
-      this.captureHidden = capture.paused;
-      if (settings.audio) await this.attachDesktopSystemAudio(capture.stream);
+      await this.applyNativeChoice(capture, settings);
       if (this.activeRoomId !== room || this.isSfu?.()) {
         this.stopDesktopSystemAudio();
         throw new Error('a sala saiu do modo P2P');
       }
       this.nativeCapture = capture;
-      this.log(`Captura nativa AMF: ${capture.width}×${capture.height} a ${settings.fps} FPS.`, 'success');
+      this.onNativeCaptureChange();
+      this.log('Captura nativa iniciada.', 'success');
       return capture.stream;
     } catch (err) {
       capture.close();
       throw err;
     }
+  }
+
+  async applyNativeChoice(capture, settings) {
+    this.shareSettings = validShareSettings({ ...this.shareSettings, ...settings });
+    this.onShareSettingsChange(this.shareSettings);
+    this.captureHidden = capture.paused;
+    if (settings.audio) await this.attachDesktopSystemAudio(capture.stream);
+  }
+
+  async switchNativeSource(capture) {
+    const settings = await capture.switchSource({ ...this.shareSettings, bitrate: this.getTargetBitrate() });
+    if (!settings) throw new DOMException('Seleção cancelada.', 'NotAllowedError');
+    if (this.nativeCapture !== capture || capture.closed) throw new DOMException('Captura encerrada.', 'AbortError');
+    this.stopDesktopSystemAudio();
+    for (const track of capture.stream.getAudioTracks()) {
+      capture.stream.removeTrack(track);
+      track.stop();
+    }
+    await this.applyNativeChoice(capture, settings);
+    if (this.nativeCapture !== capture || capture.closed) {
+      for (const track of capture.stream.getAudioTracks()) track.stop();
+      if (!this.localStream) this.stopDesktopSystemAudio();
+      throw new DOMException('Captura encerrada.', 'AbortError');
+    }
+    this.goLive(capture.stream);
+    this.log('Fonte da transmissão alterada.', 'success');
+    return capture.stream;
   }
 
   async fallbackNativeCapture(err) {
@@ -1978,6 +2021,7 @@ export class P2PEngine {
     if (!this.localStream) return this.startScreenShare();
     const old = this.localStream;
     const native = this.nativeCapture;
+    if (native && !native.closed) return this.switchNativeSource(native);
     const stream = await this.captureDisplay({ beforeAudio: () => this.stopDesktopSystemAudio() });
     if (native && this.localStream !== old) {
       stream.getTracks().forEach(track => track.stop());
@@ -1985,6 +2029,7 @@ export class P2PEngine {
     }
     this.nativeCapture?.close();
     this.nativeCapture = null;
+    if (native) this.onNativeCaptureChange();
     for (const track of old.getTracks()) {
       track.onended = null;
       track.stop();
@@ -2017,7 +2062,7 @@ export class P2PEngine {
       if (peer.status === 'connected') this.applyVideoEncoding(peer);
     }
     this.broadcast({ type: 'screen_status', streaming: true, hasAudio: stream.getAudioTracks().length > 0 });
-    if (!this.nativeCapture) this.startPreviews();
+    this.startPreviews();
     this.onLocalStream(stream);
     this.notifyPeersUpdate();
   }
@@ -2091,8 +2136,10 @@ export class P2PEngine {
     const stream = this.localStream;
     if (!stream) return;
     this.localStream = null;
-    this.nativeCapture?.close();
+    const native = this.nativeCapture;
+    native?.close();
     this.nativeCapture = null;
+    if (native) this.onNativeCaptureChange();
     this.capturePaused = false;
     window.kscreenDesktop?.share?.ended?.();
     this.stopDesktopSystemAudio();

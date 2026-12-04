@@ -20,7 +20,8 @@ const { tr } = i18n;
 const DEFAULT_SERVER = 'https://screen.kennyy.com.br';
 const PROTOCOL = 'kscreen';
 const DEV = process.argv.includes('--dev') || !app.isPackaged && process.env.KSCREEN_DEV === '1';
-const NATIVE_CAPTURE = DEV && process.argv.includes('--native-capture') && platform.capture.native;
+const NATIVE_CAPTURE = platform.capture.native;
+const FORCE_NATIVE_CAPTURE = process.argv.includes('--native-capture');
 const NATIVE_SOFTWARE = process.argv.includes('--software');
 const ALLOW_NATIVE_SOFTWARE = NATIVE_SOFTWARE && process.argv.includes('--allow-native-software');
 
@@ -406,7 +407,7 @@ ipcMain.handle('share:result', (event) => {
   return result;
 });
 
-function openPicker(parent, { audioRequested, settings, monitorsOnly = false }) {
+function openPicker(parent, { audioRequested, settings, native = false }) {
   if (picker) closePicker(null);
   return new Promise((resolve) => {
     const window = new BrowserWindow({
@@ -427,7 +428,7 @@ function openPicker(parent, { audioRequested, settings, monitorsOnly = false }) 
         sandbox: true
       }
     });
-    picker = { window, resolve, audioRequested, settings, monitorsOnly };
+    picker = { window, resolve, audioRequested, settings, native };
     window.once('ready-to-show', () => window.show());
     window.on('closed', () => {
       if (picker?.window === window) closePicker(null);
@@ -444,16 +445,17 @@ function pickerSender(event) {
 
 ipcMain.handle('picker:init', async (event) => {
   if (!pickerSender(event)) return null;
+  const activePicker = picker;
   const audioSupported = await platform.audio.supported();
+  if (picker !== activePicker) return null;
   return {
     audioRequested: picker.audioRequested,
     audio: loadSettings().shareAudio !== false,
-    systemAudio: audioSupported || platform.audio.fallbackLoopback,
+    systemAudio: audioSupported || (!picker.native && platform.audio.fallbackLoopback),
     // Excluding apps needs our own capture (not the plain system loopback).
     appExclusion: audioSupported,
     // Wayland: the screen/window is picked in the system dialog, after our settings.
     systemPicker: platform.capture.systemPicker,
-    ...(picker.monitorsOnly ? { monitorsOnly: true } : {}),
     settings: picker.settings,
     audioExclude: audioExcludeList()
   };
@@ -483,7 +485,7 @@ ipcMain.handle('picker:sources', async (event) => {
   // With the system picker, listing sources would pop the system dialog on every refresh.
   if (!pickerSender(event) || platform.capture.systemPicker) return [];
   const sources = await desktopCapturer.getSources({
-    types: picker.monitorsOnly ? ['screen'] : ['screen', 'window'],
+    types: ['screen', 'window'],
     thumbnailSize: { width: 640, height: 360 },
     fetchWindowIcons: true
   });
@@ -632,7 +634,7 @@ const audioGrants = new Map();   // webContents id -> time the picker granted au
 const audioCaptures = new Map(); // webContents id -> capture handle
 const watchedSenders = new WeakSet();
 
-// Native video is opt-in in the development app. A visible picker grants each capture.
+// A visible picker grants each native capture, including replacement sources.
 const nativeCaptures = new Map();
 const nativePickers = new WeakSet();
 const nativePages = new WeakSet();
@@ -641,6 +643,7 @@ function stopNativeCapture(id) {
   const capture = nativeCaptures.get(id);
   if (!capture) return;
   nativeCaptures.delete(id);
+  audioGrants.delete(id);
   capture.stop();
 }
 
@@ -649,41 +652,74 @@ function nativeSender(event) {
     && event.sender === siteContents() && isAppUrl(event.senderFrame?.url);
 }
 
-ipcMain.handle('native-capture:available', (event) => !!nativeSender(event));
+function nativeEnabled() {
+  return FORCE_NATIVE_CAPTURE || loadSettings().nativeVideo === true;
+}
 
-ipcMain.handle('native-capture:start', async (event, input) => {
-  if (!nativeSender(event)) return { error: 'Captura nativa indisponível' };
+function nativeSettings(event) {
+  if (!nativeSender(event) || !NATIVE_CAPTURE.supported()) return null;
+  return { enabled: nativeEnabled(), forced: FORCE_NATIVE_CAPTURE };
+}
+
+ipcMain.handle('native-capture:available', (event) => !!nativeSender(event)
+  && (FORCE_NATIVE_CAPTURE || (NATIVE_CAPTURE.supported() && nativeEnabled())));
+ipcMain.handle('native-capture:settings', nativeSettings);
+ipcMain.handle('native-capture:set-enabled', (event, enabled) => {
+  if (!nativeSettings(event) || FORCE_NATIVE_CAPTURE || typeof enabled !== 'boolean') return null;
+  saveSettings({ nativeVideo: enabled });
+  return nativeSettings(event);
+});
+
+function nativeSource(source, sources) {
+  if (source?.id.startsWith('window:')) {
+    const match = /^window:(\d+):/.exec(source.id);
+    const hwnd = Number(match?.[1]);
+    if (Number.isSafeInteger(hwnd) && hwnd > 0) return { window: hwnd };
+    return null;
+  }
+  if (!source?.id.startsWith('screen:')) return null;
+  const display = screen.getAllDisplays().find(d => String(d.id) === source.display_id)
+    || (sources.filter(s => s.id.startsWith('screen:')).length === 1 ? screen.getPrimaryDisplay() : null);
+  if (!display) return null;
+  const bounds = screen.dipToScreenRect(null, display.bounds);
+  return { origin: [bounds.x, bounds.y] };
+}
+
+async function selectNativeCapture(event, input, switching) {
+  if (!nativeSender(event) || (!switching && !nativeEnabled())) return { error: 'Captura nativa indisponível' };
   if (!NATIVE_CAPTURE.supported()) return { error: 'kscreen-capture.exe ausente' };
   const sender = event.sender;
   const id = sender.id;
-  if (nativePickers.has(sender) || nativeCaptures.has(id)) return { error: 'Captura nativa já aberta' };
+  const previous = nativeCaptures.get(id);
+  if (nativePickers.has(sender) || switching !== !!previous) return { cancelled: true };
   const url = event.senderFrame.url;
   const frame = event.senderFrame;
-  const stillHere = () => !sender.isDestroyed() && sender.mainFrame === frame && frame.url === url;
+  const stillHere = () => !sender.isDestroyed() && sender.mainFrame === frame && frame.url === url
+    && nativeCaptures.get(id) === previous;
   nativePickers.add(sender);
   try {
     const choice = await openPicker(mainWindow, {
-      audioRequested: true, settings: cleanShareSettings(input), monitorsOnly: true
+      audioRequested: true, settings: cleanShareSettings(input), native: true
     });
     if (!choice || !stillHere()) return { cancelled: true };
-    const sources = await desktopCapturer.getSources({ types: ['screen'], thumbnailSize: { width: 0, height: 0 } });
-    const source = sources.find(s => s.id === choice.id);
-    const display = source && (screen.getAllDisplays().find(d => String(d.id) === source.display_id)
-      || (sources.length === 1 ? screen.getPrimaryDisplay() : null));
-    if (!display) return { error: 'Monitor selecionado não encontrado' };
-    const bounds = screen.dipToScreenRect(null, display.bounds);
+    const sources = await desktopCapturer.getSources({ types: ['screen', 'window'], thumbnailSize: { width: 0, height: 0 } });
+    const source = nativeSource(sources.find(s => s.id === choice.id), sources);
+    if (!source) return { error: 'Fonte selecionada não encontrada' };
     const audio = choice.audio && await platform.audio.supported();
     if (!stillHere()) return { cancelled: true };
-    if (choice.audio && !audio) return { error: 'Captura de áudio do PC indisponível no modo nativo' };
     stopGameWatch(id);
     audioGrants.delete(id);
     if (audio) audioGrants.set(id, Date.now());
     const settings = cleanShareSettings(choice);
     const capture = NATIVE_CAPTURE.start({
-      origin: [bounds.x, bounds.y], height: Number(settings.resolution) || 0, fps: settings.fps,
+      ...source, height: Number(settings.resolution) || 0, fps: settings.fps,
       bitrate: Math.min(100_000_000, Math.max(100_000, Number(input?.bitrate) || 12_000_000))
     }, { software: NATIVE_SOFTWARE });
     nativeCaptures.set(id, capture);
+    if (previous) {
+      sender.send('native-capture:reset');
+      previous.stop();
+    }
     capture.stdout.on('data', (chunk) => {
       if (!sender.isDestroyed() && nativeCaptures.get(id) === capture) sender.send('native-capture:data', chunk);
     });
@@ -703,7 +739,10 @@ ipcMain.handle('native-capture:start', async (event, input) => {
   } finally {
     nativePickers.delete(sender);
   }
-});
+}
+
+ipcMain.handle('native-capture:start', (event, input) => selectNativeCapture(event, input, false));
+ipcMain.handle('native-capture:switch', (event, input) => selectNativeCapture(event, input, true));
 
 ipcMain.on('native-capture:command', (event, command) => {
   if (!nativeSender(event)) return;

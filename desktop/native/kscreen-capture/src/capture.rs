@@ -3,7 +3,7 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 
-use anyhow::{Result, bail, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use windows::{
     Foundation::TypedEventHandler,
     Graphics::{
@@ -354,7 +354,8 @@ impl Converter {
 
     pub fn nv12(&self, frame: &Direct3D11CaptureFrame) -> Result<ID3D11Texture2D> {
         let access: IDirect3DDxgiInterfaceAccess = frame.Surface()?.cast()?;
-        let source: ID3D11Texture2D = unsafe { access.GetInterface()? };
+        let source: ID3D11Texture2D =
+            unsafe { access.GetInterface().context("textura BGRA do WGC")? };
         let desc = D3D11_TEXTURE2D_DESC {
             Width: self.width,
             Height: self.height,
@@ -373,28 +374,33 @@ impl Converter {
             // One distinct texture per submission. The AMF surface retains it while encoding.
             let mut texture = None;
             self.device
-                .CreateTexture2D(&desc, None, Some(&mut texture))?;
+                .CreateTexture2D(&desc, None, Some(&mut texture))
+                .context("textura de saída NV12")?;
             let texture = texture.unwrap();
             let mut input = None;
             let mut output = None;
-            self.video.CreateVideoProcessorInputView(
-                &source,
-                &self.enumerator,
-                &D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
-                    ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
-                    ..Default::default()
-                },
-                Some(&mut input),
-            )?;
-            self.video.CreateVideoProcessorOutputView(
-                &texture,
-                &self.enumerator,
-                &D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
-                    ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
-                    ..Default::default()
-                },
-                Some(&mut output),
-            )?;
+            self.video
+                .CreateVideoProcessorInputView(
+                    &source,
+                    &self.enumerator,
+                    &D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
+                        ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
+                        ..Default::default()
+                    },
+                    Some(&mut input),
+                )
+                .context("view de entrada do VideoProcessor")?;
+            self.video
+                .CreateVideoProcessorOutputView(
+                    &texture,
+                    &self.enumerator,
+                    &D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
+                        ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
+                        ..Default::default()
+                    },
+                    Some(&mut output),
+                )
+                .context("view de saída do VideoProcessor")?;
             let mut stream = D3D11_VIDEO_PROCESSOR_STREAM {
                 Enable: true.into(),
                 pInputSurface: std::mem::ManuallyDrop::new(input),
@@ -407,7 +413,7 @@ impl Converter {
                 std::slice::from_ref(&stream),
             );
             std::mem::ManuallyDrop::drop(&mut stream.pInputSurface);
-            result?;
+            result.context("VideoProcessorBlt")?;
             Ok(texture)
         }
     }

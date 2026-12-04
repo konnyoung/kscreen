@@ -883,6 +883,14 @@ export function initSettings(api) {
         s.isLive()
           ? switchItem('Compartilhar áudio da transmissão', s.hasAudio() ? 'Liga ou silencia o som do que você está transmitindo.' : 'Esta transmissão não tem áudio.', s.hasAudio() && s.audioEnabled(), (on) => s.setAudioEnabled(on), { disabled: !s.hasAudio() })
           : note('O áudio da transmissão pode ser ligado ou silenciado pelo menu da transmissão enquanto você estiver ao vivo.')));
+    const native = s.native();
+    if (native) {
+      const encoder = s.nativeEncoder();
+      box.append(block('',
+        switchItem('Captura nativa (beta)', 'Usa o encoder da placa em chamadas P2P. Altere antes de entrar em uma sala.',
+          native.enabled, s.setNative, { disabled: native.forced || api.inRoom(), search: 'gpu placa amd janela captura nativa' }),
+        encoder ? note(tr('Encoder em uso: {encoder}').replace('{encoder}', tr(encoder))) : null));
+    }
     // Instant Replay exists only in the desktop app (api.replay.available() is false elsewhere).
     if (api.replay?.available()) box.append(replayBlock(api.replay, s.isLive()));
   }

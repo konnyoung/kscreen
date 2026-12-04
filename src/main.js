@@ -385,6 +385,10 @@ const engine = new KScreenEngine({
   // The desktop app's picker can change resolution/FPS before going live.
   onShareSettingsChange: (settings) => { saveShareSettings(settings); renderShareMenu(); },
   onCapturePaused: () => renderShareMenu(),
+  onNativeCaptureChange: () => {
+    renderShareMenu();
+    settings.refresh('share');
+  },
   onScreenShareEnded: () => handleLocalShareEnded(),
   onAuthRequired: () => handleSessionExpired(),
   onReplaced: (device) => {
@@ -1153,7 +1157,7 @@ function getParticipantList() {
     device: engine.myDevice,
     isLocal: true,
     isStreaming: isLocalSharing,
-    stream: engine.nativeCapture ? null : localStream,
+    stream: engine.nativeCapture ? engine.nativeCapture.preview?.stream : localStream,
     audioStream: null,
     cameraOn: !!engine.cameraStream,
     cameraStream: engine.cameraStream,
@@ -3438,7 +3442,7 @@ function handleLocalStream(stream) {
   // The capture reports its real size only after the first frames.
   setTimeout(renderShareMenu, 1500);
   renderStage();
-  if (!engine.nativeCapture) replay?.shareStarted();
+  replay?.shareStarted();
 }
 
 function handleLocalShareEnded() {
@@ -4150,16 +4154,18 @@ function renderShareMenu() {
   const track = localStream?.getVideoTracks()[0];
   const actual = engine.nativeCapture || track?.getSettings() || {};
   const quality = engine.capturePaused
-    ? 'Pausado: o jogo não está em primeiro plano'
+    ? (engine.nativeCapture ? 'Pausado: janela minimizada' : 'Pausado: o jogo não está em primeiro plano')
     : track && actual.height
       ? `${actual.width}×${actual.height} · ${fps} FPS`
       : `${SHARE_RESOLUTIONS[resolution].label} · ${fps} FPS`;
   // Instant Replay: the save item and a discreet "replay on" note while its buffer runs.
   const clip = $('share-menu-clip');
   const replayOn = !!replay?.active;
-  clip?.classList.toggle('hidden', !replayOn);
-  if (clip) clip.disabled = !!replay?.busy;
-  if (replayOn) $('share-menu-clip-label').textContent = replay.busy ? tr('Salvando clipe...') : tr(`Salvar clipe (últimos ${replay.settings.seconds} s)`);
+  const native = !!engine.nativeCapture;
+  clip?.classList.toggle('hidden', !replayOn && !native);
+  if (clip) clip.disabled = !native && !!replay?.busy;
+  if (native) $('share-menu-clip-label').textContent = tr('Salvar clipe');
+  else if (replayOn) $('share-menu-clip-label').textContent = replay.busy ? tr('Salvando clipe...') : tr(`Salvar clipe (últimos ${replay.settings.seconds} s)`);
   const key = replay?.hotkeyLabel;
   shareMenuStatus.textContent = replayOn ? `${quality} · ${tr(key ? `Replay ativo (${key})` : 'Replay ativo')}` : quality;
 }
@@ -4230,7 +4236,8 @@ if (shareMenu) {
 
   $('share-menu-clip')?.addEventListener('click', () => {
     toggleShareMenu(false);
-    replay?.save();
+    if (engine.nativeCapture && !replay) showToast('Clipes indisponíveis durante a captura nativa.');
+    else replay?.save();
   });
 
   $('share-menu-switch').addEventListener('click', async () => {
@@ -5115,7 +5122,9 @@ function appendLog(logItem) {
   if (!logConsole) return;
   const line = document.createElement('div');
   line.className = `log-line ${logItem.level || 'info'}`;
-  line.textContent = `[${new Date(logItem.time).toLocaleTimeString()}] ${logItem.message}`;
+  const message = /^(Captura nativa|Prévia da captura nativa|Ignorando mensagem desconhecida do helper)/.test(logItem.message)
+    ? tr(logItem.message) : logItem.message;
+  line.textContent = `[${new Date(logItem.time).toLocaleTimeString()}] ${message}`;
   const atBottom = logConsole.scrollHeight - logConsole.scrollTop - logConsole.clientHeight < 24;
   logConsole.appendChild(line);
   while (logConsole.children.length > 300) logConsole.firstChild.remove();
@@ -5147,6 +5156,9 @@ document.addEventListener('keydown', (e) => {
   settings?.refresh?.('advanced');
 });
 let deafenedForMicTest = false;
+
+const nativeVideoBridge = window.kscreenDesktop?.platform === 'win32' ? window.kscreenDesktop.nativeVideo : null;
+let nativeVideoSettings = null;
 
 const settings = initSettings({
   user: () => currentUser,
@@ -5258,6 +5270,18 @@ const settings = initSettings({
     get: () => engine.shareSettings,
     set: (change) => pickShareSetting(change),
     isLive: () => isLocalSharing,
+    native: () => nativeVideoSettings,
+    nativeEncoder: () => {
+      const capture = engine.nativeCapture;
+      if (!capture || capture.closed) return '';
+      return capture.encoder === 'amf' ? 'AMD' : capture.encoder === 'software' ? 'Processador' : '';
+    },
+    setNative: async (enabled) => {
+      const result = await nativeVideoBridge.setEnabled(enabled).catch(() => null);
+      if (result) nativeVideoSettings = result;
+      else showToast('Não foi possível salvar a opção de captura nativa.');
+      settings.refresh('share');
+    },
     hasAudio: () => engine.hasShareAudio(),
     audioEnabled: () => engine.shareAudioEnabled,
     setAudioEnabled: (on) => {
@@ -5374,6 +5398,11 @@ const settings = initSettings({
     }
   }
 });
+
+nativeVideoBridge?.settings?.().then((value) => {
+  nativeVideoSettings = value;
+  settings.refresh('share');
+}).catch(() => {});
 
 $('btn-home-settings')?.addEventListener('click', () => settings.open());
 $('btn-room-settings')?.addEventListener('click', () => settings.open());
