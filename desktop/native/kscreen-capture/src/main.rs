@@ -2,6 +2,7 @@
 
 mod amf;
 mod capture;
+mod mf;
 
 use std::{
     env,
@@ -13,8 +14,9 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail, ensure};
-use capture::{Capture, Converter, Monitor};
+use capture::{Capture, Converter, Source};
 use serde::Deserialize;
+use windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11Texture2D};
 use windows::Win32::{
     System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize},
     UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext},
@@ -71,6 +73,7 @@ enum Command {
     Start {
         monitor: Option<usize>,
         origin: Option<[i32; 2]>,
+        window: Option<usize>,
         #[serde(flatten)]
         settings: Settings,
     },
@@ -90,16 +93,43 @@ struct Output<'a> {
     frames: u64,
 }
 
+// Both message kinds use the same 20-byte little-endian header. Type 1 carries
+// an Annex B access unit and bit 0 of byte 2 marks IDR. Type 2 uses that byte
+// for the pause state and carries no payload or dimensions.
+fn header(kind: u8, flag: bool, pts: i64, (width, height): (u32, u32), length: usize) -> [u8; 20] {
+    let mut header = [0u8; 20];
+    header[0] = kind;
+    header[2] = u8::from(flag);
+    header[4..12].copy_from_slice(&((pts / 10) as u64).to_le_bytes());
+    header[12..14].copy_from_slice(&(width as u16).to_le_bytes());
+    header[14..16].copy_from_slice(&(height as u16).to_le_bytes());
+    header[16..20].copy_from_slice(&(length as u32).to_le_bytes());
+    header
+}
+
+fn nal_types(bytes: &[u8]) -> u32 {
+    bytes
+        .windows(4)
+        .filter(|w| w[..3] == [0, 0, 1])
+        .fold(0, |mask, w| mask | (1 << (w[3] & 31)))
+}
+
 impl Output<'_> {
+    fn pause(&mut self, paused: bool, pts: i64) -> Result<()> {
+        eprintln!("Captura {}", if paused { "pausada" } else { "retomada" });
+        if self.stream {
+            self.writer.write_all(&header(2, paused, pts, (0, 0), 0))?;
+            self.writer.flush()?;
+        }
+        Ok(())
+    }
+
     fn write(&mut self, pts: i64, (width, height): (u32, u32), bytes: &[u8]) -> Result<()> {
         ensure!(
             bytes.starts_with(&[0, 0, 1]) || bytes.starts_with(&[0, 0, 0, 1]),
-            "AMF não retornou Annex B"
+            "encoder não retornou Annex B"
         );
-        let nals = bytes
-            .windows(4)
-            .filter(|w| w[..3] == [0, 0, 1])
-            .fold(0u32, |mask, w| mask | (1 << (w[3] & 31)));
+        let nals = nal_types(bytes);
         let key = nals & (1 << 5) != 0;
         if key {
             const PARAMETER_SETS: u32 = (1 << 7) | (1 << 8);
@@ -109,16 +139,8 @@ impl Output<'_> {
             );
         }
         if self.stream {
-            // 20 bytes LE: type(u8)=1, layer(u8)=0, key(u8), reserved(u8),
-            // timestamp in µs(u64), width(u16), height(u16), payload size(u32).
-            let mut header = [0u8; 20];
-            header[0] = 1;
-            header[2] = u8::from(key);
-            header[4..12].copy_from_slice(&((pts / 10) as u64).to_le_bytes());
-            header[12..14].copy_from_slice(&(width as u16).to_le_bytes());
-            header[14..16].copy_from_slice(&(height as u16).to_le_bytes());
-            header[16..20].copy_from_slice(&(bytes.len() as u32).to_le_bytes());
-            self.writer.write_all(&header)?;
+            self.writer
+                .write_all(&header(1, key, pts, (width, height), bytes.len()))?;
         }
         self.writer.write_all(bytes)?;
         if self.stream {
@@ -129,13 +151,73 @@ impl Output<'_> {
     }
 }
 
+enum Encoder<'a> {
+    Amf(amf::Encoder<'a>),
+    Software(mf::Encoder),
+}
+
+impl<'a> Encoder<'a> {
+    fn new(
+        amf: Option<&'a amf::Runtime>,
+        device: &ID3D11Device,
+        (width, height): (u32, u32),
+        fps: u32,
+        bitrate: u32,
+    ) -> Result<Self> {
+        if let Some(runtime) = amf {
+            match runtime.encoder(width, height, fps, bitrate) {
+                Ok(encoder) => return Ok(Self::Amf(encoder)),
+                Err(err) => eprintln!("AMF recusou o formato, tentando Media Foundation: {err:#}"),
+            }
+        }
+        Ok(Self::Software(
+            mf::Encoder::new(device, (width, height), fps, bitrate).context("Media Foundation")?,
+        ))
+    }
+
+    fn name(&self) -> &'static str {
+        match self {
+            Self::Amf(_) => "AMF",
+            Self::Software(_) => "Media Foundation (CPU)",
+        }
+    }
+
+    fn set_bitrate(&self, bitrate: u32) -> Result<()> {
+        match self {
+            Self::Amf(encoder) => encoder.set_bitrate(bitrate),
+            Self::Software(encoder) => encoder.set_bitrate(bitrate),
+        }
+    }
+
+    fn submit(&self, texture: &ID3D11Texture2D, pts: i64, idr: bool) -> Result<bool> {
+        match self {
+            Self::Amf(encoder) => encoder.submit(texture, pts, idr),
+            Self::Software(encoder) => encoder.submit(texture, pts, idr),
+        }
+    }
+
+    fn drain(&self) -> Result<()> {
+        match self {
+            Self::Amf(encoder) => encoder.drain(),
+            Self::Software(encoder) => encoder.drain(),
+        }
+    }
+
+    fn output(&self, write: impl FnMut(i64, &[u8]) -> Result<()>) -> Result<bool> {
+        match self {
+            Self::Amf(encoder) => encoder.output(write),
+            Self::Software(encoder) => encoder.output(write),
+        }
+    }
+}
+
 struct Pipeline<'a> {
     source: (u32, u32),
     size: (u32, u32),
     fps: u32,
     bitrate: u32,
     converter: Converter,
-    encoder: amf::Encoder<'a>,
+    encoder: Encoder<'a>,
 }
 
 fn commands() -> mpsc::Receiver<Command> {
@@ -157,14 +239,25 @@ fn commands() -> mpsc::Receiver<Command> {
 }
 
 fn record(
-    monitor: Monitor,
+    source: Source,
+    software: bool,
     mut settings: Settings,
     seconds: Option<u64>,
     commands: Option<&mpsc::Receiver<Command>>,
     output: &mut Output<'_>,
 ) -> Result<()> {
-    let mut capture = Capture::new(monitor).context("WGC")?;
-    let amf = amf::Runtime::new(&capture.device).context("Inicialização AMF")?;
+    let mut capture = Capture::new(source).context("WGC")?;
+    let amf = if capture.amd && !software {
+        match amf::Runtime::new(&capture.device) {
+            Ok(runtime) => Some(runtime),
+            Err(err) => {
+                eprintln!("AMF indisponível, tentando Media Foundation: {err:#}");
+                None
+            }
+        }
+    } else {
+        None
+    };
     let mut pipeline: Option<Pipeline<'_>> = None;
     let mut current_frame = None;
     let mut needs_idr = true;
@@ -173,6 +266,8 @@ fn record(
     let mut next = start;
     let deadline = seconds.map(|s| start + Duration::from_secs(s));
     let mut command = None;
+    let mut paused = false;
+    let mut awaiting_frame_since = start;
 
     loop {
         if let Some(command) = command.take() {
@@ -196,7 +291,7 @@ fn record(
                 Command::Start {
                     settings: updated, ..
                 } => {
-                    // A repeated start updates encoding settings on the open monitor.
+                    // A repeated start updates encoding settings on the open source.
                     settings = updated.validate()?;
                 }
             }
@@ -215,7 +310,24 @@ fn record(
             if next <= now {
                 next = now + period;
             }
-            capture.latest(&mut current_frame)?;
+            let is_paused = capture.paused()?;
+            if is_paused != paused {
+                paused = is_paused;
+                output.pause(paused, now.duration_since(start).as_micros() as i64 * 10)?;
+                current_frame = None;
+                if paused {
+                    drop(pipeline.take());
+                } else {
+                    capture.reset_pool()?;
+                    awaiting_frame_since = now;
+                }
+            }
+            if !paused {
+                if current_frame.is_some() {
+                    awaiting_frame_since = now;
+                }
+                capture.latest(&mut current_frame)?;
+            }
             if let Some(frame) = current_frame.as_ref() {
                 let source = capture.size();
                 let size = settings.dimensions(source);
@@ -227,7 +339,20 @@ fn record(
                     drop(pipeline.take());
                     let converter = Converter::new(&capture.device, source, size, settings.fps)
                         .context("VideoProcessor")?;
-                    let encoder = amf.encoder(size.0, size.1, settings.fps, settings.bitrate)?;
+                    let encoder = Encoder::new(
+                        amf.as_ref(),
+                        &capture.device,
+                        size,
+                        settings.fps,
+                        settings.bitrate,
+                    )?;
+                    eprintln!(
+                        "WGC + {}: {}×{} a {} fps",
+                        encoder.name(),
+                        size.0,
+                        size.1,
+                        settings.fps
+                    );
                     pipeline = Some(Pipeline {
                         source,
                         size,
@@ -237,7 +362,6 @@ fn record(
                         encoder,
                     });
                     needs_idr = true;
-                    eprintln!("WGC + AMF: {}×{} a {} fps", size.0, size.1, settings.fps);
                 }
                 let p = pipeline.as_mut().unwrap();
                 if p.bitrate != settings.bitrate {
@@ -256,7 +380,7 @@ fn record(
                         );
                     }
                 }
-            } else if output.frames == 0 && start.elapsed() > Duration::from_secs(5) {
+            } else if !paused && awaiting_frame_since.elapsed() > Duration::from_secs(5) {
                 bail!("WGC não entregou nenhum quadro");
             }
         }
@@ -279,7 +403,7 @@ fn record(
             .encoder
             .output(|pts, bytes| output.write(pts, p.size, bytes))?
         {
-            ensure!(Instant::now() < until, "AMF não terminou o drain");
+            ensure!(Instant::now() < until, "encoder não terminou o drain");
             thread::sleep(Duration::from_millis(1));
         }
     }
@@ -312,14 +436,20 @@ fn run() -> Result<()> {
     let mut args = env::args().skip(1);
     let mut out = None;
     let mut seconds = None;
-    let mut monitor = 0;
+    let mut monitor = None;
+    let mut window = None;
+    let mut software = false;
     let mut settings = Settings::default();
     while let Some(arg) = args.next() {
         if arg == "--help" {
             eprintln!(
-                "kscreen-capture [--out arquivo.h264 --seconds N [--monitor N] [--fps N] [--height N] [--bitrate BPS]]"
+                "kscreen-capture [--out arquivo.h264 --seconds N [--monitor N | --window HWND] [--software] [--fps N] [--height N] [--bitrate BPS]]"
             );
             return Ok(());
+        }
+        if arg == "--software" {
+            software = true;
+            continue;
         }
         let value = args
             .next()
@@ -327,13 +457,19 @@ fn run() -> Result<()> {
         match arg.as_str() {
             "--out" => out = Some(value),
             "--seconds" => seconds = Some(value.parse::<u64>()?),
-            "--monitor" => monitor = value.parse()?,
+            "--monitor" => monitor = Some(value.parse()?),
+            "--window" => window = Some(value.parse()?),
             "--fps" => settings.fps = value.parse()?,
             "--height" => settings.height = value.parse()?,
             "--bitrate" => settings.bitrate = value.parse()?,
             _ => bail!("opção desconhecida: {arg}"),
         }
     }
+    ensure!(
+        monitor.is_none() || window.is_none(),
+        "--monitor e --window são exclusivos"
+    );
+    let default_source = window.map_or(Source::Index(monitor.unwrap_or(0)), Source::Window);
     // Electron sends physical desktop coordinates for its monitor selection.
     let _ = unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
     let _winrt = WinRt::new()?;
@@ -348,7 +484,8 @@ fn run() -> Result<()> {
             frames: 0,
         };
         record(
-            Monitor::Index(monitor),
+            default_source,
+            software,
             settings,
             Some(seconds),
             None,
@@ -361,17 +498,29 @@ fn run() -> Result<()> {
             Ok(Command::Start {
                 monitor: index,
                 origin,
+                window,
                 settings,
             }) => {
-                let target = origin.map_or(Monitor::Index(index.unwrap_or(monitor)), |[x, y]| {
-                    Monitor::Origin(x, y)
-                });
+                let target = match (index, origin, window) {
+                    (None, None, None) => default_source,
+                    (Some(index), None, None) => Source::Index(index),
+                    (None, Some([x, y]), None) => Source::Origin(x, y),
+                    (None, None, Some(window)) => Source::Window(window),
+                    _ => bail!("start aceita apenas uma fonte"),
+                };
                 let mut output = Output {
                     writer: BufWriter::new(Box::new(io::stdout().lock())),
                     stream: true,
                     frames: 0,
                 };
-                record(target, settings.validate()?, None, Some(&rx), &mut output)
+                record(
+                    target,
+                    software,
+                    settings.validate()?,
+                    None,
+                    Some(&rx),
+                    &mut output,
+                )
             }
             Ok(Command::Stop) | Err(_) => Ok(()),
             _ => bail!("primeiro comando precisa ser start"),
@@ -381,4 +530,68 @@ fn run() -> Result<()> {
 
 fn main() -> Result<()> {
     run()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn window_command_and_nv12_scaling() {
+        let command = serde_json::from_str::<Command>(
+            r#"{"type":"start","window":1234,"height":720,"fps":30}"#,
+        )
+        .unwrap();
+        let Command::Start {
+            monitor: None,
+            origin: None,
+            window: Some(1234),
+            settings,
+        } = command
+        else {
+            panic!("start de janela inválido");
+        };
+        assert_eq!(
+            settings.validate().unwrap().dimensions((1001, 801)),
+            (898, 720)
+        );
+        assert_eq!(settings.fps, 30);
+        assert_eq!(settings.bitrate, DEFAULT_BITRATE);
+    }
+
+    #[test]
+    fn stream_pause_and_idr_headers() {
+        let idr = [
+            0, 0, 0, 1, 0x67, 0xff, 0, 0, 1, 0x68, 0xff, 0, 0, 1, 0x65, 0xff,
+        ];
+        let mut bytes = Vec::new();
+        {
+            let mut output = Output {
+                writer: BufWriter::new(Box::new(&mut bytes)),
+                stream: true,
+                frames: 0,
+            };
+            output.pause(true, 1000).unwrap();
+            output.pause(false, 2000).unwrap();
+            output.write(3000, (1720, 720), &idr).unwrap();
+            assert!(
+                output
+                    .write(4000, (1720, 720), &[0, 0, 1, 0x65, 0xff])
+                    .is_err()
+            );
+            assert_eq!(output.frames, 1);
+        }
+        assert_eq!(
+            &bytes[0..20],
+            &[2, 0, 1, 0, 100, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        );
+        assert_eq!(&bytes[20..32], &[2, 0, 0, 0, 200, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(
+            &bytes[40..60],
+            &[
+                1, 0, 1, 0, 44, 1, 0, 0, 0, 0, 0, 0, 184, 6, 208, 2, 16, 0, 0, 0
+            ]
+        );
+        assert_eq!(&bytes[60..], &idr);
+    }
 }

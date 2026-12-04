@@ -1,5 +1,11 @@
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+
 use anyhow::{Result, bail, ensure};
 use windows::{
+    Foundation::TypedEventHandler,
     Graphics::{
         Capture::{
             Direct3D11CaptureFrame, Direct3D11CaptureFramePool, GraphicsCaptureItem,
@@ -8,7 +14,7 @@ use windows::{
         DirectX::{Direct3D11::IDirect3DDevice, DirectXPixelFormat},
     },
     Win32::{
-        Foundation::{POINT, RECT},
+        Foundation::{HWND, POINT, RECT},
         Graphics::{
             Direct3D::{D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1},
             Direct3D11::*,
@@ -16,31 +22,41 @@ use windows::{
                 Common::*, CreateDXGIFactory1, DXGI_ERROR_NOT_FOUND, IDXGIAdapter, IDXGIDevice,
                 IDXGIFactory1,
             },
-            Gdi::{MONITOR_DEFAULTTOPRIMARY, MonitorFromPoint},
+            Gdi::{
+                MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY, MonitorFromPoint,
+                MonitorFromWindow,
+            },
         },
         System::WinRT::{
             Direct3D11::{CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess},
             Graphics::Capture::IGraphicsCaptureItemInterop,
         },
+        UI::WindowsAndMessaging::{IsIconic, IsWindow},
     },
     core::{Interface, factory},
 };
 
-pub enum Monitor {
+pub enum Source {
     Index(usize),
     Origin(i32, i32),
+    Window(usize),
 }
 
 pub struct Capture {
+    item: GraphicsCaptureItem,
+    closed_token: i64,
+    closed: Arc<AtomicBool>,
     session: GraphicsCaptureSession,
     pool: Direct3D11CaptureFramePool,
     pub device: ID3D11Device,
+    pub amd: bool,
+    window: Option<HWND>,
     winrt_device: IDirect3DDevice,
     size: (u32, u32),
 }
 
 impl Capture {
-    pub fn new(monitor: Monitor) -> Result<Self> {
+    pub fn new(source: Source) -> Result<Self> {
         ensure!(
             GraphicsCaptureSession::IsSupported()?,
             "WGC indisponível nesta sessão"
@@ -67,11 +83,24 @@ impl Capture {
             }
         }
         monitors.sort_by_key(|(_, desc)| desc.Monitor != primary);
-        let selected = match monitor {
-            Monitor::Index(index) => monitors.get(index),
-            Monitor::Origin(x, y) => monitors
+        let window = match source {
+            Source::Window(handle) => {
+                let hwnd = HWND(handle as *mut _);
+                ensure!(unsafe { IsWindow(Some(hwnd)) }.as_bool(), "janela inválida");
+                Some(hwnd)
+            }
+            _ => None,
+        };
+        let selected = match source {
+            Source::Index(index) => monitors.get(index),
+            Source::Origin(x, y) => monitors
                 .iter()
                 .find(|(_, d)| d.DesktopCoordinates.left == x && d.DesktopCoordinates.top == y),
+            Source::Window(_) => {
+                let target =
+                    unsafe { MonitorFromWindow(window.unwrap(), MONITOR_DEFAULTTONEAREST) };
+                monitors.iter().find(|(_, d)| d.Monitor == target)
+            }
         };
         let Some((adapter, desc)) = selected else {
             bail!("monitor não encontrado no DXGI")
@@ -81,10 +110,7 @@ impl Capture {
             "Adaptador DXGI: {}",
             String::from_utf16_lossy(&adapter_desc.Description).trim_end_matches('\0')
         );
-        ensure!(
-            adapter_desc.VendorId == 0x1002,
-            "o adaptador do monitor não é AMD"
-        );
+        let amd = adapter_desc.VendorId == 0x1002;
         let adapter: IDXGIAdapter = adapter.cast()?;
         let mut device = None;
         unsafe {
@@ -106,11 +132,22 @@ impl Capture {
         let dxgi: IDXGIDevice = device.cast()?;
         let winrt_device = unsafe { CreateDirect3D11DeviceFromDXGIDevice(&dxgi)? }.cast()?;
         let interop = factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?;
-        let item: GraphicsCaptureItem = unsafe { interop.CreateForMonitor(desc.Monitor)? };
+        let item: GraphicsCaptureItem = unsafe {
+            match window {
+                Some(hwnd) => interop.CreateForWindow(hwnd)?,
+                None => interop.CreateForMonitor(desc.Monitor)?,
+            }
+        };
+        let closed = Arc::new(AtomicBool::new(false));
+        let closed_flag = closed.clone();
+        let closed_token = item.Closed(&TypedEventHandler::new(move |_, _| {
+            closed_flag.store(true, Ordering::Relaxed);
+            Ok(())
+        }))?;
         let size = item.Size()?;
         ensure!(
             size.Width > 0 && size.Height > 0,
-            "monitor sem área de captura"
+            "fonte sem área de captura"
         );
         let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
             &winrt_device,
@@ -124,12 +161,45 @@ impl Capture {
         let _ = session.SetIsBorderRequired(false);
         session.StartCapture()?;
         Ok(Self {
+            item,
+            closed_token,
+            closed,
             session,
             pool,
             device,
+            amd,
+            window,
             winrt_device,
             size: (size.Width as u32, size.Height as u32),
         })
+    }
+
+    pub fn paused(&self) -> Result<bool> {
+        ensure!(
+            !self.closed.load(Ordering::Relaxed),
+            "fonte de captura encerrada"
+        );
+        let Some(window) = self.window else {
+            return Ok(false);
+        };
+        ensure!(
+            unsafe { IsWindow(Some(window)) }.as_bool(),
+            "janela encerrada"
+        );
+        Ok(unsafe { IsIconic(window) }.as_bool())
+    }
+
+    pub fn reset_pool(&self) -> Result<()> {
+        self.pool.Recreate(
+            &self.winrt_device,
+            DirectXPixelFormat::B8G8R8A8UIntNormalized,
+            3,
+            windows::Graphics::SizeInt32 {
+                Width: self.size.0 as i32,
+                Height: self.size.1 as i32,
+            },
+        )?;
+        Ok(())
     }
 
     pub fn latest(&mut self, current: &mut Option<Direct3D11CaptureFrame>) -> Result<()> {
@@ -170,6 +240,7 @@ impl Capture {
 
 impl Drop for Capture {
     fn drop(&mut self) {
+        let _ = self.item.RemoveClosed(self.closed_token);
         let _ = self.session.Close();
         let _ = self.pool.Close();
     }
