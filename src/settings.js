@@ -887,7 +887,7 @@ export function initSettings(api) {
     if (native) {
       const encoder = s.nativeEncoder();
       box.append(block('',
-        switchItem('Captura nativa (beta)', 'Usa o encoder da placa em chamadas P2P. Altere antes de entrar em uma sala.',
+        switchItem('Captura nativa (beta)', 'Usa o encoder da placa ao compartilhar a tela. Altere antes de entrar em uma sala.',
           native.enabled, s.setNative, { disabled: native.forced || api.inRoom(), search: 'gpu placa amd janela captura nativa' }),
         encoder ? note(tr('Encoder em uso: {encoder}').replace('{encoder}', tr(encoder))) : null));
     }

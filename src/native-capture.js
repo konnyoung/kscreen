@@ -2,11 +2,34 @@ import { NativePreview } from './native-preview.js';
 
 const HEADER_BYTES = 20;
 const MAX_ACCESS_UNIT = 16 * 1024 * 1024;
+const LAYER_BITRATES = [0, 1_000_000, 3_000_000];
+const SFU_START_BITRATE = 4_000_000;
 
-function isHighH264(codec) {
+export function nativeSimulcastLayers(width, height) {
+  const short = Math.min(width, height);
+  const long = Math.max(width, height);
+  if (short <= 400 || long < 480) return [];
+  const layers = [];
+  for (const limit of (short > 800 && long >= 960 ? [360, 720] : [360])) {
+    const scale = Math.min(limit / short, 1280 / long);
+    const size = [width, height].map(n => Math.floor(n * scale / 2 + 1e-9) * 2);
+    if (size.some(n => n < 2) || size.every((n, i) => n === layers.at(-1)?.[i])) break;
+    layers.push(size);
+  }
+  return layers;
+}
+
+function isH264Profile(codec, profile) {
   return /^video\/h264$/i.test(codec.mimeType)
-    && /(?:^|;)\s*profile-level-id=6400[\da-f]{2}\b/i.test(codec.sdpFmtpLine || '')
+    && /(?:^|;)\s*profile-level-id=([\da-f]{4})[\da-f]{2}\b/i.exec(codec.sdpFmtpLine || '')?.[1].toLowerCase() === profile
     && /(?:^|;)\s*packetization-mode=1\b/i.test(codec.sdpFmtpLine || '');
+}
+
+export function preferNativeSfuCodec(transceiver) {
+  const codecs = RTCRtpReceiver.getCapabilities('video')?.codecs || [];
+  const baseline = codecs.filter(codec => isH264Profile(codec, '42e0'));
+  if (!baseline.length) throw new Error('H.264 Constrained Baseline indisponível');
+  transceiver.setCodecPreferences([...baseline, ...codecs.filter(codec => /\/rtx$/i.test(codec.mimeType))]);
 }
 
 function videoCodecs(sender) {
@@ -49,19 +72,36 @@ export class NativeCapture {
     this.pending = new Uint8Array();
     this.lastFrame = 0;
     this.lastIdrRequest = 0;
+    this.lowerIdrRequests = new Map();
+    this.lowerBitrates = new Map();
+    this.layerEncoders = new Set();
+    this.layerCount = 0;
     this.carrierColor = 0;
-    this.canvas = document.createElement('canvas');
-    this.canvas.width = 64;
-    this.canvas.height = 36;
-    this.context = this.canvas.getContext('2d', { alpha: false });
-    this.context.fillRect(0, 0, 64, 36);
-    this.stream = this.canvas.captureStream(0);
-    this.track = this.stream.getVideoTracks()[0];
+    this.carrier = this.createCarrier(64, 36);
+    this.stream = this.carrier.stream;
+    this.track = this.carrier.track;
     if (typeof VideoDecoder === 'function' && typeof EncodedVideoChunk === 'function') {
       this.preview = new NativePreview(err => this.onLog('Prévia da captura nativa indisponível: ' + err.message), () => this.keyframe());
     } else {
       this.onLog('Prévia da captura nativa exige WebCodecs.');
     }
+  }
+
+  createCarrier(width, height) {
+    const canvas = document.createElement('canvas');
+    canvas.width = width;
+    canvas.height = height;
+    const context = canvas.getContext('2d', { alpha: false });
+    context.fillRect(0, 0, width, height);
+    const stream = canvas.captureStream(0);
+    return { canvas, context, stream, track: stream.getVideoTracks()[0] };
+  }
+
+  sfuTrack(layers) {
+    if (!layers) return this.track;
+    // libwebrtc caps the layer count using the input resolution.
+    this.simulcastCarrier ||= this.createCarrier(960, 540);
+    return this.simulcastCarrier.track;
   }
 
   async start(settings) {
@@ -91,6 +131,7 @@ export class NativeCapture {
     if (result.cancelled) return null;
     if (result.error) throw new Error(result.error);
     this.allowSoftware = result.allowSoftware === true;
+    this.simulcastSupported = result.simulcast === true;
     this.checkEncoder();
     const timeout = setTimeout(() => rejectFirst(new Error('helper sem quadros')), 6000);
     try { await first; } finally { clearTimeout(timeout); }
@@ -128,8 +169,13 @@ export class NativeCapture {
   resetSource() {
     this.pending = new Uint8Array();
     this.encoder = null;
+    this.avcProfile = null;
     this.lastIdrRequest = 0;
     this.lastBitrate = null;
+    this.lowerIdrRequests?.clear();
+    this.lowerBitrates?.clear();
+    this.layerEncoders?.clear();
+    if (this.layerCount) this.sendLayerCount();
     this.lastFrame = performance.now();
     this.firstFrame = this.switchWait?.resolve;
     this.waitingForIdr = true;
@@ -150,6 +196,7 @@ export class NativeCapture {
     while (bytes.length - offset >= HEADER_BYTES) {
       const size = view.getUint32(offset + 16, true);
       const type = bytes[offset];
+      const layer = bytes[offset + 1];
       const flag = bytes[offset + 2];
       const timestamp = Number(view.getBigUint64(offset + 4, true));
       const width = view.getUint16(offset + 12, true);
@@ -159,11 +206,21 @@ export class NativeCapture {
       const end = start + size;
       if (end > bytes.length) break;
       const data = bytes.subarray(start, end);
-      const reserved = bytes[offset + 1] || bytes[offset + 3];
+      const reserved = bytes[offset + 3];
       offset = end;
       if (type === 2 || type === 3) {
-        if (reserved || width || height || (type === 2 ? size || flag > 1 : flag || !size || size > 128)) {
+        if (reserved || layer > 2 || width || height || (type === 2 ? layer || size || flag > 1 : flag || !size || size > 128)) {
           throw new Error('cabeçalho de controle inválido do helper');
+        }
+        if (layer) {
+          if (JSON.parse(new TextDecoder().decode(data)).encoder !== 'amf') {
+            throw new Error('camada do helper sem encoder de placa');
+          }
+          this.layerEncoders.add(layer);
+          for (const { worker, layerRids } of this.senders.values()) {
+            if (layerRids?.has(layer)) worker.postMessage({ reset: true, layer });
+          }
+          continue;
         }
         this.waitingForIdr = true;
         this.preview?.reset();
@@ -172,13 +229,18 @@ export class NativeCapture {
         if (type === 2) {
           this.paused = flag === 1;
           this.lastIdrRequest = 0;
+          this.lowerIdrRequests?.clear();
+          if (this.paused) this.layerEncoders?.clear();
+          else this.layerStart = performance.now();
           this.onPaused(this.paused);
           if (this.paused) {
             this.firstFrame?.();
             this.firstFrame = null;
           }
         } else {
-          this.encoder = JSON.parse(new TextDecoder().decode(data)).encoder;
+          const { encoder, avcProfile } = JSON.parse(new TextDecoder().decode(data));
+          this.encoder = encoder;
+          this.avcProfile = avcProfile;
           this.checkEncoder();
           this.onEncoder?.(this.encoder);
         }
@@ -191,11 +253,17 @@ export class NativeCapture {
         }
         continue;
       }
-      if (reserved || flag > 1 || !width || !height || !size || !this.encoder) {
+      if (reserved || layer > 2 || flag > 1 || !width || !height || !size || !this.encoder) {
         throw new Error('cabeçalho de vídeo inválido ou encoder ausente no helper');
       }
       const key = flag === 1;
-      if (this.paused || (this.waitingForIdr && !key)) continue;
+      if (this.paused) continue;
+      if (layer) {
+        if (key) this.lowerIdrRequests.delete(layer);
+        if (this.layerEncoders.has(layer)) this.sendFrame(data, key, layer);
+        continue;
+      }
+      if (this.waitingForIdr && !key) continue;
       this.waitingForIdr = false;
       if (this.width !== width || this.height !== height) {
         this.width = width;
@@ -211,14 +279,25 @@ export class NativeCapture {
           this.lastIdrRequest = 0;
         }
       }
-      for (const { worker } of this.senders.values()) {
-        const copy = data.slice().buffer;
-        worker.postMessage({ key, data: copy }, [copy]);
-      }
+      this.sendFrame(data, key, 0);
       if (this.senders.size) this.drawCarrierFrame();
       this.preview?.submit(data, key, timestamp);
     }
     this.pending = offset === bytes.length ? new Uint8Array() : bytes.slice(offset);
+  }
+
+  sendFrame(data, key, layer) {
+    for (const { worker, layerRids } of this.senders.values()) {
+      if (layerRids && this.avcProfile !== 'constrained-baseline') continue;
+      if (layer && !layerRids?.has(layer)) continue;
+      const copy = data.slice().buffer;
+      worker.postMessage({ layer, key, data: copy }, [copy]);
+    }
+  }
+
+  sendLayerCount() {
+    this.layerStart = performance.now();
+    this.bridge.command({ type: 'layers', count: this.layerCount });
   }
 
   checkEncoder() {
@@ -230,24 +309,31 @@ export class NativeCapture {
   drawCarrierFrame() {
     // Queue the access unit first, then ask Chromium to capture this paint.
     this.carrierColor = (this.carrierColor + 1) & 255;
-    this.track.requestFrame();
-    this.context.fillStyle = 'rgb(' + this.carrierColor + ', 0, 0)';
-    this.context.fillRect(0, 0, 64, 36);
+    this.paintCarrier(this.carrier);
+    if (this.layerCount) this.paintCarrier(this.simulcastCarrier);
   }
 
-  keyframe() {
+  paintCarrier({ canvas, context, track }) {
+    track.requestFrame();
+    context.fillStyle = 'rgb(' + this.carrierColor + ', 0, 0)';
+    context.fillRect(0, 0, canvas.width, canvas.height);
+  }
+
+  keyframe(layer = 0) {
     const now = performance.now();
-    if (this.lastIdrRequest && now - this.lastIdrRequest < 200) return;
-    this.lastIdrRequest = now;
-    this.bridge.command({ type: 'keyframe' });
+    const last = layer ? this.lowerIdrRequests.get(layer) : this.lastIdrRequest;
+    if (last && now - last < 200) return;
+    if (layer) this.lowerIdrRequests.set(layer, now);
+    else this.lastIdrRequest = now;
+    this.bridge.command({ type: 'keyframe', layer });
   }
 
   codecCompatible(sender) {
     const codecs = videoCodecs(sender);
-    return !codecs.length || isHighH264(codecs[0]);
+    return !codecs.length || isH264Profile(codecs[0], '6400');
   }
 
-  attach(peer, watched) {
+  attach(peer, watched, lowerLayers = 0) {
     if (this.closed) return false;
     const sender = peer.transceivers?.video?.sender;
     if (!sender) return false;
@@ -255,11 +341,13 @@ export class NativeCapture {
       this.detach(peer);
       return true;
     }
-    if (!this.codecCompatible(sender)) {
-      this.onError(new Error(`codec de "${peer.name}" incompatível com H.264 High`));
+    const profile = lowerLayers ? '42e0' : '6400';
+    const codecs = videoCodecs(sender);
+    if (codecs.length && !isH264Profile(codecs[0], profile)) {
+      this.onError(new Error(`codec de "${peer.name}" incompatível com H.264`));
       return false;
     }
-    const payloads = videoCodecs(sender).filter(isHighH264).map(c => c.payloadType);
+    const payloads = codecs.filter(codec => isH264Profile(codec, profile)).map(c => c.payloadType);
     if (this.senders.has(peer)) {
       this.senders.get(peer).worker.postMessage({ payloads });
       return true;
@@ -270,21 +358,35 @@ export class NativeCapture {
       return false;
     }
     const { worker } = entry;
+    if (lowerLayers) {
+      const encodings = sender.getParameters().encodings;
+      if (encodings.length !== lowerLayers + 1 || encodings.some(e => !e.rid)) {
+        this.onError(new Error('sender do LiveKit sem RIDs de simulcast'));
+        return false;
+      }
+      entry.layerRids = new Map(encodings.map(({ rid }, index) => [index === lowerLayers ? 0 : index + 1, rid]));
+      this.layerCount = lowerLayers;
+      this.setBitrate(Math.min(this.lastBitrate || this.maxBitrate(), SFU_START_BITRATE));
+      this.sendLayerCount();
+    }
     this.senders.set(peer, entry);
     entry.onError = this.onError;
+    entry.profile = profile;
     worker.onmessage = ({ data }) => {
-      if (data.type === 'keyframe') this.keyframe();
+      if (data.type === 'keyframe') this.keyframe(data.layer);
       else if (data.type === 'carrier-keyframe') {
         const params = sender.getParameters();
-        if (!params.encodings?.length || sender.track !== this.track) return;
+        if (!params.encodings?.length || !sender.track) return;
         // This Chromium supports keyFrame through setParameters on the sender.
-        const encodingOptions = params.encodings.map(() => ({ keyFrame: true }));
+        const rid = entry.layerRids?.get(data.layer);
+        const encodingOptions = params.encodings.map(encoding => ({ keyFrame: !rid || encoding.rid === rid }));
         sender.setParameters(params, { encodingOptions }).catch(() => {
           // A concurrent encoding update can invalidate the transaction. The worker retries.
         });
       } else if (data.type === 'error') this.onError(new Error(data.message));
     };
-    worker.postMessage({ active: true, payloads });
+    worker.postMessage({ active: true, payloads, simulcast: !!entry.layerRids });
+    if (entry.layerRids) entry.statsTimer = setInterval(() => this.learnSsrcs(entry), 200);
     return true;
   }
 
@@ -292,6 +394,15 @@ export class NativeCapture {
     const entry = this.senders.get(peer);
     if (!entry) return;
     this.senders.delete(peer);
+    if (entry.layerRids) {
+      clearInterval(entry.statsTimer);
+      entry.layerRids = null;
+      this.layerCount = 0;
+      this.layerEncoders.clear();
+      this.lowerBitrates.clear();
+      this.lowerIdrRequests.clear();
+      if (!this.closed) this.sendLayerCount();
+    }
     entry.onError = null;
     entry.worker.onmessage = null;
     entry.worker.postMessage({ active: false });
@@ -302,21 +413,76 @@ export class NativeCapture {
     this.bridge.command({ type: 'start', ...settings, bitrate: this.lastBitrate });
   }
 
+  async learnSsrcs(entry) {
+    const report = await entry.sender.getStats().catch(() => null);
+    this.updateSsrcs(entry, report);
+  }
+
+  updateSsrcs(entry, report) {
+    if (!report || !entry.layerRids) return;
+    const ssrcLayers = [];
+    for (const stat of report.values()) {
+      if (stat.type !== 'outbound-rtp' || stat.kind !== 'video') continue;
+      for (const [layer, rid] of entry.layerRids) {
+        if (stat.rid === rid) ssrcLayers.push([stat.ssrc, layer]);
+      }
+    }
+    if (ssrcLayers.length === entry.layerRids.size) clearInterval(entry.statsTimer);
+    const mapping = JSON.stringify(ssrcLayers.sort((a, b) => a[1] - b[1]));
+    if (mapping === entry.ssrcMapping) return;
+    entry.ssrcMapping = mapping;
+    entry.worker.postMessage({ ssrcLayers });
+  }
+
   async updateBitrate() {
     if (!this.paused && performance.now() - this.lastFrame > 4000) {
       this.onError(new Error('helper deixou de entregar quadros'));
       return;
     }
-    const reports = await Promise.all([...this.senders.values()].map(({ sender }) => sender.getStats().catch(() => null)));
-    if (this.closed) return;
-    const targets = reports.flatMap(report => report ? [...report.values()]
-      .filter(stat => stat.type === 'outbound-rtp' && stat.kind === 'video' && stat.targetBitrate > 0)
-      .map(stat => stat.targetBitrate) : []);
-    const bitrate = Math.max(100_000, Math.floor(Math.min(this.maxBitrate(), ...targets)));
-    if (bitrate !== this.lastBitrate) {
-      this.lastBitrate = bitrate;
-      this.bridge.command({ type: 'bitrate', bitrate });
+    if (!this.paused && this.layerCount > this.layerEncoders.size && performance.now() - this.layerStart > 4000) {
+      this.onError(new Error('helper não entregou as camadas de simulcast'));
+      return;
     }
+    const entries = [...this.senders.values()];
+    const reports = await Promise.all(entries.map(({ sender }) => sender.getStats().catch(() => null)));
+    if (this.closed) return;
+    const targets = [[], [], []];
+    reports.forEach((report, index) => {
+      const entry = entries[index];
+      if (!entry.onError) return;
+      this.updateSsrcs(entry, report);
+      const { layerRids } = entry;
+      for (const stat of report?.values() || []) {
+        if (stat.type !== 'outbound-rtp' || stat.kind !== 'video' || stat.active === false) continue;
+        const codec = report.get(stat.codecId);
+        if (codec && !isH264Profile(codec, entry.profile)) {
+          this.onError(new Error('codec do carrier incompatível com a captura nativa'));
+          return;
+        }
+        if (!(stat.targetBitrate > 0)) continue;
+        if (!layerRids) targets[0].push(stat.targetBitrate);
+        else for (const [layer, rid] of layerRids) {
+          if (stat.rid === rid) targets[layer].push(stat.targetBitrate);
+        }
+      }
+    });
+    if (this.layerCount && !targets[0].length) {
+      // An idle RID gets no allocation. Keep its next IDR small until it receives one.
+      targets[0].push(Math.min(this.lastBitrate || SFU_START_BITRATE, SFU_START_BITRATE));
+    }
+    this.setBitrate(Math.max(100_000, Math.floor(Math.min(this.maxBitrate(), ...targets[0]))));
+    for (let layer = 1; layer <= this.layerCount; layer++) {
+      const rate = Math.max(100_000, Math.floor(Math.min(LAYER_BITRATES[layer], ...targets[layer])));
+      if (this.lowerBitrates.get(layer) === rate) continue;
+      this.lowerBitrates.set(layer, rate);
+      this.bridge.command({ type: 'bitrate', layer, bitrate: rate });
+    }
+  }
+
+  setBitrate(bitrate) {
+    if (bitrate === this.lastBitrate) return;
+    this.lastBitrate = bitrate;
+    this.bridge.command({ type: 'bitrate', bitrate });
   }
 
   close() {
@@ -327,6 +493,7 @@ export class NativeCapture {
     clearInterval(this.statsTimer);
     for (const peer of this.senders.keys()) this.detach(peer);
     this.track.stop();
+    this.simulcastCarrier?.track.stop();
     this.bridge.stop();
   }
 }

@@ -735,7 +735,7 @@ async function selectNativeCapture(event, input, switching) {
         if (details.isMainFrame && !details.isSameDocument) stopNativeCapture(id);
       });
     }
-    return { ...settings, audio, allowSoftware: ALLOW_NATIVE_SOFTWARE };
+    return { ...settings, audio, allowSoftware: ALLOW_NATIVE_SOFTWARE, simulcast: true };
   } finally {
     nativePickers.delete(sender);
   }
@@ -744,15 +744,22 @@ async function selectNativeCapture(event, input, switching) {
 ipcMain.handle('native-capture:start', (event, input) => selectNativeCapture(event, input, false));
 ipcMain.handle('native-capture:switch', (event, input) => selectNativeCapture(event, input, true));
 
+function validNativeLayer(layer) {
+  return layer === undefined || (Number.isInteger(layer) && layer >= 0 && layer <= 2);
+}
+
 ipcMain.on('native-capture:command', (event, command) => {
   if (!nativeSender(event)) return;
   const capture = nativeCaptures.get(event.sender.id);
   if (!capture) return;
   if (command?.type === 'stop') stopNativeCapture(event.sender.id);
-  else if (command?.type === 'keyframe') capture.command({ type: 'keyframe' });
-  else if (command?.type === 'bitrate' && Number.isInteger(command.bitrate)
+  else if (command?.type === 'layers' && Number.isInteger(command.count) && command.count >= 0 && command.count <= 2) {
+    capture.command({ type: 'layers', count: command.count });
+  } else if (command?.type === 'keyframe' && validNativeLayer(command.layer)) {
+    capture.command({ type: 'keyframe', layer: command.layer ?? 0 });
+  } else if (command?.type === 'bitrate' && validNativeLayer(command.layer) && Number.isInteger(command.bitrate)
     && command.bitrate >= 100_000 && command.bitrate <= 100_000_000) {
-    capture.command({ type: 'bitrate', bitrate: command.bitrate });
+    capture.command({ type: 'bitrate', layer: command.layer ?? 0, bitrate: command.bitrate });
   } else if (command?.type === 'fps' && SHARE_FPS.includes(command.fps)) {
     capture.command({ type: 'fps', fps: command.fps });
   } else if (command?.type === 'start') {

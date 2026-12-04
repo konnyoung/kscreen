@@ -12,7 +12,8 @@
 // messages behind objects that behave like RTCDataChannel, so setupDataChannel and P2PFiles
 // work unchanged.
 
-import { P2PEngine, SHARE_AUDIO_QUALITIES, ICE_SERVERS } from './webrtc.js';
+import { P2PEngine, preferHardwareCodecs, SHARE_AUDIO_QUALITIES, ICE_SERVERS } from './webrtc.js';
+import { nativeSimulcastLayers, preferNativeSfuCodec, prepareNativeSender } from './native-capture.js';
 
 // Direct P2P test (see p2pTestStart): a direct route connects in a few seconds; past this it failed.
 const P2P_TEST_TIMEOUT_MS = 12_000;
@@ -24,9 +25,6 @@ const MIC_BITRATE = 64_000;
 // messages) until the media server delivers the same things, then close. This is the longest
 // they wait for that.
 const HANDOFF_MAX_MS = 12_000;
-// A new video through the media server replaces the P2P one only once it has a decoded frame,
-// so the card never goes black in between.
-const HANDOFF_FRAME_WAIT_MS = 5_000;
 const SFU_NET_RECHECK_MS = 30_000;
 const CAMERA_BITRATE = 1_200_000;
 // Data messages are split in parts the server forwards safely (reliable packets above ~15 KB
@@ -360,7 +358,6 @@ export class KScreenEngine extends P2PEngine {
   // Only after a server restart with a different configuration: drop everything and use the
   // room's new mode.
   switchMode(mode) {
-    if (mode === 'sfu' && this.nativeCapture) this.fallbackNativeCapture(new Error('a sala saiu do modo P2P'));
     this.log(`A sala mudou para ${mode === 'sfu' ? 'o servidor de mídia (SFU)' : 'P2P direto'}. Reconectando...`, 'warn');
     this.sfuEndAllHandoffs();
     this.p2pTestStopAll();
@@ -652,6 +649,26 @@ export class KScreenEngine extends P2PEngine {
   sfuWire(lk, room) {
     const E = lk.RoomEvent;
     const mine = () => this.sfu?.room === room;
+    room.localParticipant.on(lk.ParticipantEvent.LocalSenderCreated, (sender, track) => {
+      const capture = this.nativeCapture;
+      if (!mine() || !capture || track.nativeCapture !== capture) return;
+      this.sfuDetachNative();
+      const video = room.engine?.pcManager?.publisher?.getTransceivers().find(t => t.sender === sender);
+      try {
+        if (!video) throw new Error('transceiver do LiveKit indisponível');
+        if (track.nativeLayerCount) preferNativeSfuCodec(video);
+        else preferHardwareCodecs({ video });
+      } catch (err) {
+        queueMicrotask(() => {
+          if (mine() && capture === this.nativeCapture) this.fallbackNativeCapture(err);
+        });
+        return;
+      }
+      const peer = { name: 'LiveKit', transceivers: { video: { sender } } };
+      prepareNativeSender(peer);
+      this.sfu.native = { capture, peer };
+      capture.attach(peer, true, track.nativeLayerCount);
+    });
     room
       .on(E.ParticipantConnected, (participant) => { if (mine()) this.sfuAddPeer(participant); })
       .on(E.ParticipantDisconnected, (participant) => {
@@ -704,6 +721,7 @@ export class KScreenEngine extends P2PEngine {
       .on(E.Disconnected, () => {
         if (!mine()) return;
         // LiveKit gave up on its own reconnection: start over with a new token.
+        this.sfuDetachNative();
         this.sfu = null;
         room.removeAllListeners();
         for (const peer of [...this.peers.values()]) if (peer.virtual) this.removePeer(peer.id, { keepStream: true });
@@ -717,11 +735,20 @@ export class KScreenEngine extends P2PEngine {
   sfuClose() {
     this.sfuGen++;
     const room = this.sfu?.room;
+    this.sfuDetachNative();
     this.sfu = null;
     this.sfuRepublish.clear();
     if (!room) return;
     room.removeAllListeners();
     room.disconnect(false).catch(() => {});
+  }
+
+  sfuDetachNative() {
+    const native = this.sfu?.native;
+    if (!native) return;
+    this.sfu.native = null;
+    native.capture.detach(native.peer);
+    native.peer.nativeVideo?.worker?.terminate();
   }
 
   sfuPublishData(peerId, topic, frame) {
@@ -822,8 +849,9 @@ export class KScreenEngine extends P2PEngine {
     if (!mst) return;
     // Handoff: the P2P video keeps playing until this one has a picture.
     const video = publication.source === S.ScreenShare || publication.source === S.Camera;
-    if (video && this.handoffs.get(peer.id)?.peer === peer) {
-      this.sfuWhenDecoding(track).then(() => {
+    const handoff = this.handoffs.get(peer.id);
+    if (video && handoff?.peer === peer) {
+      this.sfuWhenDecoding(track, () => this.handoffs.get(peer.id) === handoff && publication.track === track).then(() => {
         if (this.peers.get(peer.id) !== peer || publication.track !== track || !publication.isSubscribed) return;
         this.sfuApplyTrack(peer, publication.source, mst);
       });
@@ -989,6 +1017,7 @@ export class KScreenEngine extends P2PEngine {
       try { mesh.dc?.close(); } catch { /* already closed */ }
       try { mesh.fileDc?.close(); } catch { /* already closed */ }
       try { mesh.pc.close(); } catch { /* already closed */ }
+      this.nativeCapture?.detach(mesh);
       mesh.nativeVideo?.worker?.terminate();
     }, 1000);
     if (this.peers.get(id) !== peer) return;
@@ -1006,10 +1035,9 @@ export class KScreenEngine extends P2PEngine {
     for (const id of [...this.handoffs.keys()]) this.sfuEndHandoff(id);
   }
 
-  // Resolves once this received video track has decoded a frame (or after a while, anyway).
-  async sfuWhenDecoding(track) {
-    const end = Date.now() + HANDOFF_FRAME_WAIT_MS;
-    while (Date.now() < end) {
+  // Keep the P2P picture until decoding starts or the handoff itself expires.
+  async sfuWhenDecoding(track, handoffPending) {
+    while (handoffPending()) {
       try {
         let decoded = false;
         (await track.getRTCStatsReport?.())?.forEach((item) => {
@@ -1048,21 +1076,38 @@ export class KScreenEngine extends P2PEngine {
     if (!room || room.state !== 'connected' || !this.activeRoomId) return;
     const S = this.sfu.lk.Track.Source;
     const local = room.localParticipant;
+    const capture = this.nativeCapture;
+    const layers = this.sfuNativeLayers(capture);
+    const screen = capture?.sfuTrack(layers.length) || this.localStream?.getVideoTracks()[0] || null;
     const wanted = [
       [S.Microphone, this.micStream?.getAudioTracks()[0] || null],
       [S.Camera, this.cameraStream?.getVideoTracks()[0] || null],
-      [S.ScreenShare, this.localStream?.getVideoTracks()[0] || null],
+      [S.ScreenShare, screen],
       [S.ScreenShareAudio, this.localStream?.getAudioTracks()[0] || null]
     ];
     for (const [source, track] of wanted) {
       if (this.sfu?.room !== room) return;
       const publication = local.getTrackPublication(source);
       const current = publication?.track?.mediaStreamTrack || null;
-      const stale = !!publication && (current !== track || this.sfuRepublish.has(source));
-      if (stale) await local.unpublishTrack(publication.track, false);
+      const nativeScreen = source === S.ScreenShare && capture;
+      const layerChange = nativeScreen && publication?.track?.nativeLayerCount !== layers.length;
+      const stale = !!publication && (current !== track || layerChange || this.sfuRepublish.has(source));
+      if (stale) {
+        await local.unpublishTrack(publication.track, false);
+        if (this.sfu?.room !== room) return;
+        if (source === S.ScreenShare) this.sfuDetachNative();
+      }
       this.sfuRepublish.delete(source);
       if (track && track.readyState === 'live' && (!publication || stale)) {
-        await local.publishTrack(track, this.sfuPublishOptions(source, track));
+        const localTrack = nativeScreen ? this.sfuNativeTrack(track, nativeScreen, layers.length) : track;
+        try {
+          await local.publishTrack(localTrack, this.sfuPublishOptions(source, track, nativeScreen, layers));
+        } catch (err) {
+          if (!nativeScreen || this.nativeCapture !== capture || this.sfu?.room !== room || room.state !== 'connected') throw err;
+          this.sfuDetachNative();
+          await this.fallbackNativeCapture(err);
+          return;
+        }
       }
     }
     // Our mute is only `track.enabled = false`, but LiveKit keeps its own mute state and, when it
@@ -1075,12 +1120,37 @@ export class KScreenEngine extends P2PEngine {
     }
   }
 
-  sfuPublishOptions(source, track) {
+  sfuNativeLayers(capture) {
+    return capture?.simulcastSupported && capture.encoder === 'amf' ? nativeSimulcastLayers(capture.width, capture.height) : [];
+  }
+
+  nativeCaptureSizeChanged(capture) {
+    if (!this.isSfu() || !this.localStream) return;
+    const installed = this.sfu?.room.localParticipant.getTrackPublication('screen_share')?.track;
+    if (installed?.nativeLayerCount !== this.sfuNativeLayers(capture).length) this.sfuSync();
+  }
+
+  sfuNativeTrack(track, capture, layerCount) {
+    // Advertise the H.264 dimensions to LiveKit while Chromium encodes a tiny canvas.
+    const { LocalVideoTrack } = this.sfu.lk;
+    return new class extends LocalVideoTrack {
+      nativeLayerCount = layerCount;
+      nativeCapture = capture;
+
+      get dimensions() {
+        return capture.width && capture.height
+          ? { width: capture.width, height: capture.height }
+          : super.dimensions;
+      }
+    }(track, undefined, true);
+  }
+
+  sfuPublishOptions(source, track, capture, nativeLayers) {
     const { Track, VideoPreset } = this.sfu.lk;
     const S = Track.Source;
     if (source === S.ScreenShare) {
       const fps = this.shareSettings.fps;
-      const { width = 1920, height = 1080 } = track.getSettings();
+      const { width = 1920, height = 1080 } = capture || track.getSettings();
       // The server forwards one copy. 8 Mbps at 1080p60 made fast games blur and fall to 720p.
       // Still capped below the mesh ceiling: bigger keyframes are more likely to lose a packet,
       // and every viewer's copy goes through the server's link.
@@ -1096,6 +1166,15 @@ export class KScreenEngine extends P2PEngine {
       // some hardware decoders enforce: above it they show nothing.
       const layers = [];
       // Software simulcast choked this device's CPU (see sfuCheckSimulcastCpu): one layer only.
+      if (capture) {
+        return {
+          source, name: 'screen', videoCodec: 'h264', backupCodec: false, simulcast: nativeLayers.length > 0,
+          screenShareSimulcastLayers: nativeLayers.map(([w, h], index) =>
+            new VideoPreset(w, h, index ? 3_000_000 : 1_000_000, Math.min(fps, 30))),
+          screenShareEncoding: { maxBitrate: bitrate, maxFramerate: fps, priority: 'high' },
+          degradationPreference: 'maintain-framerate-and-resolution'
+        };
+      }
       if (this.sfuSingleLayer) {
         return { source, name: 'screen', videoCodec: 'h264', simulcast: false, screenShareEncoding: { maxBitrate: bitrate, maxFramerate: fps, priority: 'high' }, degradationPreference: 'maintain-framerate' };
       }
@@ -1219,14 +1298,16 @@ export class KScreenEngine extends P2PEngine {
     if (screen && this.localStream) {
       try { sending = this.videoFlow(await screen.getRTCStatsReport(), 'outbound-rtp', this.sfuSending); } catch { /* republishing */ }
       this.sfuSending = sending;
-      this.sfuCheckSimulcastCpu(sending);
-      // Same resolution lock as the mesh (see videoDegradation); a republish starts unlocked.
-      this.tuneDegradation(sending);
-      // Same keyframe watchdog as the mesh (keyframeOwed): the server forwards the viewers' PLIs.
-      // One publication for everyone, so its encodings restart together (a ~0.1 s hiccup).
-      this.sfuKeyWatch ||= { name: null };
-      if (this.keyframeOwed(this.sfuKeyWatch, sending)) this.sfuForceKeyframe(screen.sender);
-      await this.syncDegradation(screen.sender);
+      if (!this.nativeCapture) {
+        this.sfuCheckSimulcastCpu(sending);
+        // Same resolution lock as the mesh (see videoDegradation); a republish starts unlocked.
+        this.tuneDegradation(sending);
+        // Same keyframe watchdog as the mesh (keyframeOwed): the server forwards the viewers' PLIs.
+        // One publication for everyone, so its encodings restart together (a ~0.1 s hiccup).
+        this.sfuKeyWatch ||= { name: null };
+        if (this.keyframeOwed(this.sfuKeyWatch, sending)) this.sfuForceKeyframe(screen.sender);
+        await this.syncDegradation(screen.sender);
+      }
     }
     for (const peer of this.peers.values()) {
       if (!peer.virtual) continue;

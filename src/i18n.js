@@ -269,7 +269,7 @@ const EN = {
   'Alterar a transmissão': 'Change stream',
   'Qualidade da transmissão': 'Stream quality',
   'Captura nativa (beta)': 'Native capture (beta)',
-  'Usa o encoder da placa em chamadas P2P. Altere antes de entrar em uma sala.': 'Uses the hardware encoder in P2P calls. Change this before joining a room.',
+  'Usa o encoder da placa ao compartilhar a tela. Altere antes de entrar em uma sala.': 'Uses the hardware encoder for screen sharing. Change this before joining a room.',
   'Encoder em uso: {encoder}': 'Active encoder: {encoder}',
   'Processador': 'CPU',
   'Pausado: janela minimizada': 'Paused: window minimized',

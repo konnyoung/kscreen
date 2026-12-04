@@ -77,9 +77,17 @@ enum Command {
         #[serde(flatten)]
         settings: Settings,
     },
-    Keyframe,
+    Keyframe {
+        #[serde(default)]
+        layer: usize,
+    },
     Bitrate {
         bitrate: u32,
+        #[serde(default)]
+        layer: usize,
+    },
+    Layers {
+        count: usize,
     },
     Fps {
         fps: u32,
@@ -97,9 +105,17 @@ struct Output<'a> {
 // an Annex B access unit and bit 0 of byte 2 marks IDR. Type 2 uses that byte
 // for the pause state and carries no payload or dimensions.
 // Type 3 has zero flags/dimensions and a UTF-8 JSON payload naming the encoder.
-fn header(kind: u8, flag: bool, pts: i64, (width, height): (u32, u32), length: usize) -> [u8; 20] {
+fn header(
+    kind: u8,
+    layer: usize,
+    flag: bool,
+    pts: i64,
+    (width, height): (u32, u32),
+    length: usize,
+) -> [u8; 20] {
     let mut header = [0u8; 20];
     header[0] = kind;
+    header[1] = layer as u8;
     header[2] = u8::from(flag);
     header[4..12].copy_from_slice(&((pts / 10) as u64).to_le_bytes());
     header[12..14].copy_from_slice(&(width as u16).to_le_bytes());
@@ -116,11 +132,23 @@ fn nal_types(bytes: &[u8]) -> u32 {
 }
 
 impl Output<'_> {
-    fn encoder(&mut self, encoder: &str, pts: i64) -> Result<()> {
+    fn encoder(
+        &mut self,
+        layer: usize,
+        encoder: &str,
+        profile: amf::Profile,
+        pts: i64,
+    ) -> Result<()> {
         if self.stream {
-            let body = serde_json::to_vec(&serde_json::json!({ "encoder": encoder }))?;
+            let avc_profile = match profile {
+                amf::Profile::High => "high",
+                amf::Profile::ConstrainedBaseline => "constrained-baseline",
+            };
+            let body = serde_json::to_vec(
+                &serde_json::json!({ "encoder": encoder, "avcProfile": avc_profile }),
+            )?;
             self.writer
-                .write_all(&header(3, false, pts, (0, 0), body.len()))?;
+                .write_all(&header(3, layer, false, pts, (0, 0), body.len()))?;
             self.writer.write_all(&body)?;
             self.writer.flush()?;
         }
@@ -130,13 +158,20 @@ impl Output<'_> {
     fn pause(&mut self, paused: bool, pts: i64) -> Result<()> {
         eprintln!("Captura {}", if paused { "pausada" } else { "retomada" });
         if self.stream {
-            self.writer.write_all(&header(2, paused, pts, (0, 0), 0))?;
+            self.writer
+                .write_all(&header(2, 0, paused, pts, (0, 0), 0))?;
             self.writer.flush()?;
         }
         Ok(())
     }
 
-    fn write(&mut self, pts: i64, (width, height): (u32, u32), bytes: &[u8]) -> Result<()> {
+    fn write(
+        &mut self,
+        layer: usize,
+        pts: i64,
+        (width, height): (u32, u32),
+        bytes: &[u8],
+    ) -> Result<()> {
         ensure!(
             bytes.starts_with(&[0, 0, 1]) || bytes.starts_with(&[0, 0, 0, 1]),
             "encoder não retornou Annex B"
@@ -152,13 +187,13 @@ impl Output<'_> {
         }
         if self.stream {
             self.writer
-                .write_all(&header(1, key, pts, (width, height), bytes.len()))?;
+                .write_all(&header(1, layer, key, pts, (width, height), bytes.len()))?;
         }
         self.writer.write_all(bytes)?;
         if self.stream {
             self.writer.flush()?;
         }
-        self.frames += 1;
+        self.frames += u64::from(layer == 0);
         Ok(())
     }
 }
@@ -175,13 +210,15 @@ impl<'a> Encoder<'a> {
         (width, height): (u32, u32),
         fps: u32,
         bitrate: u32,
+        profile: amf::Profile,
     ) -> Result<Self> {
         if let Some(runtime) = amf {
-            match runtime.encoder(width, height, fps, bitrate) {
+            match runtime.encoder(width, height, fps, bitrate, 52, profile) {
                 Ok(encoder) => return Ok(Self::Amf(encoder)),
                 Err(err) => eprintln!("AMF recusou o formato, tentando Media Foundation: {err:#}"),
             }
         }
+        ensure!(profile == amf::Profile::High, "Simulcast requer AMF");
         Ok(Self::Software(
             mf::Encoder::new(device, (width, height), fps, bitrate).context("Media Foundation")?,
         ))
@@ -234,10 +271,39 @@ struct Pipeline<'a> {
     input: (u32, u32),
     size: (u32, u32),
     target_height: u32,
+    profile: amf::Profile,
     fps: u32,
     bitrate: u32,
     converter: Converter,
     encoder: Encoder<'a>,
+}
+
+const SIMULCAST_LAYERS: usize = 2;
+
+fn lower_dimensions((width, height): (u32, u32), layer: usize) -> (u32, u32) {
+    let short_limit = 360 * layer as u32;
+    let short = width.min(height);
+    let long = width.max(height);
+    let (num, den) = if short * 1280 < long * short_limit {
+        (1280.min(long), long)
+    } else {
+        (short_limit.min(short), short)
+    };
+    (width * num / den & !1, height * num / den & !1)
+}
+
+struct LowerLayer<'a> {
+    pipeline: Option<Pipeline<'a>>,
+    bitrate: Option<u32>,
+    needs_idr: bool,
+    next: Instant,
+}
+
+impl LowerLayer<'_> {
+    fn clear(&mut self) {
+        self.pipeline = None;
+        self.needs_idr = true;
+    }
 }
 
 fn commands() -> mpsc::Receiver<Command> {
@@ -279,6 +345,13 @@ fn record(
         None
     };
     let mut pipeline: Option<Pipeline<'_>> = None;
+    let mut layer_count = 0;
+    let mut layers: [LowerLayer<'_>; SIMULCAST_LAYERS] = std::array::from_fn(|_| LowerLayer {
+        pipeline: None,
+        bitrate: None,
+        needs_idr: true,
+        next: Instant::now(),
+    });
     let mut current_frame = None;
     let mut needs_idr = true;
     let mut requested_idr = None;
@@ -295,17 +368,42 @@ fn record(
         if let Some(command) = command.take() {
             match command {
                 Command::Stop => break,
-                Command::Keyframe => {
+                Command::Keyframe { layer: 0 } => {
                     needs_idr = true;
                     requested_idr = Some(Instant::now());
                 }
-                Command::Bitrate { bitrate } => {
+                Command::Keyframe { layer } => {
+                    if let Some(layer) = layers.get_mut(layer - 1) {
+                        layer.needs_idr = true;
+                    }
+                }
+                Command::Bitrate { layer: 0, bitrate } => {
                     settings.bitrate = Settings {
                         bitrate,
                         ..settings
                     }
                     .validate()?
                     .bitrate;
+                }
+                Command::Bitrate { layer, bitrate } => {
+                    if let Some(layer) = layers.get_mut(layer - 1) {
+                        layer.bitrate = Some(
+                            Settings {
+                                bitrate,
+                                ..settings
+                            }
+                            .validate()?
+                            .bitrate,
+                        );
+                    }
+                }
+                Command::Layers { count } => {
+                    ensure!(count <= SIMULCAST_LAYERS, "número de camadas inválido");
+                    for layer in &mut layers[count..] {
+                        layer.clear();
+                        layer.bitrate = None;
+                    }
+                    layer_count = count;
                 }
                 Command::Fps { fps } => {
                     settings.fps = Settings { fps, ..settings }.validate()?.fps;
@@ -322,9 +420,16 @@ fn record(
         if deadline.is_some_and(|deadline| now >= deadline) {
             break;
         }
+        // Deliver the lower access units before the original triggers the canvas paint.
+        for (index, layer) in layers[..layer_count].iter().enumerate() {
+            if let Some(p) = &layer.pipeline {
+                p.encoder
+                    .output(|pts, bytes| output.write(index + 1, pts, p.size, bytes))?;
+            }
+        }
         if let Some(p) = &pipeline {
             p.encoder
-                .output(|pts, bytes| output.write(pts, p.size, bytes))?;
+                .output(|pts, bytes| output.write(0, pts, p.size, bytes))?;
         }
         if now >= next {
             let period = Duration::from_secs_f64(1.0 / f64::from(settings.fps));
@@ -339,6 +444,9 @@ fn record(
                 current_frame = None;
                 if paused {
                     drop(pipeline.take());
+                    for layer in &mut layers {
+                        layer.clear();
+                    }
                 } else {
                     capture.reset_pool()?;
                     awaiting_frame_since = now;
@@ -362,8 +470,14 @@ fn record(
                 }
                 let settled = !capture.is_window()
                     || now.duration_since(size_changed_at) >= Duration::from_millis(500);
+                let profile = if layer_count > 0 {
+                    amf::Profile::ConstrainedBaseline
+                } else {
+                    amf::Profile::High
+                };
                 if pipeline.as_ref().is_none_or(|p| {
-                    p.fps != settings.fps
+                    p.profile != profile
+                        || p.fps != settings.fps
                         || p.target_height != settings.height
                         || (settled && p.size != size)
                 }) {
@@ -377,6 +491,7 @@ fn record(
                         size,
                         settings.fps,
                         settings.bitrate,
+                        profile,
                     )?;
                     eprintln!(
                         "WGC + {}: {}×{} a {} fps",
@@ -386,13 +501,16 @@ fn record(
                         settings.fps
                     );
                     output.encoder(
+                        0,
                         encoder.id(),
+                        profile,
                         now.duration_since(start).as_micros() as i64 * 10,
                     )?;
                     pipeline = Some(Pipeline {
                         input: source,
                         size,
                         target_height: settings.height,
+                        profile,
                         fps: settings.fps,
                         bitrate: settings.bitrate,
                         converter,
@@ -410,8 +528,74 @@ fn record(
                     p.encoder.set_bitrate(settings.bitrate)?;
                     p.bitrate = settings.bitrate;
                 }
-                let texture = p.converter.nv12(frame).context("BGRA → NV12")?;
                 let pts = now.duration_since(start).as_micros() as i64 * 10;
+                let lower_fps = settings.fps.min(30);
+                let lower_period = Duration::from_secs_f64(1.0 / f64::from(lower_fps));
+                for (index, layer) in layers[..layer_count].iter_mut().enumerate() {
+                    if now < layer.next {
+                        continue;
+                    }
+                    layer.next += lower_period;
+                    if layer.next <= now {
+                        layer.next = now + lower_period;
+                    }
+                    let number = index + 1;
+                    let size = lower_dimensions(p.size, number);
+                    ensure!(
+                        size.0 >= 2 && size.1 >= 2,
+                        "camada {number} sem dimensões válidas"
+                    );
+                    let bitrate =
+                        layer
+                            .bitrate
+                            .unwrap_or(if number == 1 { 1_000_000 } else { 3_000_000 });
+                    if layer
+                        .pipeline
+                        .as_ref()
+                        .is_none_or(|p| p.size != size || p.fps != lower_fps)
+                    {
+                        layer.clear();
+                        let runtime = amf.as_ref().context("Simulcast requer AMF")?;
+                        let converter = Converter::new(&capture.device, source, size, lower_fps)
+                            .with_context(|| format!("VideoProcessor da camada {number}"))?;
+                        let encoder = runtime
+                            .encoder(size.0, size.1, lower_fps, bitrate, 31, profile)
+                            .with_context(|| format!("AMF da camada {number}"))?;
+                        eprintln!(
+                            "WGC + AMF camada {number}: {}×{} a {lower_fps} fps (nível 3.1)",
+                            size.0, size.1
+                        );
+                        layer.pipeline = Some(Pipeline {
+                            input: source,
+                            size,
+                            target_height: 0,
+                            profile,
+                            fps: lower_fps,
+                            bitrate,
+                            converter,
+                            encoder: Encoder::Amf(encoder),
+                        });
+                        output.encoder(number, "amf", profile, pts)?;
+                    }
+                    let p = layer.pipeline.as_mut().unwrap();
+                    if p.input != source {
+                        p.converter = Converter::new(&capture.device, source, p.size, p.fps)
+                            .with_context(|| format!("VideoProcessor da camada {number}"))?;
+                        p.input = source;
+                    }
+                    if p.bitrate != bitrate {
+                        p.encoder.set_bitrate(bitrate)?;
+                        p.bitrate = bitrate;
+                    }
+                    let texture = p
+                        .converter
+                        .nv12(frame)
+                        .with_context(|| format!("BGRA → NV12 da camada {number}"))?;
+                    if p.encoder.submit(&texture, pts, layer.needs_idr)? {
+                        layer.needs_idr = false;
+                    }
+                }
+                let texture = p.converter.nv12(frame).context("BGRA → NV12")?;
                 if p.encoder.submit(&texture, pts, needs_idr)? {
                     needs_idr = false;
                     if let Some(requested) = requested_idr.take() {
@@ -443,7 +627,7 @@ fn record(
         let until = Instant::now() + Duration::from_secs(1);
         while !p
             .encoder
-            .output(|pts, bytes| output.write(pts, p.size, bytes))?
+            .output(|pts, bytes| output.write(0, pts, p.size, bytes))?
         {
             ensure!(Instant::now() < until, "encoder não terminou o drain");
             thread::sleep(Duration::from_millis(1));
@@ -602,6 +786,19 @@ mod tests {
     }
 
     #[test]
+    fn level_31_layers_fit_macroblock_limits() {
+        for dimensions in [(3440, 1440), (1080, 1920), (7680, 720), (1920, 1080)] {
+            for layer in 1..=2 {
+                let (w, h) = lower_dimensions(dimensions, layer);
+                assert_eq!(w % 2 + h % 2, 0);
+                assert!(w.div_ceil(16) * h.div_ceil(16) <= 3600);
+            }
+        }
+        assert_eq!(lower_dimensions((3440, 1440), 1), (860, 360));
+        assert_eq!(lower_dimensions((3440, 1440), 2), (1280, 534));
+    }
+
+    #[test]
     fn stream_pause_and_idr_headers() {
         let idr = [
             0, 0, 0, 1, 0x67, 0xff, 0, 0, 1, 0x68, 0xff, 0, 0, 1, 0x65, 0xff,
@@ -615,10 +812,10 @@ mod tests {
             };
             output.pause(true, 1000).unwrap();
             output.pause(false, 2000).unwrap();
-            output.write(3000, (1720, 720), &idr).unwrap();
+            output.write(0, 3000, (1720, 720), &idr).unwrap();
             assert!(
                 output
-                    .write(4000, (1720, 720), &[0, 0, 1, 0x65, 0xff])
+                    .write(0, 4000, (1720, 720), &[0, 0, 1, 0x65, 0xff])
                     .is_err()
             );
             assert_eq!(output.frames, 1);

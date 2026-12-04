@@ -147,6 +147,12 @@ impl Drop for Library {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Profile {
+    High = 100,
+    ConstrainedBaseline = 256,
+}
+
 pub struct Runtime {
     context: Object,
     factory: Raw,
@@ -190,7 +196,15 @@ impl Runtime {
         }
     }
 
-    pub fn encoder(&self, width: u32, height: u32, fps: u32, bitrate: u32) -> Result<Encoder<'_>> {
+    pub fn encoder(
+        &self,
+        width: u32,
+        height: u32,
+        fps: u32,
+        bitrate: u32,
+        level: u32,
+        profile: Profile,
+    ) -> Result<Encoder<'_>> {
         let mut component = ptr::null_mut();
         unsafe {
             check(
@@ -208,13 +222,13 @@ impl Runtime {
             runtime: self,
         };
         for (name, value) in [
-            ("Usage", 1),             // ultra low latency
-            ("Profile", 100),         // High
-            ("RateControlMethod", 1), // CBR
-            ("QualityPreset", 1),     // speed
+            ("Usage", 1),                // ultra low latency
+            ("Profile", profile as i64), // High
+            ("RateControlMethod", 1),    // CBR
+            ("QualityPreset", 1),        // speed
             ("BPicturesPattern", 0),
             ("IDRPeriod", 0), // IDRs are requested explicitly.
-            ("ProfileLevel", 52),
+            ("ProfileLevel", i64::from(level)),
             ("VBVBufferSize", i64::from(bitrate / 5)),
         ] {
             encoder.component.set(name, Variant::integer(value))?;

@@ -1893,7 +1893,7 @@ export class P2PEngine {
     const bridge = window.kscreenDesktop?.nativeVideo;
     const room = this.activeRoomId;
     let stream;
-    if (bridge && room && !this.isSfu?.() && this.nativeCaptureEnabled) {
+    if (bridge && room && this.nativeCaptureEnabled) {
       try {
         stream = await this.captureNativeDisplay(bridge, room);
       } catch (err) {
@@ -1926,6 +1926,7 @@ export class P2PEngine {
       onSize: () => {
         if (this.nativeCapture !== capture) return;
         this.onNativeCaptureChange();
+        this.nativeCaptureSizeChanged?.(capture);
         for (const peer of this.peers.values()) {
           if (peer.videoLimit && this.isWatchedBy(peer)) this.applyVideoEncoding(peer);
         }
@@ -1941,11 +1942,11 @@ export class P2PEngine {
       }
       const settings = await capture.start({ ...this.shareSettings, bitrate: this.getTargetBitrate() });
       if (!settings) throw new DOMException('Seleção cancelada.', 'NotAllowedError');
-      if (this.activeRoomId !== room || this.isSfu?.()) throw new Error('a sala saiu do modo P2P');
+      if (this.activeRoomId !== room) throw new DOMException('A sala mudou.', 'AbortError');
       await this.applyNativeChoice(capture, settings);
-      if (this.activeRoomId !== room || this.isSfu?.()) {
+      if (this.activeRoomId !== room) {
         this.stopDesktopSystemAudio();
-        throw new Error('a sala saiu do modo P2P');
+        throw new DOMException('A sala mudou.', 'AbortError');
       }
       this.nativeCapture = capture;
       this.onNativeCaptureChange();
