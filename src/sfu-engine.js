@@ -1192,10 +1192,10 @@ export class KScreenEngine extends P2PEngine {
     if (source === S.ScreenShare) {
       const fps = this.shareSettings.fps;
       const { width = 1920, height = 1080 } = capture || track.getSettings();
-      // The server forwards one copy. 8 Mbps at 1080p60 made fast games blur and fall to 720p.
-      // Still capped below the mesh ceiling: bigger keyframes are more likely to lose a packet,
-      // and every viewer's copy goes through the server's link.
-      const bitrate = Math.min(this.getTargetBitrate(), height > 1100 ? 20_000_000 : 14_000_000);
+      // The server forwards one copy. 14 Mbps at 1080p60 still blocked fast games: 25 Mbps now
+      // (40 above 1080p). Still capped below the mesh ceiling: bigger keyframes are more likely
+      // to lose a packet, and every viewer's copy goes through the server's link.
+      const bitrate = Math.min(this.getTargetBitrate(), height > 1100 ? 40_000_000 : 25_000_000);
       const short = Math.min(width, height);
       const scaled = (lines) => {
         const k = lines / short;

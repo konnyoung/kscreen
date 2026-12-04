@@ -206,8 +206,8 @@ export function groupScreenSenders(transceivers) {
 }
 
 // Ceiling we advertise as receivers (b=AS): what the other side may send us. Older versions
-// advertise 16 Mbps, so they keep receiving at most that.
-export const MAX_RECEIVE_BITRATE = 30_000_000;
+// advertise 16 Mbps (then 30), so they keep receiving at most that.
+export const MAX_RECEIVE_BITRATE = 50_000_000;
 
 // Instant Replay's bitrate (it caps it again on its own). Unchanged on purpose: clips have a size
 // budget.
@@ -215,16 +215,16 @@ export function targetBitrate(width, height, fps) {
   return Math.round(Math.min(16_000_000, Math.max(2_500_000, width * height * fps * 0.08)));
 }
 
-// Live stream ceiling. Games need ~0.12 bits per pixel per frame in H.264 or the encoder blurs
-// fast scenes and drops to 720p; below 60 FPS each frame changes more, so 30 FPS counts as 40.
-// 60 FPS: 720p ≈ 6.6 Mbps, 1080p ≈ 15 Mbps, 2560×1080 ≈ 20 Mbps, 1440p ≈ 26.5 Mbps.
+// Live stream ceiling. Fast games (foliage, particles) still blocked at 0.12 bits per pixel per
+// frame in H.264 (15 Mbps at 1080p60): 0.2 now. Below 60 FPS each frame changes more, so 30 FPS
+// counts as 40. 60 FPS: 720p ≈ 11 Mbps, 1080p ≈ 25 Mbps, 2560×1080 ≈ 33 Mbps, 1440p ≈ 44 Mbps.
 // It is only a ceiling: congestion control still lowers it when the network can't carry it.
 export function streamBitrate(width, height, fps) {
-  return Math.round(Math.min(MAX_RECEIVE_BITRATE, Math.max(3_000_000, width * height * Math.max(fps, 40) * 0.12)));
+  return Math.round(Math.min(MAX_RECEIVE_BITRATE, Math.max(3_000_000, width * height * Math.max(fps, 40) * 0.2)));
 }
 
 // Enhances SDP for screen sharing:
-// Sets initial start-bitrate at 4 Mbps (instead of Chrome's 300kbps default) and specifies
+// Sets initial start-bitrate at 8 Mbps (instead of Chrome's 300kbps default) and specifies
 // b=AS/b=TIAS bandwidth limits. There is deliberately NO minimum bitrate: a floor stops the
 // encoder from backing off when the link can't carry it, which congests the connection and
 // makes the framerate stutter (worst in fast games).
@@ -239,7 +239,7 @@ export function enhanceSdpForScreenShare(sdp, bitrateBps = 6_000_000) {
   // A trailing CRLF leaves an empty last item: keep it last.
   const tail = lines[lines.length - 1] === '' ? lines.pop() : null;
   const bitrateKbps = Math.round(bitrateBps / 1000);
-  const params = `x-google-start-bitrate=4000;x-google-max-bitrate=${bitrateKbps}`;
+  const params = `x-google-start-bitrate=8000;x-google-max-bitrate=${bitrateKbps}`;
   const newLines = [];
   let inVideo = false;
   let mediaPts = new Set(); // this section's video codecs (not rtx/red/ulpfec)
