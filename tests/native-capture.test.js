@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { runInNewContext } from 'node:vm';
-import { NativeCapture, nativeSimulcastLayers } from '../src/native-capture.js';
+import { NativeCapture, nativeSimulcastLayers, splitLayers } from '../src/native-capture.js';
 import { avcCodec } from '../src/native-preview.js';
 import { KScreenEngine } from '../src/sfu-engine.js';
 
@@ -38,7 +38,7 @@ test('native capture reads encoder, pause and IDR across IPC chunks', () => {
   const sent = [];
   const logs = [];
   const capture = reader({
-    senders: new Map([[0, { worker: { postMessage: data => sent.push(data) } }]]),
+    senders: new Map([[0, { profile: 'high', worker: { postMessage: data => sent.push(data) } }]]),
     drawCarrierFrame() {},
     onPaused: value => pauses.push(value),
     onLog: value => logs.push(value)
@@ -106,7 +106,7 @@ test('only the SFU sender receives lower layers and only with the negotiated pro
   const layerRids = new Map([[1, 'q'], [0, 'h']]);
   const capture = reader({
     senders: new Map([
-      ['mesh', { worker: { postMessage: data => mesh.push(data) } }],
+      ['mesh', { profile: 'high', worker: { postMessage: data => mesh.push(data) } }],
       ['sfu', { worker: { postMessage: data => sfu.push(data) }, layerRids }]
     ]),
     drawCarrierFrame() {}
@@ -187,4 +187,119 @@ test('LiveKit publication timeout retries with a fresh native carrier and one la
   assert.notEqual(attempts[0], attempts[1]);
   assert.deepEqual(stopped, [attempts[0]]);
   assert.deepEqual(engine.sfuNativeLayers(capture), []);
+});
+
+test('native capture encodes the lowest H.264 profile its receivers negotiated', () => {
+  const codec = (profileLevelId, mode = 1) => ({
+    mimeType: 'video/H264', payloadType: 100,
+    sdpFmtpLine: `level-asymmetry-allowed=1;packetization-mode=${mode};profile-level-id=${profileLevelId}`
+  });
+  const sender = (...codecs) => ({ getParameters: () => ({ codecs }) });
+  const commands = [];
+  const capture = Object.create(NativeCapture.prototype);
+  Object.assign(capture, {
+    profile: 'high', senders: new Map(), shareSettings: { resolution: '1080', fps: 60 },
+    bridge: { command: c => commands.push(c) }, onLog: () => {}, maxBitrate: () => 8_000_000
+  });
+
+  assert.equal(capture.senderProfile(sender(codec('640034'))), 'high');
+  assert.equal(capture.senderProfile(sender(codec('4d001f'))), 'main');
+  assert.equal(capture.senderProfile(sender(codec('42e01f'))), 'constrained-baseline');
+  assert.equal(capture.senderProfile(sender(codec('640034', 0))), null);
+  assert.equal(capture.senderProfile(sender({ mimeType: 'video/VP8' })), null);
+  assert.equal(capture.senderProfile(sender()), undefined);
+  assert.equal(capture.profileFor([sender(codec('640034')), sender(codec('4d001f')), sender()]), 'main');
+  assert.equal(capture.profileFor([]), 'high');
+
+  // A Linux viewer (Main at most) joins: the helper re-encodes in Main, then back in High.
+  capture.senders.set('a', { profile: 'high' });
+  capture.updateProfile();
+  assert.equal(commands.length, 0);
+  capture.senders.set('b', { profile: 'main' });
+  capture.updateProfile();
+  assert.deepEqual(commands.pop(), { type: 'start', resolution: '1080', fps: 60, bitrate: 8_000_000, profile: 'main' });
+  capture.senders.delete('b');
+  capture.updateProfile();
+  assert.equal(commands.pop().profile, 'high');
+  // Simulcast senders are fed the Constrained Baseline layers and do not count.
+  capture.senders.set('c', { profile: 'constrained-baseline', layerRids: new Map() });
+  capture.updateProfile();
+  assert.equal(commands.length, 0);
+});
+
+test('a sender negotiated after attach gets frames only once its profile is known', () => {
+  const sent = [];
+  const commands = [];
+  let codecs = [];
+  const capture = reader({
+    senders: new Map(),
+    drawCarrierFrame() {},
+    bridge: { command: c => commands.push(c) },
+    shareSettings: { resolution: '1080', fps: 60 },
+    profile: 'high',
+    maxBitrate: () => 8_000_000
+  });
+  const peer = { name: 'LiveKit' };
+  const entry = { sender: { getParameters: () => ({ codecs }) }, worker: { postMessage: data => sent.push(data) } };
+  capture.senders.set(peer, entry);
+  entry.profile = null;
+  const idr = message(1, { width: 640, height: 360, flag: 1, body: [0, 0, 1, 5] });
+  capture.read(Buffer.concat([message(3, { body: Buffer.from('{"encoder":"nvenc","avcProfile":"high"}') }), idr]));
+  assert.equal(sent.filter(x => x.data).length, 0);
+  capture.learnProfile(peer, entry);
+  assert.equal(entry.profile, null);
+  codecs = [{ mimeType: 'video/H264', payloadType: 102, sdpFmtpLine: 'packetization-mode=1;profile-level-id=42e01f' }];
+  capture.learnProfile(peer, entry);
+  assert.equal(entry.profile, 'constrained-baseline');
+  assert.deepEqual(sent.at(-1), { payloads: [102] });
+  assert.equal(commands.at(-1).profile, 'constrained-baseline');
+});
+
+test('a viewer without H.264 is left out without failing the native capture', () => {
+  const errors = [];
+  const incompatible = [];
+  const capture = reader({
+    onError: err => errors.push(err),
+    onIncompatible: peer => incompatible.push(peer.name)
+  });
+  const vp8 = { getParameters: () => ({ codecs: [{ mimeType: 'video/VP8', payloadType: 96 }] }) };
+  const peer = { name: 'Firefox', transceivers: { video: { sender: vp8 } }, nativeVideo: { worker: {} } };
+  assert.equal(capture.attach(peer, true), false);
+  assert.deepEqual(incompatible, ['Firefox']);
+  assert.equal(errors.length, 0);
+  assert.equal(capture.senders.size, 0);
+});
+
+test('SFU layers: the browser allocation goes to the original first', async () => {
+  assert.deepEqual(splitLayers(6_000_000, 2), [4_320_000, 480_000, 1_200_000]);
+  assert.deepEqual(splitLayers(20_000_000, 2), [16_000_000, 1_000_000, 3_000_000]);
+  assert.deepEqual(splitLayers(1_000_000, 1), [900_000, 100_000]);
+
+  const commands = [];
+  const stats = [
+    { type: 'outbound-rtp', kind: 'video', rid: 'q', targetBitrate: 150_000 },
+    { type: 'outbound-rtp', kind: 'video', rid: 'h', targetBitrate: 300_000 },
+    { type: 'outbound-rtp', kind: 'video', rid: 'f', targetBitrate: 5_550_000 }
+  ];
+  const report = new Map(stats.map((stat, i) => [i, stat]));
+  const capture = reader({
+    paused: true,
+    closed: false,
+    layerCount: 2,
+    lowerBitrates: new Map(),
+    maxBitrate: () => 20_000_000,
+    bridge: { command: command => commands.push(command) },
+    senders: new Map([['sfu', {
+      onError() {}, profile: 'constrained-baseline',
+      layerRids: new Map([[1, 'q'], [2, 'h'], [0, 'f']]),
+      sender: { getStats: async () => report }
+    }]])
+  });
+  capture.updateSsrcs = () => {};
+  await capture.updateBitrate();
+  assert.deepEqual(commands, [
+    { type: 'bitrate', bitrate: 4_320_000 },
+    { type: 'bitrate', layer: 1, bitrate: 480_000 },
+    { type: 'bitrate', layer: 2, bitrate: 1_200_000 }
+  ]);
 });

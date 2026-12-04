@@ -1,6 +1,8 @@
 use std::{cell::Cell, mem::ManuallyDrop, ptr, slice};
 
 use anyhow::{Context, Result, ensure};
+
+use crate::protocol::Profile;
 use windows::{
     Win32::{
         Foundation::VARIANT_TRUE,
@@ -75,7 +77,13 @@ fn media_type(subtype: &GUID, (width, height): (u32, u32), fps: u32) -> Result<I
 }
 
 impl Encoder {
-    pub fn new(device: &ID3D11Device, size: (u32, u32), fps: u32, bitrate: u32) -> Result<Self> {
+    pub fn new(
+        device: &ID3D11Device,
+        size: (u32, u32),
+        fps: u32,
+        bitrate: u32,
+        profile: Profile,
+    ) -> Result<Self> {
         let runtime = Runtime::new()?;
         // This CLSID is the Windows software encoder. Hardware MFTs are not enumerated.
         let transform: IMFTransform =
@@ -100,7 +108,11 @@ impl Encoder {
             properties.SetValue(&CODECAPI_AVEncCommonBufferSize, &variant_u32(bitrate / 40))?;
             properties.SetValue(&CODECAPI_AVEncMPVGOPSize, &variant_u32(fps * 30))?;
             output.SetUINT32(&MF_MT_AVG_BITRATE, bitrate)?;
-            output.SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_High.0 as u32)?;
+            let profile = match profile {
+                Profile::Main => eAVEncH264VProfile_Main,
+                _ => eAVEncH264VProfile_High,
+            };
+            output.SetUINT32(&MF_MT_MPEG2_PROFILE, profile.0 as u32)?;
             transform.SetOutputType(0, &output, 0)?;
             transform.SetInputType(0, &input, 0)?;
             transform.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)?;
@@ -273,7 +285,7 @@ impl Encoder {
                     Ok(())
                 } else {
                     let payload = slice::from_raw_parts(native, length as usize);
-                    let mask = super::nal_types(payload);
+                    let mask = crate::protocol::nal_types(payload);
                     const SPS_PPS: u32 = (1 << 7) | (1 << 8);
                     if mask & (1 << 5) != 0 && mask & SPS_PPS != SPS_PPS {
                         let mut with_headers = self.parameter_sets.clone();

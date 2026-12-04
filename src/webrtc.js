@@ -477,6 +477,8 @@ export class P2PEngine {
     this.onShareSettingsChange = options.onShareSettingsChange || (() => {});
     this.onCapturePaused = options.onCapturePaused || (() => {});
     this.onNativeCaptureChange = options.onNativeCaptureChange || (() => {});
+    // Someone streaming natively told us this browser has no H.264 (see codec_missing).
+    this.onCodecMissing = options.onCodecMissing || (() => {});
     this.capturePaused = false;
     this.captureHidden = false; // last signal from the app (may arrive before the share is live)
     // Desktop app: a fullscreen game is captured through its monitor; while the game isn't in
@@ -1133,7 +1135,7 @@ export class P2PEngine {
     if (!t) return;
     // Nobody pays for a stream they aren't watching: the screen goes only to its viewers.
     const watched = this.isWatchedBy(peer);
-    const usable = !this.nativeCapture || this.nativeCapture.attach(peer, watched);
+    const usable = !this.nativeCapture || (!peer.nativeCodecMissing && this.nativeCapture.attach(peer, watched));
     const video = watched && usable ? this.localStream?.getVideoTracks()[0] || null : null;
     const screenAudio = watched ? this.localStream?.getAudioTracks()[0] || null : null;
     const mic = this.micStream?.getAudioTracks()[0] || null;
@@ -1212,7 +1214,9 @@ export class P2PEngine {
       if (!params?.encodings?.length) return;
       const { fps } = this.shareSettings;
       params.encodings[0].maxBitrate = this.getTargetBitrate();
-      params.encodings[0].maxFramerate = fps;
+      // Native capture: the helper paces the frames. A cap here dropped carrier frames.
+      if (this.nativeCapture) delete params.encodings[0].maxFramerate;
+      else params.encodings[0].maxFramerate = fps;
       // No fixed scale (the encoder adapts), except for a viewer whose decoder needed a smaller
       // picture (video_fix "limit"): that one connection is capped, the others are untouched.
       const limit = peer.videoLimit;
@@ -1581,7 +1585,8 @@ export class P2PEngine {
       // handoff: when the room moves P2P -> SFU we keep this connection until both sides see each
       // other through the media server (see sfu-engine.js, sfuHandoffCheck).
       // videoFix: understands video_fix (black-screen recovery asked by a viewer, see healVideo).
-      this.sendTo(peer, { type: 'caps', handoff: true, videoFix: 1 });
+      // codecNotice: shows codec_missing (our browser has no H.264 for a native stream).
+      this.sendTo(peer, { type: 'caps', handoff: true, videoFix: 1, codecNotice: 1 });
       this.sendTo(peer, { type: 'screen_status', streaming: !!this.localStream, hasAudio: !!this.localStream?.getAudioTracks().length });
       this.sendTo(peer, this.voiceState());
       this.sendTo(peer, { type: 'watching', ids: [...this.watching] });
@@ -1597,6 +1602,7 @@ export class P2PEngine {
       if (msg.type === 'caps') {
         peer.canHandoff = !!msg.handoff;
         peer.canVideoFix = msg.videoFix >= 1;
+        peer.canCodecNotice = msg.codecNotice >= 1;
         return;
       }
       if (msg.type === 'handoff_ready') {
@@ -1625,6 +1631,13 @@ export class P2PEngine {
         }
       } else if (msg.type === 'video_fix') {
         this.handleVideoFix(to, msg);
+      } else if (msg.type === 'codec_missing') {
+        // Their native stream needs H.264 and this browser has none: no black-screen recovery.
+        if (!to.codecMissing) {
+          to.codecMissing = true;
+          this.log(`A transmissão de "${to.name}" usa H.264, que este navegador não tem.`, 'warn');
+          this.onCodecMissing(to);
+        }
       } else if (msg.type === 'bye') {
         this.markDeparted(to.id);
         this.removePeer(to.id);
@@ -1655,6 +1668,7 @@ export class P2PEngine {
     const was = peer.isStreaming;
     peer.statusFromChannel = true;
     peer.isStreaming = streaming;
+    if (!streaming) peer.codecMissing = false;
     if (peer.isStreaming && !was) {
       this.log(`"${peer.name}" começou a transmitir.`, 'success');
       this.onPeerStream(peer.id, peer.remoteStream, peer.remoteStream.getVideoTracks()[0], peer);
@@ -1916,6 +1930,15 @@ export class P2PEngine {
       onError: (err) => queueMicrotask(() => {
         if (this.nativeCapture === capture) this.fallbackNativeCapture(err);
       }),
+      onIncompatible: (peer) => queueMicrotask(() => {
+        if (this.nativeCapture !== capture) return;
+        // The media server's sender (not a person) has no one else to fall back on.
+        if (this.peers.get(peer.id) !== peer) {
+          this.fallbackNativeCapture(new Error(`codec de "${peer.name}" incompatível com H.264`));
+          return;
+        }
+        this.nativeCodecMissing(peer);
+      }),
       onKeyframe: (ms) => this.log(`Captura nativa: IDR recebido em ${ms.toFixed(1)} ms.`),
       onPaused: (paused) => {
         if (this.nativeCapture === capture) this.setCapturePaused(paused);
@@ -1935,12 +1958,15 @@ export class P2PEngine {
       maxBitrate: () => this.getTargetBitrate()
     });
     try {
+      // Viewers without H.264 do not stop the native capture: they get a notice instead (attach).
+      const senders = [];
       for (const peer of this.peers.values()) {
-        if (!capture.codecCompatible(peer.transceivers?.video?.sender)) {
-          throw new Error(`codec de "${peer.name}" incompatível com H.264 High`);
-        }
+        const sender = peer.transceivers?.video?.sender;
+        if (this.isWatchedBy(peer) && capture.codecCompatible(sender)) senders.push(sender);
       }
-      const settings = await capture.start({ ...this.shareSettings, bitrate: this.getTargetBitrate() });
+      const settings = await capture.start({
+        ...this.shareSettings, bitrate: this.getTargetBitrate(), profile: capture.profileFor(senders)
+      });
       if (!settings) throw new DOMException('Seleção cancelada.', 'NotAllowedError');
       if (this.activeRoomId !== room) throw new DOMException('A sala mudou.', 'AbortError');
       await this.applyNativeChoice(capture, settings);
@@ -1956,6 +1982,18 @@ export class P2PEngine {
       capture.close();
       throw err;
     }
+  }
+
+  // A viewer whose browser negotiated no H.264: the native stream can't reach them. Instead of
+  // dropping the native capture for everyone, they go without the screen and are told to fix it.
+  nativeCodecMissing(peer) {
+    if (!peer.nativeCodecMissing) {
+      peer.nativeCodecMissing = true;
+      const told = peer.canCodecNotice && peer.dc?.readyState === 'open';
+      if (told) this.sendTo(peer, { type: 'codec_missing', codec: 'h264' });
+      this.log(`"${peer.name}" não tem H.264 no navegador: fica sem a transmissão nativa${told ? ' e foi avisado para ativar ou atualizar os codecs' : ''}.`, 'warn');
+    }
+    this.attachLocalTracks(peer);
   }
 
   async applyNativeChoice(capture, settings) {
@@ -2854,7 +2892,7 @@ export class P2PEngine {
   checkVideoHealth(peer) {
     const flow = peer.stats?.receiving;
     const health = peer.videoHealth ||= { since: 0, tries: 0, lastReceived: null, lastDecoded: null, watchedAt: 0, okSince: 0 };
-    if (!this.watching.has(peer.id) || !peer.isStreaming || peer.status !== 'connected' || !flow || flow.framesDecoded == null) {
+    if (!this.watching.has(peer.id) || !peer.isStreaming || peer.codecMissing || peer.status !== 'connected' || !flow || flow.framesDecoded == null) {
       Object.assign(health, { since: 0, lastReceived: null, lastDecoded: null, watchedAt: 0 });
       return;
     }

@@ -13,7 +13,7 @@
 // work unchanged.
 
 import { P2PEngine, preferHardwareCodecs, SHARE_AUDIO_QUALITIES, ICE_SERVERS } from './webrtc.js';
-import { isNativeHardwareEncoder, nativeSimulcastLayers, preferNativeSfuCodec, prepareNativeSender } from './native-capture.js';
+import { NATIVE_LAYER_DECLARED, isNativeHardwareEncoder, nativeSimulcastLayers, preferNativeSfuCodec, prepareNativeSender } from './native-capture.js';
 
 // Direct P2P test (see p2pTestStart): a direct route connects in a few seconds; past this it failed.
 const P2P_TEST_TIMEOUT_MS = 12_000;
@@ -1210,9 +1210,12 @@ export class KScreenEngine extends P2PEngine {
       if (capture) {
         return {
           source, name: 'screen', videoCodec: 'h264', backupCodec: false, simulcast: nativeLayers.length > 0,
+          // Small declared rates: the browser then gives the upload to the original (see splitLayers).
+          // No frame rate cap: the helper already paces the frames, and a cap made the browser drop
+          // carrier frames, which cost an IDR each time the worker's queue filled up.
           screenShareSimulcastLayers: nativeLayers.map(([w, h], index) =>
-            new VideoPreset(w, h, index ? 3_000_000 : 1_000_000, Math.min(fps, 30))),
-          screenShareEncoding: { maxBitrate: bitrate, maxFramerate: fps, priority: 'high' },
+            new VideoPreset(w, h, NATIVE_LAYER_DECLARED[index + 1])),
+          screenShareEncoding: { maxBitrate: bitrate, priority: 'high' },
           degradationPreference: 'maintain-framerate-and-resolution'
         };
       }

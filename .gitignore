@@ -27,3 +27,5 @@ dist-ssr
 desktop/release/
 desktop/native/*.exe
 desktop/native/kscreen-capture/target/
+desktop/native/kscreen-capture/target-linux/
+desktop/native/kscreen-capture/kscreen-capture-linux

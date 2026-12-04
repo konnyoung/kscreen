@@ -457,8 +457,9 @@ ipcMain.handle('picker:init', async (event) => {
     systemAudio: audioSupported || (!picker.native && platform.audio.fallbackLoopback),
     // Excluding apps needs our own capture (not the plain system loopback).
     appExclusion: audioSupported,
-    // Wayland: the screen/window is picked in the system dialog, after our settings.
-    systemPicker: platform.capture.systemPicker,
+    // Wayland (and Linux native capture): the screen/window is picked in the system dialog,
+    // after our settings.
+    systemPicker: (picker.native && !!NATIVE_CAPTURE?.systemPicker) || platform.capture.systemPicker,
     settings: picker.settings,
     audioExclude: audioExcludeList()
   };
@@ -690,7 +691,7 @@ function nativeSource(source, sources) {
 
 async function selectNativeCapture(event, input, switching) {
   if (!nativeSender(event) || (!switching && !nativeEnabled())) return { error: 'Captura nativa indisponível' };
-  if (!NATIVE_CAPTURE.supported()) return { error: 'kscreen-capture.exe ausente' };
+  if (!NATIVE_CAPTURE.supported()) return { error: 'kscreen-capture ausente' };
   const sender = event.sender;
   const id = sender.id;
   const previous = nativeCaptures.get(id);
@@ -705,9 +706,12 @@ async function selectNativeCapture(event, input, switching) {
       audioRequested: true, settings: cleanShareSettings(input), native: true
     });
     if (!choice || !stillHere()) return { cancelled: true };
-    const sources = await desktopCapturer.getSources({ types: ['screen', 'window'], thumbnailSize: { width: 0, height: 0 } });
-    const source = nativeSource(sources.find(s => s.id === choice.id), sources);
-    if (!source) return { error: 'Fonte selecionada não encontrada' };
+    let source = {};
+    if (!NATIVE_CAPTURE.systemPicker) {
+      const sources = await desktopCapturer.getSources({ types: ['screen', 'window'], thumbnailSize: { width: 0, height: 0 } });
+      source = nativeSource(sources.find(s => s.id === choice.id), sources);
+      if (!source) return { error: 'Fonte selecionada não encontrada' };
+    }
     const audio = choice.audio && await platform.audio.supported();
     if (!stillHere()) return { cancelled: true };
     stopGameWatch(id);
@@ -716,21 +720,50 @@ async function selectNativeCapture(event, input, switching) {
     const settings = cleanShareSettings(choice);
     const capture = NATIVE_CAPTURE.start({
       ...source, height: Number(settings.resolution) || 0, fps: settings.fps,
-      bitrate: Math.min(100_000_000, Math.max(100_000, Number(input?.bitrate) || 12_000_000))
+      bitrate: Math.min(100_000_000, Math.max(100_000, Number(input?.bitrate) || 12_000_000)),
+      profile: nativeProfile(input?.profile)
     }, { software: NATIVE_SOFTWARE });
+    // Until the capture goes live its output is held here (Linux: while the portal's dialog is open).
+    const early = [];
+    let live = false;
+    let settle;
+    const firstOutput = new Promise((resolve) => { settle = resolve; });
+    capture.stdout.on('data', (chunk) => {
+      if (!live) {
+        early.push(chunk);
+        settle({ data: true });
+      } else if (!sender.isDestroyed() && nativeCaptures.get(id) === capture) {
+        sender.send('native-capture:data', chunk);
+      }
+    });
+    capture.onExit((code) => {
+      settle({ code });
+      if (nativeCaptures.get(id) !== capture) return;
+      nativeCaptures.delete(id);
+      if (!sender.isDestroyed()) sender.send('native-capture:ended', code);
+    });
+    // The portal picks the source after this call: the current share (if any) keeps going until
+    // the new one delivers, and a closed dialog cancels without touching it.
+    if (NATIVE_CAPTURE.systemPicker) {
+      const outcome = await firstOutput;
+      if (!outcome.data) {
+        if (outcome.code === NATIVE_CAPTURE.cancelledCode) return { cancelled: true };
+        return { error: `captura nativa encerrou (${outcome.code ?? 'sem código'})` };
+      }
+      if (!stillHere()) {
+        capture.stop();
+        return { cancelled: true };
+      }
+    }
     nativeCaptures.set(id, capture);
     if (previous) {
       sender.send('native-capture:reset');
       previous.stop();
     }
-    capture.stdout.on('data', (chunk) => {
-      if (!sender.isDestroyed() && nativeCaptures.get(id) === capture) sender.send('native-capture:data', chunk);
-    });
-    capture.onExit((code) => {
-      if (nativeCaptures.get(id) !== capture) return;
-      nativeCaptures.delete(id);
-      if (!sender.isDestroyed()) sender.send('native-capture:ended', code);
-    });
+    live = true;
+    for (const chunk of early.splice(0)) {
+      if (!sender.isDestroyed()) sender.send('native-capture:data', chunk);
+    }
     if (!nativePages.has(sender)) {
       nativePages.add(sender);
       sender.once('destroyed', () => stopNativeCapture(id));
@@ -738,7 +771,7 @@ async function selectNativeCapture(event, input, switching) {
         if (details.isMainFrame && !details.isSameDocument) stopNativeCapture(id);
       });
     }
-    return { ...settings, audio, allowSoftware: ALLOW_NATIVE_SOFTWARE, simulcast: true };
+    return { ...settings, audio, allowSoftware: ALLOW_NATIVE_SOFTWARE, simulcast: NATIVE_CAPTURE.simulcast !== false };
   } finally {
     nativePickers.delete(sender);
   }
@@ -746,6 +779,13 @@ async function selectNativeCapture(event, input, switching) {
 
 ipcMain.handle('native-capture:start', (event, input) => selectNativeCapture(event, input, false));
 ipcMain.handle('native-capture:switch', (event, input) => selectNativeCapture(event, input, true));
+
+// H.264 profiles the helper can encode; the page picks the one every receiver accepts.
+const NATIVE_PROFILES = ['high', 'main', 'constrained-baseline'];
+
+function nativeProfile(profile) {
+  return NATIVE_PROFILES.includes(profile) ? profile : 'high';
+}
 
 function validNativeLayer(layer) {
   return layer === undefined || (Number.isInteger(layer) && layer >= 0 && layer <= 2);
@@ -768,7 +808,10 @@ ipcMain.on('native-capture:command', (event, command) => {
   } else if (command?.type === 'start') {
     const { resolution, fps } = cleanShareSettings(command);
     if (Number.isInteger(command.bitrate) && command.bitrate >= 100_000 && command.bitrate <= 100_000_000) {
-      capture.command({ type: 'start', height: Number(resolution) || 0, fps, bitrate: command.bitrate });
+      capture.command({
+        type: 'start', height: Number(resolution) || 0, fps, bitrate: command.bitrate,
+        profile: nativeProfile(command.profile)
+      });
     }
   }
 });

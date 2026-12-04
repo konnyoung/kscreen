@@ -12,7 +12,7 @@ use windows::{
     core::{Interface, s, w},
 };
 
-use crate::Profile;
+use crate::protocol::Profile;
 
 struct Library(HMODULE);
 
@@ -405,6 +405,7 @@ impl Drop for Encoder<'_> {
 fn configure(config: &mut ffi::Config, profile: Profile, level: u32, bitrate: u32) {
     config.profile = match profile {
         Profile::High => ffi::HIGH,
+        Profile::Main => ffi::MAIN,
         Profile::ConstrainedBaseline => ffi::BASELINE,
     };
     config.gop_length = u32::MAX;

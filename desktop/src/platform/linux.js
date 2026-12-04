@@ -9,8 +9,16 @@
 // several inputs, so the apps keep playing on the user's speakers as usual. The sink's monitor
 // is recorded as PCM s16le 48 kHz stereo, the same format the Windows helper produces.
 // Tools: pw-dump + pw-link (pipewire), pactl + parec (pipewire-pulse / pulseaudio-utils).
+const { app } = require('electron');
 const { spawn, execFile } = require('node:child_process');
 const fs = require('node:fs');
+const path = require('node:path');
+
+function nativeCapturePath() {
+  return app.isPackaged
+    ? path.join(process.resourcesPath, 'kscreen-capture')
+    : path.join(__dirname, '..', '..', 'native', 'kscreen-capture', 'kscreen-capture-linux');
+}
 
 const SINK_PREFIX = 'kscreen_share';
 const isWayland = () => process.env.XDG_SESSION_TYPE === 'wayland' || !!process.env.WAYLAND_DISPLAY;
@@ -286,7 +294,39 @@ module.exports = {
   capture: {
     // Wayland: only the system portal may pick a screen/window (Electron returns that one
     // source from desktopCapturer). X11: Electron lists everything, our picker works.
-    get systemPicker() { return isWayland(); }
+    get systemPicker() { return isWayland(); },
+    // Native capture (native/kscreen-capture, linux.rs): the helper asks the portal for the
+    // source itself and encodes through GStreamer (NVENC or VA-API). AppImage and unpacked
+    // builds only: the Flatpak sandbox has neither the host's GStreamer plugins nor its drivers.
+    native: {
+      // Our picker only sets the stream mode; the portal's dialog picks the source.
+      systemPicker: true,
+      // The helper's exit code when the user closes the portal's dialog.
+      cancelledCode: 3,
+      // Single layer: the SFU gets one H.264 stream.
+      simulcast: false,
+      supported: () => !inFlatpak && fs.existsSync(nativeCapturePath()),
+      start(settings, { software = false } = {}) {
+        const child = spawn(nativeCapturePath(), software ? ['--software'] : [], { stdio: ['pipe', 'pipe', 'pipe'] });
+        child.on('error', () => {});
+        child.stdin.on('error', () => {});
+        child.stderr.on('data', d => console.warn('[kscreen-capture]', String(d).trim()));
+        const command = (data) => {
+          if (child.stdin.writable) child.stdin.write(JSON.stringify(data) + '\n');
+        };
+        command({ type: 'start', ...settings });
+        return {
+          stdout: child.stdout,
+          command,
+          stop() {
+            command({ type: 'stop' });
+            try { child.stdin.end(); } catch { /* gone */ }
+            setTimeout(() => { if (child.exitCode === null) child.kill(); }, 1000);
+          },
+          onExit(cb) { child.once('close', cb); }
+        };
+      }
+    }
   },
 
   // GPU encoding through VA-API, and screen capture through PipeWire on Wayland.

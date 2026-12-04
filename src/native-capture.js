@@ -3,10 +3,31 @@ import { NativePreview } from './native-preview.js';
 const HEADER_BYTES = 20;
 const MAX_ACCESS_UNIT = 16 * 1024 * 1024;
 const LAYER_BITRATES = [0, 1_000_000, 3_000_000];
+// What the lower layers declare to the browser. Chromium fills every lower layer up to its
+// target before the original gets anything, and turns the original off when the rest doesn't
+// reach its minimum: with 1 + 3 Mbps declared, a 5–6 Mbps upload left the original at ~1.2 Mbps
+// and dropped viewers to the 720p layer whenever it dipped. Declared small, the browser gives
+// almost everything to the original's RID; the helper splits the total itself (splitLayers).
+export const NATIVE_LAYER_DECLARED = [0, 150_000, 300_000];
+// Share of the total upload each lower layer takes (capped by LAYER_BITRATES).
+const LAYER_SHARES = [0, 0.08, 0.2];
 const SFU_START_BITRATE = 4_000_000;
 
+// The browser's allocation for the whole publication, split with the original first.
+export function splitLayers(total, layerCount) {
+  const rates = [0];
+  let lower = 0;
+  for (let layer = 1; layer <= layerCount; layer++) {
+    const rate = Math.max(100_000, Math.floor(Math.min(LAYER_BITRATES[layer], total * LAYER_SHARES[layer])));
+    rates.push(rate);
+    lower += rate;
+  }
+  rates[0] = Math.max(100_000, Math.floor(total - lower));
+  return rates;
+}
+
 export function isNativeHardwareEncoder(encoder) {
-  return encoder === 'nvenc' || encoder === 'amf';
+  return encoder === 'nvenc' || encoder === 'amf' || encoder === 'vaapi';
 }
 
 export function nativeSimulcastLayers(width, height) {
@@ -27,6 +48,25 @@ function isH264Profile(codec, profile) {
   return /^video\/h264$/i.test(codec.mimeType)
     && /(?:^|;)\s*profile-level-id=([\da-f]{4})[\da-f]{2}\b/i.exec(codec.sdpFmtpLine || '')?.[1].toLowerCase() === profile
     && /(?:^|;)\s*packetization-mode=1\b/i.test(codec.sdpFmtpLine || '');
+}
+
+// H.264 profiles the helper can encode, lowest first. A decoder for one profile also takes the
+// ones before it, so the helper encodes the lowest profile any receiver negotiated.
+// Chromium on Linux (Electron included) negotiates Main at most.
+const PROFILES = ['constrained-baseline', 'main', 'high'];
+const PROFILE_IDC = { 42: 'constrained-baseline', '4d': 'main', 64: 'high' };
+
+function h264Profile(codec) {
+  if (!/^video\/h264$/i.test(codec?.mimeType || '')) return null;
+  if (!/(?:^|;)\s*packetization-mode=1\b/i.test(codec.sdpFmtpLine || '')) return null;
+  const idc = /(?:^|;)\s*profile-level-id=([\da-f]{2})[\da-f]{4}\b/i.exec(codec.sdpFmtpLine || '')?.[1].toLowerCase();
+  return PROFILE_IDC[idc] || null;
+}
+
+const profileRank = (profile) => PROFILES.indexOf(profile ?? 'high');
+
+function lowestProfile(profiles) {
+  return profiles.reduce((low, profile) => (profileRank(profile) < profileRank(low) ? profile : low), 'high');
 }
 
 export function preferNativeSfuCodec(transceiver) {
@@ -60,9 +100,11 @@ export function prepareNativeSender(peer) {
 }
 
 export class NativeCapture {
-  constructor(bridge, { onError, onKeyframe, onPaused, onEncoder, onSize, onLog, maxBitrate }) {
+  constructor(bridge, { onError, onIncompatible, onKeyframe, onPaused, onEncoder, onSize, onLog, maxBitrate }) {
     this.bridge = bridge;
     this.onError = onError;
+    // A receiver without H.264: it goes without the screen, the capture stays native.
+    this.onIncompatible = onIncompatible || ((peer) => onError(new Error(`codec de "${peer.name}" incompatível com H.264`)));
     this.onKeyframe = onKeyframe;
     this.onPaused = onPaused;
     this.onEncoder = onEncoder;
@@ -81,6 +123,7 @@ export class NativeCapture {
     this.layerEncoders = new Set();
     this.layerCount = 0;
     this.carrierColor = 0;
+    this.profile = 'high';
     this.carrier = this.createCarrier(64, 36);
     this.stream = this.carrier.stream;
     this.track = this.carrier.track;
@@ -97,6 +140,14 @@ export class NativeCapture {
     canvas.height = height;
     const context = canvas.getContext('2d', { alpha: false });
     context.fillRect(0, 0, width, height);
+    // One carrier frame per access unit, exactly. canvas.captureStream only hands over a frame
+    // per rendering update (~vsync), so bursts of access units from the IPC lost carrier frames
+    // (56 of 60 fps): the worker's queue filled up and asked for an IDR every ~2 s.
+    // A track generator takes every frame written, with the helper's own timestamps.
+    if (typeof MediaStreamTrackGenerator === 'function' && typeof VideoFrame === 'function') {
+      const track = new MediaStreamTrackGenerator({ kind: 'video' });
+      return { canvas, context, track, writer: track.writable.getWriter(), stream: new MediaStream([track]) };
+    }
     const stream = canvas.captureStream(0);
     return { canvas, context, stream, track: stream.getVideoTracks()[0] };
   }
@@ -129,6 +180,8 @@ export class NativeCapture {
       if (this.ready) this.onError(err);
       else rejectFirst(err);
     };
+    this.shareSettings = settings;
+    this.profile = settings.profile || 'high';
     const result = await this.bridge.start(settings, {
       data: (chunk) => {
         if (this.closed || this.failed) return;
@@ -158,7 +211,8 @@ export class NativeCapture {
     first.catch(() => {});
     this.switchWait = { resolve, reject };
     try {
-      const result = await this.bridge.switchSource(settings);
+      this.shareSettings = settings;
+      const result = await this.bridge.switchSource({ ...settings, profile: this.profile });
       if (result.cancelled) return null;
       if (result.error) throw new Error(result.error);
       const timer = setTimeout(() => {
@@ -289,15 +343,17 @@ export class NativeCapture {
         }
       }
       this.sendFrame(data, key, 0);
-      if (this.senders.size) this.drawCarrierFrame();
+      if (this.senders.size) this.drawCarrierFrame(timestamp);
       this.preview?.submit(data, key, timestamp);
     }
     this.pending = offset === bytes.length ? new Uint8Array() : bytes.slice(offset);
   }
 
   sendFrame(data, key, layer) {
-    for (const { worker, layerRids } of this.senders.values()) {
+    for (const { worker, layerRids, profile } of this.senders.values()) {
       if (layerRids && this.avcProfile !== 'constrained-baseline') continue;
+      // Until the negotiation is known and the helper encodes a profile this receiver decodes.
+      if (!layerRids && (!profile || profileRank(this.avcProfile) > profileRank(profile))) continue;
       if (layer && !layerRids?.has(layer)) continue;
       const copy = data.slice().buffer;
       worker.postMessage({ layer, key, data: copy }, [copy]);
@@ -315,17 +371,25 @@ export class NativeCapture {
     }
   }
 
-  drawCarrierFrame() {
-    // Queue the access unit first, then ask Chromium to capture this paint.
+  drawCarrierFrame(timestamp = performance.now() * 1000) {
+    // Queue the access unit first, then hand Chromium this paint.
     this.carrierColor = (this.carrierColor + 1) & 255;
-    this.paintCarrier(this.carrier);
-    if (this.sfuCarrier) this.paintCarrier(this.sfuCarrier);
+    // Microseconds, always increasing: a new source may restart the helper's clock, and the
+    // encoder drops frames that go back in time.
+    const last = this.carrierTime ?? -Infinity;
+    if (timestamp + (this.carrierOffset || 0) <= last) this.carrierOffset = last + 16_667 - timestamp;
+    this.carrierTime = timestamp + (this.carrierOffset || 0);
+    this.paintCarrier(this.carrier, this.carrierTime);
+    if (this.sfuCarrier) this.paintCarrier(this.sfuCarrier, this.carrierTime);
   }
 
-  paintCarrier({ canvas, context, track }) {
-    track.requestFrame();
+  paintCarrier({ canvas, context, track, writer }, timestamp) {
+    if (!writer) track.requestFrame();
     context.fillStyle = 'rgb(' + this.carrierColor + ', 0, 0)';
     context.fillRect(0, 0, canvas.width, canvas.height);
+    if (!writer || track.readyState === 'ended') return;
+    // The generator closes the frame once it is written.
+    writer.write(new VideoFrame(canvas, { timestamp })).catch(() => { /* track stopped */ });
   }
 
   keyframe(layer = 0) {
@@ -337,9 +401,33 @@ export class NativeCapture {
     this.bridge.command({ type: 'keyframe', layer });
   }
 
-  codecCompatible(sender) {
+  // The profile a peer negotiated: null when it has no H.264 the helper can feed,
+  // undefined while nothing is negotiated yet.
+  senderProfile(sender) {
     const codecs = videoCodecs(sender);
-    return !codecs.length || isH264Profile(codecs[0], '6400');
+    return codecs.length ? h264Profile(codecs[0]) : undefined;
+  }
+
+  codecCompatible(sender) {
+    return this.senderProfile(sender) !== null;
+  }
+
+  // The lowest profile among these senders, for the helper's first start.
+  profileFor(senders) {
+    return lowestProfile(senders.map(sender => this.senderProfile(sender)).filter(Boolean));
+  }
+
+  updateProfile() {
+    if (this.closed) return;
+    const profiles = [...this.senders.values()]
+      .filter(entry => !entry.layerRids && entry.profile).map(entry => entry.profile);
+    if (!profiles.length) return;
+    const profile = lowestProfile(profiles);
+    if (profile === this.profile) return;
+    this.onLog(`Captura nativa: H.264 ${profile} para todos conseguirem decodificar.`);
+    this.profile = profile;
+    this.lastBitrate = this.lastBitrate || this.maxBitrate();
+    this.bridge.command({ type: 'start', ...this.shareSettings, bitrate: this.lastBitrate, profile });
   }
 
   attach(peer, watched, lowerLayers = 0) {
@@ -350,15 +438,28 @@ export class NativeCapture {
       this.detach(peer);
       return true;
     }
-    const profile = lowerLayers ? '42e0' : '6400';
     const codecs = videoCodecs(sender);
-    if (codecs.length && !isH264Profile(codecs[0], profile)) {
+    // Empty before the first negotiation (LiveKit creates the sender first): learned later.
+    const negotiated = codecs.length ? h264Profile(codecs[0]) : undefined;
+    if (negotiated === null && !lowerLayers) {
+      this.detach(peer);
+      this.onIncompatible(peer);
+      return false;
+    }
+    if (negotiated === null || (lowerLayers && negotiated && negotiated !== 'constrained-baseline')) {
       this.onError(new Error(`codec de "${peer.name}" incompatível com H.264`));
       return false;
     }
-    const payloads = codecs.filter(codec => isH264Profile(codec, profile)).map(c => c.payloadType);
+    const profile = negotiated || (lowerLayers ? 'constrained-baseline' : null);
+    const payloads = codecs.filter(codec => h264Profile(codec) === profile).map(c => c.payloadType);
     if (this.senders.has(peer)) {
-      this.senders.get(peer).worker.postMessage({ payloads });
+      const entry = this.senders.get(peer);
+      if (profile) {
+        clearInterval(entry.profileTimer);
+        entry.profile = profile;
+        entry.worker.postMessage({ payloads });
+        this.updateProfile();
+      }
       return true;
     }
     const entry = peer.nativeVideo;
@@ -381,6 +482,8 @@ export class NativeCapture {
     this.senders.set(peer, entry);
     entry.onError = this.onError;
     entry.profile = profile;
+    clearInterval(entry.profileTimer);
+    if (!profile) entry.profileTimer = setInterval(() => this.learnProfile(peer, entry), 100);
     worker.onmessage = ({ data }) => {
       if (data.type === 'keyframe') this.keyframe(data.layer);
       else if (data.type === 'carrier-keyframe') {
@@ -396,13 +499,30 @@ export class NativeCapture {
     };
     worker.postMessage({ active: true, payloads, simulcast: !!entry.layerRids });
     if (entry.layerRids) entry.statsTimer = setInterval(() => this.learnSsrcs(entry), 200);
+    this.updateProfile();
     return true;
+  }
+
+  learnProfile(peer, entry) {
+    const codecs = videoCodecs(entry.sender);
+    if (!codecs.length || this.senders.get(peer) !== entry) return;
+    clearInterval(entry.profileTimer);
+    const profile = h264Profile(codecs[0]);
+    if (!profile) {
+      this.detach(peer);
+      this.onIncompatible(peer);
+      return;
+    }
+    entry.profile = profile;
+    entry.worker.postMessage({ payloads: codecs.filter(codec => h264Profile(codec) === profile).map(c => c.payloadType) });
+    this.updateProfile();
   }
 
   detach(peer) {
     const entry = this.senders.get(peer);
     if (!entry) return;
     this.senders.delete(peer);
+    clearInterval(entry.profileTimer);
     if (entry.layerRids) {
       clearInterval(entry.statsTimer);
       entry.layerRids = null;
@@ -415,11 +535,13 @@ export class NativeCapture {
     entry.onError = null;
     entry.worker.onmessage = null;
     entry.worker.postMessage({ active: false });
+    this.updateProfile();
   }
 
   configure(settings) {
+    this.shareSettings = settings;
     this.lastBitrate = this.maxBitrate();
-    this.bridge.command({ type: 'start', ...settings, bitrate: this.lastBitrate });
+    this.bridge.command({ type: 'start', ...settings, bitrate: this.lastBitrate, profile: this.profile });
   }
 
   async learnSsrcs(entry) {
@@ -455,7 +577,9 @@ export class NativeCapture {
     const entries = [...this.senders.values()];
     const reports = await Promise.all(entries.map(({ sender }) => sender.getStats().catch(() => null)));
     if (this.closed) return;
-    const targets = [[], [], []];
+    const targets = [[]];
+    // The layered (LiveKit) publication's allocation, summed over its RIDs (see splitLayers).
+    let layeredTotal = 0;
     reports.forEach((report, index) => {
       const entry = entries[index];
       if (!entry.onError) return;
@@ -464,24 +588,26 @@ export class NativeCapture {
       for (const stat of report?.values() || []) {
         if (stat.type !== 'outbound-rtp' || stat.kind !== 'video' || stat.active === false) continue;
         const codec = report.get(stat.codecId);
-        if (codec && !isH264Profile(codec, entry.profile)) {
+        if (codec && entry.profile && h264Profile(codec) !== entry.profile) {
           this.onError(new Error('codec do carrier incompatível com a captura nativa'));
           return;
         }
         if (!(stat.targetBitrate > 0)) continue;
         if (!layerRids) targets[0].push(stat.targetBitrate);
-        else for (const [layer, rid] of layerRids) {
-          if (stat.rid === rid) targets[layer].push(stat.targetBitrate);
+        else for (const rid of layerRids.values()) {
+          if (stat.rid === rid) layeredTotal += stat.targetBitrate;
         }
       }
     });
-    if (this.layerCount && !targets[0].length) {
-      // An idle RID gets no allocation. Keep its next IDR small until it receives one.
+    const split = this.layerCount && layeredTotal > 0 ? splitLayers(layeredTotal, this.layerCount) : null;
+    if (split) targets[0].push(split[0]);
+    else if (this.layerCount) {
+      // No allocation yet. Keep the next IDR small until one arrives.
       targets[0].push(Math.min(this.lastBitrate || SFU_START_BITRATE, SFU_START_BITRATE));
     }
     this.setBitrate(Math.max(100_000, Math.floor(Math.min(this.maxBitrate(), ...targets[0]))));
     for (let layer = 1; layer <= this.layerCount; layer++) {
-      const rate = Math.max(100_000, Math.floor(Math.min(LAYER_BITRATES[layer], ...targets[layer])));
+      const rate = split ? split[layer] : LAYER_BITRATES[layer] / 4;
       if (this.lowerBitrates.get(layer) === rate) continue;
       this.lowerBitrates.set(layer, rate);
       this.bridge.command({ type: 'bitrate', layer, bitrate: rate });

@@ -389,6 +389,14 @@ const engine = new KScreenEngine({
     renderShareMenu();
     settings.refresh('share');
   },
+  // A native (GPU) stream reaches only browsers with H.264: tell this one how to get it.
+  onCodecMissing: (peer) => {
+    const firefox = /firefox/i.test(navigator.userAgent);
+    const fix = firefox
+      ? 'No Firefox, abra Menu → Extensões e temas → Plugins, ative o "Codec de vídeo OpenH264" e recarregue a página.'
+      : 'Atualize o navegador ou abra a sala no Chrome, Edge ou Brave.';
+    showToast(`A transmissão de ${peer.name} usa H.264, que este navegador não tem. ${fix}`, 20000);
+  },
   onScreenShareEnded: () => handleLocalShareEnded(),
   onAuthRequired: () => handleSessionExpired(),
   onReplaced: (device) => {
@@ -5157,7 +5165,8 @@ document.addEventListener('keydown', (e) => {
 });
 let deafenedForMicTest = false;
 
-const nativeVideoBridge = window.kscreenDesktop?.platform === 'win32' ? window.kscreenDesktop.nativeVideo : null;
+// Windows (WGC + AMF/NVENC) and Linux (portal + GStreamer); the desktop app reports whether its helper exists.
+const nativeVideoBridge = ['win32', 'linux'].includes(window.kscreenDesktop?.platform) ? window.kscreenDesktop.nativeVideo : null;
 let nativeVideoSettings = null;
 
 const settings = initSettings({
@@ -5275,6 +5284,7 @@ const settings = initSettings({
       const capture = engine.nativeCapture;
       if (!capture || capture.closed) return '';
       if (capture.encoder === 'nvenc') return 'NVIDIA';
+      if (capture.encoder === 'vaapi') return 'VA-API';
       return capture.encoder === 'amf' ? 'AMD' : capture.encoder === 'software' ? 'Processador' : '';
     },
     setNative: async (enabled) => {

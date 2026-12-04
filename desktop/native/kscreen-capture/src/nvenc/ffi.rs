@@ -34,6 +34,7 @@ pub const CAVLC: u32 = 2;
 pub const H264: GUID = GUID::from_u128(0x6bc82762_4e63_4ca4_aa85_1e50f321f6bf);
 pub const PRESET_P1: GUID = GUID::from_u128(0xfc0a8d3e_45f8_4cf8_80c7_298871590ebf);
 pub const HIGH: GUID = GUID::from_u128(0xe7cbc309_4f7a_4b89_af2a_d537c92be310);
+pub const MAIN: GUID = GUID::from_u128(0x60b5c1d4_67fe_4790_94d5_c4726d7b6e6d);
 pub const BASELINE: GUID = GUID::from_u128(0x0727bcaa_78c4_4c83_8c2f_ef3dff267c6a);
 
 const fn struct_version(revision: u32) -> u32 {

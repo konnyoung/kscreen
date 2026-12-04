@@ -4,12 +4,48 @@ export class NativePreview {
     this.onError = onError;
     this.lastPaint = -Infinity;
     this.keyframe = keyframe;
+    // Linux builds may have no hardware decoder (VA-API decode is off): then the CPU decodes.
+    this.acceleration = 'prefer-hardware';
+    // The decoded frames go straight into a track: full size and every frame. The canvas it
+    // replaced was capped at 1280×720 and ~33 fps (a 3440×1440 screen showed as 1280×534).
+    if (typeof MediaStreamTrackGenerator === 'function') {
+      this.track = new MediaStreamTrackGenerator({ kind: 'video' });
+      this.writer = this.track.writable.getWriter();
+      this.pendingWrites = 0;
+      this.stream = new MediaStream([this.track]);
+      return;
+    }
     this.canvas = document.createElement('canvas');
     this.canvas.width = 64;
     this.canvas.height = 36;
     this.context = this.canvas.getContext('2d', { alpha: false });
     this.stream = this.canvas.captureStream(0);
     this.track = this.stream.getVideoTracks()[0];
+  }
+
+  paint(frame) {
+    if (this.writer) {
+      // Nobody drawing it (window hidden): drop instead of piling frames up.
+      if (this.pendingWrites >= 2 || this.track.readyState === 'ended') {
+        frame.close();
+        return;
+      }
+      this.pendingWrites++;
+      // The generator closes the frame once it is written.
+      this.writer.write(frame).catch(() => {}).finally(() => { this.pendingWrites--; });
+      return;
+    }
+    try {
+      const now = performance.now();
+      if (now - this.lastPaint < 15) return;
+      this.lastPaint = now;
+      if (frame.displayWidth !== this.canvas.width) this.canvas.width = frame.displayWidth;
+      if (frame.displayHeight !== this.canvas.height) this.canvas.height = frame.displayHeight;
+      this.track.requestFrame();
+      this.context.drawImage(frame, 0, 0);
+    } finally {
+      frame.close();
+    }
   }
 
   submit(data, key, timestamp) {
@@ -25,31 +61,28 @@ export class NativePreview {
         if (!codec) throw new Error('IDR sem SPS');
         const decoder = new VideoDecoder({
           output: (frame) => {
+            if (this.decoder !== decoder) {
+              frame.close();
+              return;
+            }
             try {
-              if (this.decoder !== decoder) return;
-              const now = performance.now();
-              if (now - this.lastPaint < 30) return;
-              this.lastPaint = now;
-              const scale = Math.min(1, 1280 / frame.displayWidth, 720 / frame.displayHeight);
-              const width = Math.max(1, Math.round(frame.displayWidth * scale));
-              const height = Math.max(1, Math.round(frame.displayHeight * scale));
-              if (width !== this.canvas.width) this.canvas.width = width;
-              if (height !== this.canvas.height) this.canvas.height = height;
-              this.track.requestFrame();
-              this.context.drawImage(frame, 0, 0, width, height);
+              this.paint(frame);
               this.ready = true;
             } catch (err) {
               this.fail(err);
-            } finally {
-              frame.close();
             }
           },
           error: (err) => {
-            if (this.decoder === decoder) this.fail(err);
+            if (this.decoder !== decoder) return;
+            if (this.acceleration === 'prefer-hardware') {
+              this.acceleration = 'no-preference';
+              this.reset();
+              this.keyframe();
+            } else this.fail(err);
           }
         });
         this.decoder = decoder;
-        decoder.configure({ codec, hardwareAcceleration: 'prefer-hardware', optimizeForLatency: true });
+        decoder.configure({ codec, hardwareAcceleration: this.acceleration, optimizeForLatency: true });
       }
       this.decoder.decode(new EncodedVideoChunk({ type: key ? 'key' : 'delta', timestamp, data }));
     } catch (err) {

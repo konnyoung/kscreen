@@ -1,7 +1,7 @@
 {
   "name": "kscreen-desktop",
   "productName": "kScreen",
-  "version": "1.7.0",
+  "version": "1.8.0",
   "description": "kScreen - compartilhamento de tela P2P com captura nativa",
   "author": {
     "name": "Kennyy",
@@ -19,7 +19,9 @@
     "dist:sfu-test": "npm --prefix .. run build && npm run build:audio && npm run build:capture && electron-builder --win --dir --config.directories.output=release/sfu-test && node scripts/copy-test-frontend.js",
     "dist:dir": "npm run build:audio && npm run build:capture && electron-builder --win --dir",
     "dist:linux": "electron-builder --linux AppImage flatpak",
-    "dist:linux:docker": "node scripts/dist-linux-docker.js"
+    "build:capture:linux": "node scripts/build-capture-linux.js",
+    "dist:linux:docker": "node scripts/build-capture-linux.js && node scripts/dist-linux-docker.js",
+    "dist:appimage:docker": "node scripts/build-capture-linux.js && node scripts/dist-linux-docker.js --appimage"
   },
   "devDependencies": {
     "electron": "^45.2.3",
@@ -108,6 +110,12 @@
       ],
       "icon": "build/icon.png",
       "executableName": "kscreen",
+      "extraResources": [
+        {
+          "from": "native/kscreen-capture/kscreen-capture-linux",
+          "to": "kscreen-capture"
+        }
+      ],
       "category": "Network",
       "synopsis": "Compartilhamento de tela P2P",
       "description": "Compartilhe a tela com os amigos em alta qualidade, direto e sem servidor no meio.",

@@ -10,7 +10,7 @@ use windows::{
     core::{GUID, Interface, s, w},
 };
 
-use crate::Profile;
+use crate::protocol::Profile;
 
 // x64 C ABI from the AMD AMF SDK (Factory.h, Context.h, Component.h, Buffer.h,
 // Variant.h). Unused vtable slots retain their exact SDK positions.
@@ -223,9 +223,10 @@ impl Runtime {
                 "Profile",
                 match profile {
                     Profile::High => 100,
+                    Profile::Main => 77,
                     Profile::ConstrainedBaseline => 256,
                 },
-            ), // High
+            ),
             ("RateControlMethod", 1), // CBR
             ("QualityPreset", 1), // speed
             ("BPicturesPattern", 0),
