@@ -479,6 +479,8 @@ export class P2PEngine {
     this.onNativeCaptureChange = options.onNativeCaptureChange || (() => {});
     // Someone streaming natively told us this browser has no H.264 (see codec_missing).
     this.onCodecMissing = options.onCodecMissing || (() => {});
+    // Settles once the page has applied its native capture default (see main.js).
+    this.nativeSettingsReady = options.nativeSettingsReady || (() => null);
     this.capturePaused = false;
     this.captureHidden = false; // last signal from the app (may arrive before the share is live)
     // Desktop app: a fullscreen game is captured through its monitor; while the game isn't in
@@ -554,6 +556,7 @@ export class P2PEngine {
 
     try {
       const bridge = globalThis.window?.kscreenDesktop?.nativeVideo;
+      await this.nativeSettingsReady();
       this.nativeCaptureEnabled = bridge ? await bridge.enabled().catch(() => false) : false;
       if (this.session !== session) return cleanRoomId;
       const data = await this.register();

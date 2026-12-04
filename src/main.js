@@ -373,6 +373,9 @@ function saveShareSettings(settings) {
   try { localStorage.setItem(SHARE_SETTINGS_KEY, JSON.stringify(validShareSettings(settings))); } catch { /* private mode */ }
 }
 
+// Native capture's default, applied when the page opens (set below, next to its settings).
+let nativeVideoReady = null;
+
 const engine = new KScreenEngine({
   peerName: myNickname,
   avatarUrl: safeAvatar(currentUser?.avatarUrl),
@@ -390,6 +393,7 @@ const engine = new KScreenEngine({
     settings.refresh('share');
   },
   // A native (GPU) stream reaches only browsers with H.264: tell this one how to get it.
+  nativeSettingsReady: () => nativeVideoReady,
   onCodecMissing: (peer) => {
     const firefox = /firefox/i.test(navigator.userAgent);
     const fix = firefox
@@ -5410,10 +5414,23 @@ const settings = initSettings({
   }
 });
 
-nativeVideoBridge?.settings?.().then((value) => {
+// Native capture is on by default: the first time an app that supports it opens the site, it is
+// switched on once. From then on the person's own choice in the settings stays.
+const NATIVE_DEFAULT_KEY = 'kscreen.nativeVideoDefault';
+nativeVideoReady = (async () => {
+  if (!nativeVideoBridge?.settings) return;
+  let value = await nativeVideoBridge.settings().catch(() => null);
+  let applied = true;
+  try { applied = localStorage.getItem(NATIVE_DEFAULT_KEY) === '1'; } catch { /* no storage: leave it as it is */ }
+  if (value && !value.enabled && !value.forced && !applied) {
+    value = await nativeVideoBridge.setEnabled(true).catch(() => null) || value;
+  }
+  if (value && !applied) {
+    try { localStorage.setItem(NATIVE_DEFAULT_KEY, '1'); } catch { /* ignore */ }
+  }
   nativeVideoSettings = value;
   settings.refresh('share');
-}).catch(() => {});
+})().catch(() => {});
 
 $('btn-home-settings')?.addEventListener('click', () => settings.open());
 $('btn-room-settings')?.addEventListener('click', () => settings.open());
