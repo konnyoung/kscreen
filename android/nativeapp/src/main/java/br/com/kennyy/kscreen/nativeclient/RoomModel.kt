@@ -44,7 +44,8 @@ internal data class Person(
 
 internal data class Reaction(val emoji: String, val count: Int, val mine: Boolean)
 internal data class ChatItem(val id: String, val author: Person, val content: String, val reply: String, val own: Boolean,
-    val reactions: List<Reaction>, val attachments: List<Attachment>)
+    val reactions: List<Reaction>, val attachments: List<Attachment>, val createdAt: Long = 0L, val edited: Boolean = false,
+    val replyAuthor: Person? = null)
 internal data class GifEntry(val title: String, val original: String, val preview: String)
 
 internal data class VideoFeed(
@@ -317,8 +318,11 @@ internal class RoomModel(private val app: Application) : AndroidViewModel(app) {
                                 runCatching { Attachment(a.text("hash"), a.text("name", "imagem"), a.text("type"),
                                     a.optInt("size"), a.text("fromPeer")) }.getOrNull()
                             }
+                            val replyTo = msg.optJSONObject("replyTo")
                             messages[key] = ChatItem(key, author, msg.text("content"),
-                                msg.optJSONObject("replyTo")?.text("content").orEmpty(), author.id == user?.id, reactions, attachments)
+                                replyTo?.text("content").orEmpty(), author.id == user?.id, reactions, attachments,
+                                msg.optLong("createdAt"), msg.optLong("editedAt") > 0,
+                                replyTo?.optJSONObject("author")?.person())
                         }
                     }
                     while (messages.size > 150) messages.remove(messages.keys.first())

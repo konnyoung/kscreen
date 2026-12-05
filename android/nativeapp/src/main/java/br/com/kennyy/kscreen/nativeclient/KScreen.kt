@@ -11,6 +11,9 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -22,8 +25,6 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.outlined.ExitToApp
-import androidx.compose.material.icons.automirrored.outlined.Send
 import androidx.compose.material.icons.outlined.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -31,6 +32,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -81,12 +84,27 @@ private val Pink = Color(0xfff53f5f)
 private val Accent = Color(0xffe8365d)
 private val Discord = Color(0xff5865f2)
 private val Green = Color(0xff23a55a)
+// Values below are the computed styles of the web client at phone width (src/style.css, chat.css, settings.css).
+private val Danger = Color(0xfff23f43)
+private val Hairline = TextColor.copy(alpha = .07f)
+private val FieldBackground = Color(0xff070809)
+private val SheetBackground = Color(0xff141517)
+private val DockIcon = Color(0xffd2d3dc)
+private val TopbarIcon = Color(0xffb5bac1)
+private val SwitchOff = Color(0xff4e5058)
+private val SettingsNav = Color(0xff090a0b)
+private val ChatText = Color(0xffdbdee1)
+private val ChatMuted = Color(0xff949ba4)
+private val ChatFaint = Color(0xff6d6f78)
+private val ChatInput = Color(0xff1e1f24)
+private val ChatTitle = Color(0xfff2f3f5)
 @OptIn(ExperimentalTextApi::class)
 private val Inter = FontFamily(
     Font(R.font.inter, weight = FontWeight.Normal, variationSettings = FontVariation.Settings(FontVariation.weight(400))),
     Font(R.font.inter, weight = FontWeight.Medium, variationSettings = FontVariation.Settings(FontVariation.weight(500))),
     Font(R.font.inter, weight = FontWeight.SemiBold, variationSettings = FontVariation.Settings(FontVariation.weight(600))),
-    Font(R.font.inter, weight = FontWeight.Bold, variationSettings = FontVariation.Settings(FontVariation.weight(700)))
+    Font(R.font.inter, weight = FontWeight.Bold, variationSettings = FontVariation.Settings(FontVariation.weight(700))),
+    Font(R.font.inter, weight = FontWeight.ExtraBold, variationSettings = FontVariation.Settings(FontVariation.weight(800)))
 )
 private val Brand = FontFamily(Font(R.font.k2d_bold, FontWeight.Bold))
 private val DefaultAvatar = R.drawable.avatar_1
@@ -158,10 +176,12 @@ internal fun KScreen(
                     Label(tr("Você será desconectado e voltará para a tela inicial.", "You’ll disconnect and return to the home screen."), color = Muted)
                 }
                 model.error?.let {
-                    Box(Modifier.align(Alignment.BottomCenter).padding(bottom = 72.dp, start = 18.dp, end = 18.dp)
-                        .clip(RoundedCornerShape(8.dp)).background(Card).border(1.dp, Line, RoundedCornerShape(8.dp))
-                        .clickable(onClick = model::dismissError).padding(horizontal = 12.dp, vertical = 10.dp)) {
-                        Label(it, color = TextColor, size = 13)
+                    // Web .toast: above the dock in a call, above the user dock on the home screen.
+                    Box(Modifier.align(Alignment.BottomCenter).padding(bottom = if (room == null) 120.dp else 72.dp, start = 16.dp, end = 16.dp)
+                        .clip(RoundedCornerShape(8.dp)).background(Color(0xf018191d)).border(1.dp, Accent, RoundedCornerShape(8.dp))
+                        .clickable(onClick = model::dismissError).padding(horizontal = 18.dp, vertical = 10.dp)) {
+                        Text(it, color = Color.White, fontFamily = Inter, fontWeight = FontWeight.Medium, fontSize = 13.sp,
+                            textAlign = TextAlign.Center, maxLines = 3, overflow = TextOverflow.Ellipsis)
                     }
                     LaunchedEffect(it) { kotlinx.coroutines.delay(6500); model.dismissError() }
                 }
@@ -195,13 +215,13 @@ private fun Login(open: (Uri) -> Unit, discord: () -> Unit, guest: () -> Unit) {
                         letterSpacing = if (short) (-0.72).sp else (-1.08).sp, fontFamily = Inter, color = TextColor, fontWeight = FontWeight.Bold, modifier = Modifier.padding(bottom = if (short) 16.dp else 32.dp))
                     if (sideBySide) {
                         Row(Modifier.widthIn(max = 680.dp), horizontalArrangement = Arrangement.spacedBy(16.dp)) {
-                            Action(tr("Entrar com Discord", "Sign in with Discord"), discord, Modifier.weight(1f), Discord, height = 54, fontSize = 16) { Icon(painterResource(R.drawable.original_discord), null, Modifier.size(20.dp), tint = Color.White) }
-                            Action(tr("Entrar como convidado", "Continue as guest"), guest, Modifier.weight(1f), Color.Transparent, height = 54, fontSize = 16)
+                            Action(tr("Entrar com Discord", "Sign in with Discord"), discord, Modifier.weight(1f), Discord, height = 54, fontSize = 16, radius = 8, gap = 12) { Icon(painterResource(R.drawable.original_discord), null, Modifier.size(20.dp), tint = Color.White) }
+                            Action(tr("Entrar como convidado", "Continue as guest"), guest, Modifier.weight(1f), Color.Transparent, height = 54, fontSize = 16, radius = 8)
                         }
                     } else {
-                        Action(tr("Entrar com Discord", "Sign in with Discord"), discord, Modifier.fillMaxWidth(), Discord, height = 54, fontSize = 16) { Icon(painterResource(R.drawable.original_discord), null, Modifier.size(20.dp), tint = Color.White) }
+                        Action(tr("Entrar com Discord", "Sign in with Discord"), discord, Modifier.fillMaxWidth(), Discord, height = 54, fontSize = 16, radius = 8, gap = 12) { Icon(painterResource(R.drawable.original_discord), null, Modifier.size(20.dp), tint = Color.White) }
                         Spacer(Modifier.height(16.dp))
-                        Action(tr("Entrar como convidado", "Continue as guest"), guest, Modifier.fillMaxWidth(), Color.Transparent, height = 54, fontSize = 16)
+                        Action(tr("Entrar como convidado", "Continue as guest"), guest, Modifier.fillMaxWidth(), Color.Transparent, height = 54, fontSize = 16, radius = 8)
                     }
                     FlowRow(Modifier.padding(top = if (short) 12.dp else 24.dp), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                         Label(tr("Ao entrar você concorda com os", "By signing in you agree to the"), color = Muted, size = 14)
@@ -258,14 +278,14 @@ private fun Home(user: Person, busy: Boolean, open: (Uri) -> Unit, create: () ->
         }
         @Composable fun UserDock(modifier: Modifier) {
             Row(modifier
-                .clip(RoundedCornerShape(30.dp)).background(Color(0xff121212))
-                .border(1.dp, Color(0xff222222), RoundedCornerShape(30.dp)).padding(start = 8.dp, end = 12.dp, top = 6.dp, bottom = 6.dp),
+                .clip(RoundedCornerShape(30.dp)).background(Color(0x99141414))
+                .border(1.dp, Color.White.copy(alpha = .06f), RoundedCornerShape(30.dp)).padding(start = 8.dp, end = 14.dp, top = 6.dp, bottom = 6.dp),
                 verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                Avatar(user, 45, Modifier.clickable(onClick = profile))
-                Label(user.name, size = 15, weight = FontWeight.SemiBold, color = personColor(user),
+                Avatar(user, 45, Modifier.clickable(onClick = profile), background = Color(0xff1c1c1f), outline = Color.White.copy(alpha = .1f))
+                Label(user.name, size = 15, weight = FontWeight.SemiBold, color = Color.White,
                     maxLines = 1, modifier = Modifier.weight(1f, fill = false).widthIn(max = 190.dp).clickable(onClick = profile))
-                IconAction(Icons.Outlined.Settings, tr("Configurações", "Settings"), settings, tint = Color(0xff737373), size = 32)
-                IconAction(Icons.AutoMirrored.Outlined.ExitToApp, tr("Sair da conta", "Sign out"), logout, tint = Color(0xff737373), size = 32)
+                IconAction(R.drawable.original_settings, tr("Configurações", "Settings"), settings, tint = Color(0xff6e6e6e), size = 32, glyph = 20, radius = 6)
+                IconAction(R.drawable.web_logout, tr("Sair da conta", "Sign out"), logout, tint = Color(0xff6e6e6e), size = 32, glyph = 20, radius = 6)
             }
         }
         if (short) {
@@ -298,11 +318,11 @@ private fun GuestDialog(close: () -> Unit, signIn: (String, Int, String?) -> Uni
                 }
             }
             @Composable fun Fields(modifier: Modifier) {
-                Column(modifier, verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Label(tr("Nome de exibição", "Display name"), size = 13)
-                    Field(name, { name = it.take(32) }, "", Modifier.fillMaxWidth(), description = tr("Nome de exibição", "Display name"))
-                    Label(tr("Cor do perfil", "Profile color"), size = 13)
-                    ProfileColors(chosen) { chosen = it }
+                Column(modifier, verticalArrangement = Arrangement.spacedBy(14.dp)) {
+                    FormGroup(tr("Nome de exibição", "Display name")) {
+                        Field(name, { name = it.take(32) }, "", Modifier.fillMaxWidth(), description = tr("Nome de exibição", "Display name"))
+                    }
+                    FormGroup(tr("Cor do perfil", "Profile color")) { ProfileColors(chosen) { chosen = it } }
                 }
             }
             if (maxWidth <= 500.dp) Column(horizontalAlignment = Alignment.CenterHorizontally) {
@@ -322,13 +342,16 @@ private fun CreateDialog(close: () -> Unit, create: (String, String, Int) -> Uni
     var password by remember { mutableStateOf("") }
     var roomLimit by remember { mutableIntStateOf(0) }
     Sheet(tr("Nova sala", "New room"), close, tr("Criar sala", "Create room"), { create(code, password, roomLimit) }) {
-        Label(tr("Código personalizado (opcional)", "Custom code (optional)"), color = Muted, size = 13)
-        Field(code, { code = it.take(20) }, "noitedejogos", Modifier.fillMaxWidth())
-        Label(tr("4 a 20 letras ou números. Deixe vazio para gerar um código.", "4 to 20 letters or numbers. Leave blank to generate a code."), color = Soft, size = 12)
-        Label(tr("Senha (opcional)", "Password (optional)"), color = Muted, size = 13)
-        Field(password, { password = it.take(64) }, "", Modifier.fillMaxWidth(), password = true, description = tr("Senha", "Password"))
-        Label(tr("Limite", "Limit"), color = Muted, size = 13)
-        Segments(listOf(2 to tr("2 pessoas", "2 people"), 5 to tr("5 pessoas", "5 people"), 10 to tr("10 pessoas", "10 people"), 0 to tr("ilimitado", "unlimited")), roomLimit) { roomLimit = it }
+        FormGroup(tr("Código personalizado (opcional)", "Custom code (optional)"),
+            tr("De 4 a 20 letras ou números. Em branco, o código é gerado.", "4 to 20 letters or numbers. Leave blank to generate a code.")) {
+            Field(code, { code = it.take(20) }, "noitedejogos", Modifier.fillMaxWidth(), description = tr("Código personalizado", "Custom code"))
+        }
+        FormGroup(tr("Senha (opcional)", "Password (optional)")) {
+            Field(password, { password = it.take(64) }, "", Modifier.fillMaxWidth(), password = true, description = tr("Senha", "Password"))
+        }
+        FormGroup(tr("Limite", "Limit")) {
+            Segments(listOf(2 to tr("2 pessoas", "2 people"), 5 to tr("5 pessoas", "5 people"), 10 to tr("10 pessoas", "10 people"), 0 to tr("ilimitado", "unlimited")), roomLimit) { roomLimit = it }
+        }
     }
 }
 
@@ -336,9 +359,10 @@ private fun CreateDialog(close: () -> Unit, create: (String, String, Int) -> Uni
 private fun PasswordDialog(room: String, close: () -> Unit, enter: (String) -> Unit) {
     var password by remember(room) { mutableStateOf("") }
     Sheet(tr("Sala com senha", "Password-protected room"), close, tr("Entrar", "Join"), { enter(password) }, maxCardWidth = 440) {
-        Label(tr("Senha de $room", "Password for $room"), color = Muted, size = 13)
-        Field(password, { password = it.take(64) }, "", Modifier.fillMaxWidth(), password = true,
-            description = tr("Senha", "Password"), done = { enter(password) })
+        FormGroup(tr("Senha de $room", "Password for $room")) {
+            Field(password, { password = it.take(64) }, "", Modifier.fillMaxWidth(), password = true,
+                description = tr("Senha", "Password"), done = { enter(password) })
+        }
     }
 }
 
@@ -348,9 +372,10 @@ private fun ProfileDialog(user: Person, close: () -> Unit, save: (String, String
     var chosen by remember(user) { mutableStateOf(user.color.takeIf { it.isNotBlank() }) }
     Sheet(tr("Minha conta", "My account"), close, tr("Salvar", "Save"), { save(name, chosen) }, name.trim().length >= 2) {
         Avatar(user, 64)
-        Label(tr("Nome de exibição", "Display name"), color = Muted, size = 13)
-        Field(name, { name = it.take(32) }, "", Modifier.fillMaxWidth(), description = tr("Nome de exibição", "Display name"))
-        ProfileColors(chosen) { chosen = it }
+        FormGroup(tr("Nome de exibição", "Display name")) {
+            Field(name, { name = it.take(32) }, "", Modifier.fillMaxWidth(), description = tr("Nome de exibição", "Display name"))
+        }
+        FormGroup(tr("Cor do perfil", "Profile color")) { ProfileColors(chosen) { chosen = it } }
     }
 }
 
@@ -396,56 +421,66 @@ private fun RoomScreen(
         val portraitStrip = !landscape && maxWidth <= 900.dp
         val smallRoom = maxWidth <= 600.dp
         val callWidth = maxWidth - (if (!compactChat && showChat) chatWidth else 0.dp)
-        val bottomCorners = callWidth >= (if (model.sharing) 415.dp else 390.dp)
+        // Settings / fullscreen sit in the bottom corners only when they clear the dock
+        // (dock 314 dp, 338 dp with the stream menu arrow, plus 64 dp per corner button).
+        val bottomCorners = callWidth >= (if (model.sharing) 466.dp else 442.dp)
         if (!compactChat || !showChat) Box(Modifier.fillMaxSize().padding(end = if (showChat) chatWidth else 0.dp)) {
             Column(Modifier.fillMaxSize()) {
-                if (!fullscreen) Row(Modifier.fillMaxWidth().height(if (shortLandscape) 40.dp else if (smallRoom) 48.dp else 56.dp).padding(horizontal = if (smallRoom) 10.dp else 16.dp),
+                if (!fullscreen) Row(Modifier.fillMaxWidth().height(if (shortLandscape) 40.dp else if (smallRoom) 48.dp else 54.dp).padding(horizontal = if (smallRoom) 10.dp else 16.dp),
                     verticalAlignment = Alignment.CenterVertically) {
                     Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically) {
                         Box(Modifier.widthIn(max = callWidth * .46f)) {
-                            Row(Modifier.clip(RoundedCornerShape(6.dp)).clickable { inviteMenu = true }.padding(horizontal = 4.dp, vertical = 6.dp),
-                                verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-                                if (model.locked) Glyph(Icons.Outlined.Lock, null, Muted, 13)
-                                Label(room, Modifier.weight(1f, fill = false), maxLines = 1, size = if (smallRoom) 15 else 17, weight = FontWeight.SemiBold)
-                                Glyph(Icons.Outlined.ExpandMore, tr("Convidar para a sala", "Invite to the room"), Muted, 17)
+                            Row(Modifier.clip(RoundedCornerShape(6.dp)).clickable { inviteMenu = true }.padding(horizontal = 6.dp, vertical = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                if (model.locked) Glyph(Icons.Outlined.Lock, null, Muted, 14)
+                                Label(room, Modifier.weight(1f, fill = false), maxLines = 1, size = if (smallRoom) 15 else 17,
+                                    weight = FontWeight.SemiBold, color = Color.White)
+                                Svg(R.drawable.web_chevron_down, tr("Convidar para a sala", "Invite to the room"), Color.White.copy(alpha = .6f), 14,
+                                    Modifier.rotate(if (inviteMenu) 180f else 0f))
                             }
                             val copyCode = tr("Copiar código da sala", "Copy room code")
                             val copyLink = tr("Copiar link da sala", "Copy room link")
                             val shareLink = tr("Compartilhar link", "Share link")
-                            DropdownMenu(inviteMenu, { inviteMenu = false }, containerColor = Card) {
-                                DropdownMenuItem(text = { Label(copyCode) }, onClick = { clipboard.setText(AnnotatedString(room)); inviteMenu = false })
-                                DropdownMenuItem(text = { Label(copyLink) }, onClick = {
-                                    clipboard.setText(AnnotatedString(BuildConfig.SERVER + "/?room=" + room)); inviteMenu = false
-                                })
-                                DropdownMenuItem(text = { Label(shareLink) }, onClick = { inviteMenu = false; invite() })
+                            DockMenu(inviteMenu, { inviteMenu = false }) {
+                                MenuRow(copyCode) { clipboard.setText(AnnotatedString(room)); inviteMenu = false }
+                                MenuRow(copyLink) { clipboard.setText(AnnotatedString(BuildConfig.SERVER + "/?room=" + room)); inviteMenu = false }
+                                MenuRow(shareLink) { inviteMenu = false; invite() }
                             }
                         }
                         if (callWidth > 380.dp) {
-                            VerticalDivider(Modifier.padding(horizontal = 8.dp).height(16.dp), color = Line)
+                            Box(Modifier.padding(horizontal = if (smallRoom) 8.dp else 16.dp).size(1.dp, 18.dp)
+                                .background(Color.White.copy(alpha = .22f)))
                             val headline = when {
                                 active != null && !grid -> tr("Tela de ${active.name}", "${active.name}’s screen")
                                 screens.size == 1 -> tr("Tela de ${screens.first().name}", "${screens.first().name}’s screen")
                                 screens.isNotEmpty() -> tr("${screens.size} telas ao vivo", "${screens.size} live screens")
                                 else -> tr("${people.size} na sala", "${people.size} in the room")
                             }
-                            Label(headline, size = if (smallRoom) 15 else 17, maxLines = 1, weight = FontWeight.SemiBold)
+                            Text(headline, color = Color.White, fontFamily = Inter, fontWeight = FontWeight.SemiBold,
+                                fontSize = if (smallRoom) 15.sp else 17.sp, letterSpacing = (-0.2).sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         }
                     }
-                    if (screens.isNotEmpty()) IconAction(if (grid) Icons.Outlined.ViewAgenda else Icons.Outlined.GridView,
-                        tr("Alternar layout", "Toggle layout"), { grid = !grid }, size = 37)
-                    IconAction(Icons.Outlined.ChatBubbleOutline, tr("Chat", "Chat"), { showChat = !showChat },
-                        tint = if (showChat) Pink else TextColor, size = 37)
-                    if (!bottomCorners) {
-                        IconAction(Icons.Outlined.Settings, tr("Configurações", "Settings"), { settings("list") }, size = 34)
-                        IconAction(Icons.Outlined.Fullscreen, tr("Tela cheia", "Fullscreen"), { fullscreen = true }, size = 34)
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(if (smallRoom) 6.dp else 12.dp)) {
+                        if (active != null && !grid) Text(tr("AO VIVO", "LIVE"), color = Color.White, fontFamily = Inter,
+                            fontWeight = FontWeight.Bold, fontSize = 11.sp, lineHeight = 11.sp, letterSpacing = 0.22.sp,
+                            modifier = Modifier.clip(RoundedCornerShape(4.dp)).background(Accent).padding(horizontal = 6.dp, vertical = 4.dp))
+                        if (screens.isNotEmpty()) IconAction(if (grid) Icons.Outlined.ViewAgenda else Icons.Outlined.GridView,
+                            tr("Alternar layout", "Toggle layout"), { grid = !grid }, tint = TopbarIcon, size = 36)
+                        if (!bottomCorners) {
+                            IconAction(R.drawable.original_settings, tr("Configurações", "Settings"), { settings("list") }, tint = TopbarIcon, size = 36, glyph = 20)
+                            IconAction(R.drawable.web_fullscreen, tr("Tela cheia", "Fullscreen"), { fullscreen = true }, tint = TopbarIcon, size = 36, glyph = 20)
+                        }
+                        // The panel has its own close button, so the toggle hides while the chat is open (web).
+                        if (!showChat) IconAction(R.drawable.web_chat, tr("Chat da sala", "Room chat"), { showChat = true },
+                            tint = TopbarIcon, size = 36, glyph = 22)
                     }
                 }
                 if (active != null && !grid) {
                     val feed = remember(revision, active.id) { model.video(active.id) }
                     @Composable fun Stage(modifier: Modifier) {
-                        VideoCard(active, feed, true, modifier, active.id in model.watched, { streamAspect = it }, {
+                        VideoCard(active, feed, true, modifier, active.id in model.watched, aspectChanged = { streamAspect = it }) {
                             if (active.id != "local") model.watch(active.id)
-                        })
+                        }
                     }
                     val strip = screens.filter { it.id != active.id }.map { it to true } + people.map { it to false }
                     @Composable fun Member(entry: Pair<Person, Boolean>, modifier: Modifier) {
@@ -460,8 +495,8 @@ private fun RoomScreen(
                                 focused = person.id
                                 if (person.id != "local" && !watching) model.watch(person.id)
                             }
-                            VideoCard(person, video, false, modifier.clickable(onClick = select), watching, watch = select)
-                        } else Participant(person, modifier, false, video)
+                            VideoCard(person, video, false, modifier.clickable(onClick = select), watching, strip = true, watch = select)
+                        } else Participant(person, modifier, true, video)
                     }
                     if (fullscreen) Stage(Modifier.fillMaxSize())
                     else if (shortLandscape) {
@@ -495,9 +530,11 @@ private fun RoomScreen(
                         }
                     } else {
                         Stage(Modifier.weight(1f).fillMaxWidth().padding(horizontal = 16.dp))
-                        androidx.compose.foundation.lazy.LazyRow(Modifier.fillMaxWidth().padding(8.dp),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally)) {
-                            items(strip, key = { (person, screen) -> "${person.id}-$screen" }) { Member(it, Modifier.height(100.dp).aspectRatio(16f / 9f)) }
+                        androidx.compose.foundation.lazy.LazyRow(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = if (smallRoom) 10.dp else 14.dp),
+                            horizontalArrangement = Arrangement.spacedBy(if (smallRoom) 8.dp else 14.dp, Alignment.CenterHorizontally)) {
+                            items(strip, key = { (person, screen) -> "${person.id}-$screen" }) {
+                                Member(it, if (smallRoom) Modifier.size(104.dp, 76.dp) else Modifier.size(217.dp, 122.dp))
+                            }
                         }
                     }
                 } else {
@@ -539,7 +576,7 @@ private fun RoomScreen(
                                         val modifier = Modifier.width(width).aspectRatio(16f / 9f)
                                         if (screen) VideoCard(person, feed, false, modifier, watching) {
                                             if (person.id != "local") { model.watch(person.id); focused = person.id }
-                                        } else Participant(person, modifier, count == 1, feed)
+                                        } else Participant(person, modifier, false, feed)
                                     }
                                 }
                             }
@@ -550,31 +587,38 @@ private fun RoomScreen(
                     horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally),
                     verticalAlignment = Alignment.CenterVertically) {
                     Dock {
-                        DockAction(if (model.microphone) Icons.Outlined.Mic else Icons.Outlined.MicOff,
-                            if (model.microphone) tr("Silenciar microfone", "Mute microphone") else tr("Ativar microfone", "Enable microphone"),
-                            askMic, tint = if (model.microphone) TextColor else Color(0xfff23f43))
-                        DockOptions(tr("Opções de voz", "Voice options"),
-                            tr("Voz e vídeo", "Voice & video"), { settings("voice") })
-                        DockAction(if (model.deafened) Icons.Outlined.HeadsetOff else Icons.Outlined.Headphones,
-                            tr("Áudio da sala", "Room audio"), model::deafen, tint = if (model.deafened) Accent else TextColor)
-                        DockOptions(tr("Opções de saída", "Output options"),
-                            tr("Áudio da sala", "Room audio"), { settings("voice") })
+                        DockSplit {
+                            DockAction(if (model.microphone) Icons.Outlined.Mic else Icons.Outlined.MicOff,
+                                if (model.microphone) tr("Silenciar microfone", "Mute microphone") else tr("Ativar microfone", "Enable microphone"),
+                                askMic, muted = !model.microphone)
+                            DockOptions(tr("Opções de voz", "Voice options"),
+                                tr("Voz e vídeo", "Voice & video"), { settings("voice") })
+                        }
+                        DockSplit {
+                            DockAction(if (model.deafened) Icons.Outlined.HeadsetOff else Icons.Outlined.Headphones,
+                                tr("Áudio da sala", "Room audio"), model::deafen, muted = model.deafened)
+                            DockOptions(tr("Opções de saída", "Output options"),
+                                tr("Áudio da sala", "Room audio"), { settings("voice") })
+                        }
                     }
                     Dock {
-                        DockAction(if (model.camera) Icons.Outlined.Videocam else Icons.Outlined.VideocamOff,
-                            tr("Câmera", "Camera"), askCamera, active = model.camera)
-                        DockOptions(tr("Opções de vídeo", "Video options"),
-                            tr("Voz e vídeo", "Voice & video"), { settings("voice") })
-                        DockAction(Icons.Outlined.ScreenShare, if (model.sharing) tr("Parar de transmitir", "Stop sharing") else tr("Compartilhar tela", "Share screen"),
-                            { if (model.sharing) model.stopScreen() else shareScreen() }, active = model.sharing)
-                        if (model.sharing) Box {
-                            IconAction(Icons.Outlined.ExpandMore, tr("Opções da transmissão", "Stream options"), { shareMenu = true }, size = 24)
-                            DropdownMenu(shareMenu, { shareMenu = false }, containerColor = Card) {
-                                DropdownMenuItem(text = { Label(tr("Parar transmissão", "Stop stream")) }, onClick = { shareMenu = false; model.stopScreen() })
-                                if (model.replayEnabled) DropdownMenuItem(text = {
-                                    Label(tr("Salvar clipe (últimos ${model.replaySeconds} s)", "Save clip (last ${model.replaySeconds} s)"))
-                                }, enabled = model.replayReady, onClick = { shareMenu = false; model.saveClip() })
-                                DropdownMenuItem(text = { Label(tr("Qualidade da transmissão", "Stream quality")) }, onClick = { shareMenu = false; settings("share") })
+                        DockSplit {
+                            DockAction(if (model.camera) Icons.Outlined.Videocam else Icons.Outlined.VideocamOff,
+                                tr("Câmera", "Camera"), askCamera, active = model.camera)
+                            DockOptions(tr("Opções de vídeo", "Video options"),
+                                tr("Voz e vídeo", "Voice & video"), { settings("voice") })
+                        }
+                        DockSplit {
+                            DockAction(Icons.Outlined.ScreenShare, if (model.sharing) tr("Parar de transmitir", "Stop sharing") else tr("Compartilhar tela", "Share screen"),
+                                { if (model.sharing) model.stopScreen() else shareScreen() }, active = model.sharing)
+                            if (model.sharing) Box {
+                                DockChevron(tr("Opções da transmissão", "Stream options"), shareMenu) { shareMenu = true }
+                                DockMenu(shareMenu, { shareMenu = false }) {
+                                    MenuRow(tr("Parar transmissão", "Stop stream"), danger = true) { shareMenu = false; model.stopScreen() }
+                                    if (model.replayEnabled) MenuRow(tr("Salvar clipe (últimos ${model.replaySeconds} s)", "Save clip (last ${model.replaySeconds} s)"),
+                                        enabled = model.replayReady) { shareMenu = false; model.saveClip() }
+                                    MenuRow(tr("Qualidade da transmissão", "Stream quality")) { shareMenu = false; settings("share") }
+                                }
                             }
                         }
                     }
@@ -587,49 +631,70 @@ private fun RoomScreen(
                 }
             }
             if (bottomCorners && !fullscreen) {
-                IconAction(Icons.Outlined.Settings, tr("Configurações", "Settings"), { settings("list") },
-                    Modifier.align(Alignment.BottomStart).padding(bottom = 16.dp, start = 4.dp), tint = Muted, size = 36)
+                IconAction(R.drawable.original_settings, tr("Configurações", "Settings"), { settings("list") },
+                    Modifier.align(Alignment.BottomStart).padding(bottom = 17.dp, start = 20.dp), tint = Muted, size = 36, glyph = 20)
             }
             if (bottomCorners || fullscreen) {
-                IconAction(if (fullscreen) Icons.Outlined.FullscreenExit else Icons.Outlined.Fullscreen,
+                IconAction(if (fullscreen) R.drawable.web_fullscreen_exit else R.drawable.web_fullscreen,
                     tr("Tela cheia", "Fullscreen"), { fullscreen = !fullscreen },
-                    Modifier.align(Alignment.BottomEnd).padding(bottom = 16.dp, end = 4.dp), tint = Muted, size = 36)
+                    Modifier.align(Alignment.BottomEnd).padding(bottom = 17.dp, end = 20.dp), tint = Muted, size = 36, glyph = 20)
             }
         }
-        if (showChat) Chat(model, { showChat = false }, if (compactChat) Modifier.fillMaxSize() else Modifier.align(Alignment.CenterEnd).width(chatWidth).fillMaxHeight())
+        if (showChat) Chat(model, room, compactChat, { showChat = false }, if (compactChat) Modifier.fillMaxSize() else Modifier.align(Alignment.CenterEnd).width(chatWidth).fillMaxHeight())
     }
 }
 
+/** Card of someone in the call (avatar or camera). [strip] is the smaller card under a focused screen. */
 @Composable
-private fun Participant(person: Person, modifier: Modifier, large: Boolean, feed: VideoFeed?, action: (() -> Unit)? = null) {
+private fun Participant(person: Person, modifier: Modifier, strip: Boolean, feed: VideoFeed?, action: (() -> Unit)? = null) {
     val avatarNumber = person.avatar.substringAfterLast('/').substringBefore('.').toIntOrNull()
     val tileColor = AvatarTileColors.getOrNull((avatarNumber ?: 0) - 1) ?: Card
-    BoxWithConstraints(modifier.clip(RoundedCornerShape(12.dp)).background(tileColor).border(1.dp, Line, RoundedCornerShape(12.dp))
+    val phone = LocalConfiguration.current.screenWidthDp <= 600
+    BoxWithConstraints(modifier.clip(RoundedCornerShape(12.dp)).background(if (feed != null) Color.Black else tileColor)
         .then(if (action == null) Modifier else Modifier.clickable(onClick = action))) {
         if (feed != null) NativeVideo(feed, Modifier.fillMaxSize(), mirror = person.id == "local")
-        else Avatar(person, if (large) (maxWidth.value * .24f).toInt().coerceIn(40, 96) else (maxWidth.value * .24f).toInt().coerceIn(36, 72), Modifier.align(Alignment.Center))
-        Row(Modifier.align(Alignment.BottomStart).padding(7.dp).clip(RoundedCornerShape(4.dp))
-            .background(Color.Black.copy(alpha = .60f)).padding(horizontal = 6.dp, vertical = 3.dp),
-            verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-            val name = if (person.id == "local") person.name + tr(" (Você)", " (You)") else person.name
-            Label(name, Modifier.weight(1f, fill = false), size = 12, weight = FontWeight.Medium, color = personColor(person), maxLines = 1)
-            if (person.muted) Glyph(Icons.Outlined.MicOff, tr("Microfone mutado", "Muted microphone"), Accent, 12)
-        }
+        else Avatar(person, if (strip) (if (phone) 36 else 60) else (maxWidth.value * .24f).toInt().coerceIn(40, 96),
+            Modifier.align(Alignment.Center), outline = null)
+        val name = if (person.id == "local") person.name + tr(" (Você)", " (You)") else person.name
+        Nametag(name, personColor(person), person.muted, strip, phone, Modifier.align(Alignment.BottomStart))
     }
 }
 
 @Composable
-private fun VideoCard(person: Person, feed: VideoFeed?, focused: Boolean, modifier: Modifier, watching: Boolean, aspectChanged: ((Float) -> Unit)? = null, watch: () -> Unit) {
+private fun Nametag(name: String, color: Color, muted: Boolean, strip: Boolean, phone: Boolean, modifier: Modifier, live: Boolean = false) {
+    val inset = if (strip) (if (phone) 4.dp else 8.dp) else (if (phone) 8.dp else 12.dp)
+    Row(modifier.padding(inset).clip(RoundedCornerShape(if (strip) 4.dp else 6.dp)).background(Color.Black.copy(alpha = if (strip) .65f else .72f))
+        .padding(horizontal = if (strip) (if (phone) 6.dp else 8.dp) else 10.dp, vertical = if (strip) (if (phone) 2.dp else 3.dp) else 4.dp),
+        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        if (live) Box(Modifier.size(6.dp).clip(CircleShape).background(Accent))
+        Label(name, Modifier.weight(1f, fill = false), size = if (strip) (if (phone) 11 else 12) else (if (phone) 12 else 13),
+            weight = FontWeight.Medium, color = color, maxLines = 1)
+        if (muted) Svg(R.drawable.original_mic_off, tr("Microfone desligado", "Microphone off"), Danger, 14)
+    }
+}
+
+@Composable
+private fun VideoCard(person: Person, feed: VideoFeed?, focused: Boolean, modifier: Modifier, watching: Boolean,
+    aspectChanged: ((Float) -> Unit)? = null, strip: Boolean = false, watch: () -> Unit) {
     val title = if (person.id == "local") tr("Sua tela", "Your screen") else tr("Tela de ${person.name}", "${person.name}’s screen")
-    Box(modifier.clip(RoundedCornerShape(if (focused) 8.dp else 10.dp)).background(Color(0xff08090a))) {
+    val phone = LocalConfiguration.current.screenWidthDp <= 600
+    val shape = RoundedCornerShape(12.dp)
+    Box(modifier.clip(shape).background(Color.Black).then(when {
+        focused -> Modifier.border(1.dp, Line, shape)
+        strip -> Modifier
+        else -> Modifier.border(1.dp, Accent.copy(alpha = .35f), shape)
+    })) {
         if (feed != null) NativeVideo(feed, Modifier.fillMaxSize(), aspectChanged = aspectChanged)
         else if (person.id != "local" && !watching) {
-            Action(tr("Assistir transmissão", "Watch stream"), watch, Modifier.align(Alignment.Center), Panel, height = 39)
-        } else CircularProgressIndicator(Modifier.align(Alignment.Center).size(24.dp), strokeWidth = 2.dp)
-        Label(title, weight = FontWeight.SemiBold, size = 12,
-            modifier = Modifier.align(Alignment.BottomStart).padding(8.dp).background(Color.Black.copy(alpha = .65f), RoundedCornerShape(4.dp)).padding(5.dp))
-        Label(tr("AO VIVO", "LIVE"), weight = FontWeight.Bold, size = 10,
-            modifier = Modifier.align(Alignment.TopEnd).padding(8.dp).background(Accent, RoundedCornerShape(4.dp)).padding(horizontal = 5.dp, vertical = 3.dp))
+            val (height, padding, size) = when { focused -> Triple(36, 16, 14); strip -> Triple(30, 12, 12); else -> Triple(34, 14, 13) }
+            Box(Modifier.align(Alignment.Center).height(height.dp).clip(RoundedCornerShape(8.dp))
+                .background(Color(0xb81e1f24)).border(1.dp, Color.White.copy(alpha = .16f), RoundedCornerShape(8.dp))
+                .clickable(onClick = watch).padding(horizontal = padding.dp), contentAlignment = Alignment.Center) {
+                Label(tr("Assistir transmissão", "Watch stream"), size = size, weight = FontWeight.SemiBold,
+                    color = Color.White, maxLines = 1)
+            }
+        } else CircularProgressIndicator(Modifier.align(Alignment.Center).size(30.dp), color = TextColor, strokeWidth = 2.dp)
+        Nametag(title, Color.White, false, strip, phone, Modifier.align(Alignment.BottomStart), live = true)
     }
 }
 
@@ -658,119 +723,187 @@ private fun NativeVideo(feed: VideoFeed, modifier: Modifier, mirror: Boolean = f
     }
 }
 
+// Room chat, laid out like the web panel (src/chat.css at phone width): welcome block, day dividers,
+// messages grouped by author, actions on long press (the web shows them on hover).
+private const val GROUP_MS = 7 * 60 * 1000L
+private const val GROUP_MAX = 8
+private const val CHAT_LIMIT = 2000
+
+private sealed interface ChatRow {
+    val key: String
+    data class Day(override val key: String, val label: String) : ChatRow
+    data class Message(override val key: String, val item: ChatItem, val head: Boolean) : ChatRow
+}
+
+private fun chatRows(messages: List<ChatItem>, locale: java.util.Locale): List<ChatRow> {
+    val rows = mutableListOf<ChatRow>()
+    val dayFormat = java.text.DateFormat.getDateInstance(java.text.DateFormat.LONG, locale)
+    var previous: ChatItem? = null
+    var groupStart = 0L
+    var groupCount = 0
+    var lastDay = ""
+    for (item in messages) {
+        val day = if (item.createdAt > 0) dayFormat.format(java.util.Date(item.createdAt)) else lastDay
+        val newDay = day.isNotEmpty() && day != lastDay
+        if (newDay) rows += ChatRow.Day("day-$day", day)
+        lastDay = day
+        val prev = previous
+        val head = newDay || prev == null || prev.author.id != item.author.id || item.createdAt - prev.createdAt > GROUP_MS ||
+            item.reply.isNotEmpty() || item.replyAuthor != null || item.createdAt - groupStart > GROUP_MS || groupCount >= GROUP_MAX
+        if (head) { groupStart = item.createdAt; groupCount = 0 }
+        groupCount++
+        rows += ChatRow.Message(item.id, item, head)
+        previous = item
+    }
+    return rows
+}
+
 @Composable
-private fun Chat(model: RoomModel, close: () -> Unit, modifier: Modifier) {
+@OptIn(ExperimentalLayoutApi::class)
+private fun Chat(model: RoomModel, room: String, full: Boolean, close: () -> Unit, modifier: Modifier) {
     var text by remember { mutableStateOf("") }
     var reply by remember { mutableStateOf<ChatItem?>(null) }
     var editing by remember { mutableStateOf<ChatItem?>(null) }
     var deleting by remember { mutableStateOf<ChatItem?>(null) }
+    var actions by remember { mutableStateOf<ChatItem?>(null) }
     var showGifs by remember { mutableStateOf(false) }
+    var showEmoji by remember { mutableStateOf(false) }
     var selection by remember { mutableStateOf<Uri?>(null) }
-    val pick = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri -> selection = uri }
+    val pick = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri -> if (uri != null) selection = uri }
+    val clipboard = LocalClipboardManager.current
+    val locale = LocalConfiguration.current.locales[0]
+    val phone = LocalConfiguration.current.screenWidthDp <= 600
     val messages = model.chat
+    val rows = remember(messages, locale) { chatRows(messages, locale) }
     val listState = androidx.compose.foundation.lazy.rememberLazyListState()
-    LaunchedEffect(messages.size) { if (messages.isNotEmpty()) listState.scrollToItem(messages.lastIndex) }
+    LaunchedEffect(rows.size) { listState.scrollToItem(rows.size) }
+    val canSend = (text.isNotBlank() || selection != null) && text.length <= CHAT_LIMIT
+    val messageLabel = tr("Mensagem", "Message")
+    val sendLabel = if (editing != null) tr("Salvar", "Save") else tr("Enviar", "Send")
     fun send() {
-        if (text.isNotBlank() || selection != null) {
-            val edit = editing
-            if (edit == null) model.chatSend(text, reply, selection) else model.chatEdit(edit, text)
-            text = ""
-            reply = null
-            editing = null
-            selection = null
-        }
+        if (!canSend) return
+        val edit = editing
+        if (edit == null) model.chatSend(text, reply, selection) else model.chatEdit(edit, text)
+        text = ""
+        reply = null
+        editing = null
+        selection = null
     }
-    Column(modifier.background(Panel).border(1.dp, Line)) {
-        Row(Modifier.fillMaxWidth().padding(start = 14.dp, end = 5.dp), verticalAlignment = Alignment.CenterVertically) {
-            Label(tr("Chat da sala", "Room chat"), size = 15, weight = FontWeight.Bold, modifier = Modifier.weight(1f))
-            IconAction(Icons.Outlined.Close, tr("Fechar chat", "Close chat"), close, size = 36)
-        }
-        if (messages.isEmpty()) {
-            Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
-                Label(tr("Nenhuma mensagem ainda.", "No messages yet."), color = Muted)
+    Row(modifier.background(Panel)) {
+        if (!full) Box(Modifier.fillMaxHeight().width(1.dp).background(Line))
+        Column(Modifier.weight(1f).fillMaxHeight()) {
+            Row(Modifier.fillMaxWidth().height(if (phone) 48.dp else 54.dp).padding(start = 16.dp, end = 20.dp),
+                verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Svg(R.drawable.web_chat, null, ChatMuted, 22)
+                Text(room, Modifier.weight(1f), color = ChatTitle, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.SemiBold,
+                    fontSize = 15.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                IconAction(R.drawable.web_close, tr("Fechar chat", "Close chat"), close, tint = ChatMuted, size = 36, glyph = 20, radius = 6)
             }
-        } else LazyColumn(state = listState, modifier = Modifier.weight(1f), contentPadding = PaddingValues(12.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp)) {
-            items(messages, key = ChatItem::id) { item ->
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.Top) {
-                    Avatar(item.author, 31)
-                    Column(Modifier.weight(1f)) {
-                        if (item.reply.isNotBlank()) Label(item.reply, color = Muted, size = 11, maxLines = 1)
-                        Label(item.author.name, weight = FontWeight.SemiBold, color = personColor(item.author))
-                        if (isGiphy(item.content)) AnimatedGif(item.content, null, Modifier.widthIn(max = 245.dp).height(150.dp))
-                        else if (item.content.isNotEmpty()) Text(item.content, color = TextColor, fontFamily = Inter, fontSize = 14.sp)
-                        item.attachments.forEach { attachment -> AttachmentImage(model, attachment) }
-                        if (item.reactions.isNotEmpty()) Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                            item.reactions.take(5).forEach { reaction ->
-                                Label("${reaction.emoji} ${reaction.count}", size = 12,
-                                    modifier = Modifier.clip(RoundedCornerShape(5.dp)).background(if (reaction.mine) Accent.copy(alpha = .22f) else Card)
-                                        .clickable { model.chatReact(item, reaction.emoji) }.padding(4.dp))
-                            }
-                        }
+            HorizontalDivider(color = Line)
+            LazyColumn(state = listState, modifier = Modifier.weight(1f).fillMaxWidth(),
+                contentPadding = PaddingValues(bottom = 18.dp), verticalArrangement = Arrangement.Bottom) {
+                item(key = "welcome") { ChatWelcome() }
+                items(rows, key = { it.key }) { row ->
+                    when (row) {
+                        is ChatRow.Day -> ChatDay(row.label)
+                        is ChatRow.Message -> ChatMessage(model, row.item, row.head, locale) { actions = row.item }
                     }
-                    var menu by remember { mutableStateOf(false) }
-                    Box {
-                        IconAction(Icons.Outlined.MoreHoriz, tr("Opções da mensagem", "Message options"), { menu = true }, size = 32)
-                        DropdownMenu(menu, { menu = false }, containerColor = Card) {
-                            DropdownMenuItem(text = { Label(tr("Responder", "Reply")) }, onClick = { reply = item; editing = null; menu = false })
-                            Row(Modifier.padding(horizontal = 10.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                listOf("👍", "❤️", "😂", "🔥", "🎉").forEach { emoji ->
-                                    Label(emoji, size = 20, modifier = Modifier.clickable { model.chatReact(item, emoji); menu = false }.padding(3.dp))
+                }
+            }
+            Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
+                val bar = editing?.let { tr("Editando mensagem", "Editing message") to null }
+                    ?: reply?.let { tr("Respondendo a", "Replying to") to it.author.name }
+                if (bar != null) {
+                    Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(topStart = 8.dp, topEnd = 8.dp)).background(Color(0xff1b1c20))
+                        .border(1.dp, Line, RoundedCornerShape(topStart = 8.dp, topEnd = 8.dp))
+                        .padding(start = 16.dp, end = 6.dp, top = 4.dp, bottom = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically) {
+                        Text(buildAnnotatedString {
+                            append(bar.first)
+                            bar.second?.let { append(" "); withStyle(SpanStyle(color = ChatText, fontWeight = FontWeight.Bold)) { append(it) } }
+                        }, Modifier.weight(1f), color = ChatMuted, fontFamily = Inter, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        IconAction(R.drawable.web_close, if (editing != null) tr("Cancelar edição", "Cancel editing") else tr("Cancelar resposta", "Cancel reply"),
+                            { if (editing != null) text = ""; editing = null; reply = null }, tint = ChatMuted, size = 26, glyph = 16, radius = 6)
+                    }
+                }
+                val shape = if (bar != null) RoundedCornerShape(bottomStart = 8.dp, bottomEnd = 8.dp) else RoundedCornerShape(8.dp)
+                Column(Modifier.fillMaxWidth().clip(shape).background(ChatInput).border(1.dp, Line, shape)) {
+                    selection?.let { image ->
+                        Row(Modifier.fillMaxWidth().padding(start = 12.dp, end = 12.dp, top = 14.dp, bottom = 10.dp)) {
+                            Box(Modifier.width(170.dp).clip(RoundedCornerShape(6.dp)).background(Color(0xff2b2d31)).padding(8.dp)) {
+                                AnimatedGif(image, tr("Imagem selecionada", "Selected image"), Modifier.fillMaxWidth().height(120.dp)
+                                    .clip(RoundedCornerShape(3.dp)).background(Color(0xff1e1f22)))
+                                Box(Modifier.align(Alignment.TopEnd).offset(x = 6.dp, y = (-6).dp).size(28.dp).clip(RoundedCornerShape(6.dp))
+                                    .background(Color(0xff2b2d31)).border(1.dp, Color(0xff1e1f22), RoundedCornerShape(6.dp))
+                                    .clickable { selection = null }, contentAlignment = Alignment.Center) {
+                                    Svg(R.drawable.web_close, tr("Remover", "Remove"), Danger, 16)
                                 }
                             }
-                            if (item.own) {
-                                DropdownMenuItem(text = { Label(tr("Editar", "Edit")) }, onClick = {
-                                    editing = item; reply = null; text = item.content; menu = false
-                                })
-                                DropdownMenuItem(text = { Label(tr("Apagar", "Delete"), color = Pink) }, onClick = { deleting = item; menu = false })
+                        }
+                        HorizontalDivider(color = Color(0xff2b2d31))
+                    }
+                    Row(Modifier.fillMaxWidth().padding(start = 4.dp, end = 2.dp, top = 4.dp, bottom = 4.dp), verticalAlignment = Alignment.Top) {
+                        if (editing == null) IconAction(R.drawable.web_attach, tr("Enviar imagem", "Upload image"), { pick.launch(IMAGE_TYPES) },
+                            Modifier.size(38.dp, 40.dp), tint = ChatMuted, size = 38, glyph = 20, radius = 6)
+                        BasicTextField(text, { text = it.take(CHAT_LIMIT + 200) },
+                            Modifier.weight(1f).heightIn(max = 260.dp).padding(horizontal = 4.dp, vertical = 10.dp)
+                                .semantics { contentDescription = messageLabel },
+                            textStyle = TextStyle(color = ChatText, fontFamily = Inter, fontSize = 15.sp, lineHeight = 20.6.sp),
+                            cursorBrush = SolidColor(ChatText),
+                            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
+                            keyboardActions = KeyboardActions(onSend = { send() }),
+                            decorationBox = { inner ->
+                                Box {
+                                    if (text.isEmpty()) Text(tr("Conversar em $room", "Message $room"), color = ChatFaint, fontFamily = Inter,
+                                        fontSize = 15.sp, lineHeight = 20.6.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    inner()
+                                }
+                            })
+                        Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                            if (editing == null) IconAction(R.drawable.web_gif, "GIFs", { showGifs = true }, Modifier.size(38.dp, 40.dp),
+                                tint = ChatMuted, size = 38, glyph = 24, radius = 6)
+                            Box {
+                                IconAction(R.drawable.web_emoji, tr("Emojis", "Emoji"), { showEmoji = true }, Modifier.size(38.dp, 40.dp),
+                                    tint = ChatMuted, size = 38, glyph = 22, radius = 6)
+                                DropdownMenu(showEmoji, { showEmoji = false }, containerColor = ChatInput, shape = RoundedCornerShape(8.dp),
+                                    tonalElevation = 0.dp, shadowElevation = 8.dp) {
+                                    FlowRow(Modifier.widthIn(max = 280.dp).padding(horizontal = 8.dp)) {
+                                        QUICK_EMOJI.forEach { value ->
+                                            Box(Modifier.size(40.dp).clip(RoundedCornerShape(4.dp)).clickable { text += value; showEmoji = false },
+                                                contentAlignment = Alignment.Center) { Text(value, fontSize = 26.sp) }
+                                        }
+                                    }
+                                }
+                            }
+                            Box(Modifier.size(38.dp, 40.dp).clip(RoundedCornerShape(6.dp)).clickable(enabled = canSend, onClick = ::send)
+                                .semantics { contentDescription = sendLabel },
+                                contentAlignment = Alignment.Center) {
+                                Svg(R.drawable.web_send, null, if (canSend) Accent else ChatFaint, 22)
                             }
                         }
                     }
                 }
-            }
-        }
-        editing?.let {
-            Row(Modifier.padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
-                Label(tr("Editando mensagem", "Editing message"), color = Muted, modifier = Modifier.weight(1f))
-                IconAction(Icons.Outlined.Close, tr("Cancelar edição", "Cancel editing"), { editing = null; text = "" }, size = 30)
-            }
-        }
-        reply?.let {
-            Row(Modifier.padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
-                Label(tr("Respondendo a ${it.author.name}", "Replying to ${it.author.name}"), color = Muted, modifier = Modifier.weight(1f))
-                IconAction(Icons.Outlined.Close, tr("Cancelar resposta", "Cancel reply"), { reply = null }, size = 30)
-            }
-        }
-        selection?.let { image ->
-            Row(Modifier.padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
-                AnimatedGif(image, tr("Imagem selecionada", "Selected image"), Modifier.size(52.dp).clip(RoundedCornerShape(5.dp)))
-                Label(tr("Imagem selecionada", "Selected image"), color = Muted,
-                    modifier = Modifier.weight(1f).padding(start = 8.dp))
-                IconAction(Icons.Outlined.Close, tr("Remover imagem", "Remove image"), { selection = null }, size = 30)
-            }
-        }
-        Row(Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
-            val options = listOf("😀", "😂", "❤️", "👍", "🔥", "👀", "🎉")
-            var emoji by remember { mutableStateOf(false) }
-            if (editing == null) IconAction(Icons.Outlined.AttachFile, tr("Anexar imagem", "Attach image"), { pick.launch(IMAGE_TYPES) }, size = 34)
-            Box {
-                IconAction(Icons.Outlined.EmojiEmotions, tr("Emojis", "Emoji"), { emoji = true }, size = 34)
-                DropdownMenu(emoji, { emoji = false }, containerColor = Card) {
-                    Row(Modifier.padding(horizontal = 8.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        options.forEach { value -> Label(value, size = 21, modifier = Modifier.clickable { text += value; emoji = false }.padding(4.dp)) }
-                    }
+                Row(Modifier.fillMaxWidth().height(24.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.End) {
+                    if (text.length > CHAT_LIMIT - 200) Text((CHAT_LIMIT - text.length).toString(), fontFamily = Inter, fontSize = 12.sp,
+                        color = if (text.length > CHAT_LIMIT) Danger else ChatMuted,
+                        fontWeight = if (text.length > CHAT_LIMIT) FontWeight.SemiBold else FontWeight.Normal)
                 }
             }
-            Label("GIF", size = 12, weight = FontWeight.Bold, color = Muted,
-                modifier = Modifier.clip(RoundedCornerShape(5.dp)).clickable { showGifs = true }.padding(6.dp))
-            Field(text, { text = it.take(2000) }, tr("Mensagem", "Message"), Modifier.weight(1f), done = ::send)
-            IconAction(Icons.AutoMirrored.Outlined.Send, tr("Enviar", "Send"), ::send, tint = Pink)
         }
+    }
+    actions?.let { item ->
+        ChatActions(item, { actions = null }, react = { emoji -> actions = null; model.chatReact(item, emoji) },
+            reply = { actions = null; reply = item; if (editing != null) text = ""; editing = null },
+            copy = if (item.content.isNotEmpty()) ({ actions = null; clipboard.setText(AnnotatedString(item.content)) }) else null,
+            edit = if (item.own && item.content.isNotEmpty() && item.attachments.isEmpty() && !isGiphy(item.content)) ({
+                actions = null; editing = item; reply = null; text = item.content
+            }) else null,
+            delete = if (item.own) ({ actions = null; deleting = item }) else null)
     }
     deleting?.let { item ->
         Sheet(tr("Apagar mensagem", "Delete message"), { deleting = null }, tr("Apagar", "Delete"),
-            { deleting = null; model.chatDelete(item) }) {
-            Label(tr("Apagar esta mensagem da sala?", "Delete this message from the room?"), color = Muted)
+            { deleting = null; model.chatDelete(item) }, maxCardWidth = 440) {
+            Label(tr("Tem certeza de que deseja apagar esta mensagem?", "Are you sure you want to delete this message?"), color = Muted)
         }
     }
     if (showGifs) GifPicker(model, { showGifs = false }) {
@@ -780,29 +913,178 @@ private fun Chat(model: RoomModel, close: () -> Unit, modifier: Modifier) {
     }
 }
 
+private val QUICK_EMOJI = listOf("😀", "😂", "🥹", "😍", "😎", "🤔", "😭", "😡", "👍", "👎", "👏", "🙏", "❤️", "🔥", "🎉", "👀", "💀", "✅")
+private val QUICK_REACTIONS = listOf("👍", "❤️", "😂", "😮", "😢", "🔥")
+
+@Composable
+private fun ChatWelcome() {
+    Column(Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, top = 32.dp, bottom = 12.dp)) {
+        Box(Modifier.size(64.dp).clip(CircleShape).background(Color(0xff2b2d31)), contentAlignment = Alignment.Center) {
+            Svg(R.drawable.web_chat, null, ChatTitle, 36)
+        }
+        Spacer(Modifier.height(10.dp))
+        Text(tr("Boas-vindas ao chat da sala!", "Welcome to the room chat!"), color = ChatTitle, fontFamily = Inter,
+            fontWeight = FontWeight.Bold, fontSize = 22.sp, lineHeight = 26.sp)
+        Spacer(Modifier.height(6.dp))
+        Text(tr("As mensagens ficam aqui enquanto a sala existir. Quando todos saírem, o chat é apagado.",
+            "Messages stay here while the room exists. When everyone leaves, the chat is erased."),
+            color = ChatMuted, fontFamily = Inter, fontSize = 14.sp, lineHeight = 19.6.sp)
+    }
+}
+
+@Composable
+private fun ChatDay(label: String) {
+    Box(Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, top = 16.dp, bottom = 6.dp).height(12.dp), contentAlignment = Alignment.Center) {
+        Box(Modifier.fillMaxWidth().height(1.dp).background(Color(0xff2e3035)))
+        Text(label, Modifier.background(Panel).padding(horizontal = 6.dp), color = ChatMuted, fontFamily = Inter,
+            fontWeight = FontWeight.SemiBold, fontSize = 12.sp, lineHeight = 12.sp)
+    }
+}
+
+@Composable
+@OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
+private fun ChatMessage(model: RoomModel, item: ChatItem, head: Boolean, locale: java.util.Locale, longPress: () -> Unit) {
+    val time = remember(item.createdAt, locale) {
+        if (item.createdAt > 0) java.text.DateFormat.getTimeInstance(java.text.DateFormat.SHORT, locale).format(java.util.Date(item.createdAt)) else ""
+    }
+    val replying = item.reply.isNotEmpty() || item.replyAuthor != null
+    Box(Modifier.fillMaxWidth().padding(top = if (head) 17.dp else 0.dp)
+        .combinedClickable(onClick = {}, onLongClick = longPress, onLongClickLabel = tr("Opções da mensagem", "Message options"))
+        .padding(start = 72.dp, end = 16.dp, top = 2.dp, bottom = 2.dp).heightIn(min = 22.dp)) {
+        if (head) Avatar(item.author, 40, Modifier.offset(x = (-56).dp, y = if (replying) 22.dp else 0.dp), outline = null)
+        Column {
+            // Curved line from the avatar up to the replied message (.chat-reply-ref::before).
+            if (head && replying) Row(Modifier.padding(bottom = 2.dp).drawBehind {
+                val stroke = 2.dp.toPx()
+                val radius = 6.dp.toPx()
+                val left = -36.dp.toPx() + stroke / 2
+                val top = size.height / 2 + stroke / 2
+                val path = androidx.compose.ui.graphics.Path().apply {
+                    moveTo(left, top + 12.dp.toPx())
+                    lineTo(left, top + radius)
+                    quadraticTo(left, top, left + radius, top)
+                    lineTo(left + 30.dp.toPx(), top)
+                }
+                drawPath(path, Color(0xff4e5058), style = androidx.compose.ui.graphics.drawscope.Stroke(stroke))
+            }, verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                item.replyAuthor?.let {
+                    Avatar(it, 16, outline = null)
+                    Text("@" + it.name, color = if (it.color.isBlank()) ChatMuted else personColor(it), fontFamily = Inter,
+                        fontWeight = FontWeight.SemiBold, fontSize = 13.sp, maxLines = 1)
+                }
+                Text(item.reply.ifEmpty { tr("Clique para ver o anexo", "Click to see attachment") }, color = ChatMuted.copy(alpha = .85f),
+                    fontFamily = Inter, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+            if (head) Row(verticalAlignment = Alignment.Bottom, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(item.author.name, Modifier.weight(1f, fill = false), color = if (item.author.color.isBlank()) ChatTitle else personColor(item.author),
+                    fontFamily = Inter, fontWeight = FontWeight.SemiBold, fontSize = 15.sp, lineHeight = 20.6.sp,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis)
+                if (time.isNotEmpty()) Text(time, color = ChatFaint, fontFamily = Inter, fontSize = 12.sp, lineHeight = 16.5.sp,
+                    modifier = Modifier.padding(bottom = 1.dp))
+            }
+            if (isGiphy(item.content)) AnimatedGif(item.content, null, Modifier.padding(top = 4.dp).widthIn(max = 400.dp)
+                .heightIn(max = 300.dp).clip(RoundedCornerShape(8.dp)))
+            else if (item.content.isNotEmpty()) {
+                val jumbo = item.content.length <= 24 && item.content.none { it.isLetterOrDigit() || it.isWhitespace() } &&
+                    item.content.codePoints().anyMatch { Character.getType(it) == Character.OTHER_SYMBOL.toInt() }
+                Text(buildAnnotatedString {
+                    append(item.content)
+                    if (item.edited) withStyle(SpanStyle(color = ChatFaint, fontSize = 11.sp)) { append(" " + tr("(editado)", "(edited)")) }
+                }, color = ChatText, fontFamily = Inter, fontSize = if (jumbo) 44.sp else 15.sp, lineHeight = if (jumbo) 52.8.sp else 20.6.sp)
+            }
+            item.attachments.forEach { attachment -> AttachmentImage(model, attachment) }
+            if (item.reactions.isNotEmpty()) FlowRow(Modifier.padding(top = 4.dp), horizontalArrangement = Arrangement.spacedBy(4.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                item.reactions.forEach { reaction ->
+                    Row(Modifier.height(26.dp).clip(RoundedCornerShape(8.dp))
+                        .background(if (reaction.mine) Accent.copy(alpha = .15f) else Color(0xff232428))
+                        .border(1.dp, if (reaction.mine) Accent else Color.Transparent, RoundedCornerShape(8.dp))
+                        .clickable { model.chatReact(item, reaction.emoji) }.padding(horizontal = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text(reaction.emoji, fontSize = 16.sp, lineHeight = 16.sp)
+                        Text(reaction.count.toString(), color = if (reaction.mine) Color(0xffffd6df) else ChatMuted, fontFamily = Inter,
+                            fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/** Long-press menu for a message: quick reactions plus the web toolbar's actions, as a bottom sheet. */
+@Composable
+private fun ChatActions(item: ChatItem, close: () -> Unit, react: (String) -> Unit, reply: () -> Unit,
+    copy: (() -> Unit)?, edit: (() -> Unit)?, delete: (() -> Unit)?) {
+    val addReaction = tr("Adicionar reação", "Add reaction")
+    Dialog(onDismissRequest = close, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+        Box(Modifier.fillMaxSize().safeDrawingPadding().clickable(interactionSource = remember { androidx.compose.foundation.interaction.MutableInteractionSource() },
+            indication = null, onClick = close)) {
+            Column(Modifier.align(Alignment.BottomCenter).padding(10.dp).widthIn(max = 440.dp).fillMaxWidth()
+                .clip(RoundedCornerShape(12.dp)).background(Color(0xff1a1b1f)).pointerInput(Unit) { detectTapGestures { } }
+                .padding(vertical = 8.dp)) {
+                Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp), horizontalArrangement = Arrangement.SpaceBetween) {
+                    QUICK_REACTIONS.forEach { emoji ->
+                        Box(Modifier.size(44.dp).clip(CircleShape).background(Color(0xff232428)).clickable { react(emoji) }
+                            .semantics { contentDescription = "$addReaction $emoji" },
+                            contentAlignment = Alignment.Center) { Text(emoji, fontSize = 22.sp) }
+                    }
+                }
+                Box(Modifier.padding(vertical = 8.dp).fillMaxWidth().height(1.dp).background(Line))
+                Column(Modifier.padding(horizontal = 8.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    MenuRow(tr("Responder", "Reply"), run = reply)
+                    edit?.let { MenuRow(tr("Editar", "Edit"), run = it) }
+                    copy?.let { MenuRow(tr("Copiar texto", "Copy text"), run = it) }
+                    delete?.let { MenuRow(tr("Apagar mensagem", "Delete message"), danger = true, run = it) }
+                }
+            }
+        }
+    }
+}
+
 @Composable
 private fun GifPicker(model: RoomModel, close: () -> Unit, choose: (GifEntry) -> Unit) {
     var query by remember { mutableStateOf("") }
-    var data by remember { mutableStateOf(emptyList<GifEntry>()) }
+    var data by remember { mutableStateOf<List<GifEntry>?>(null) }
     var error by remember { mutableStateOf<String?>(null) }
+    val failed = tr("Não foi possível buscar GIFs agora.", "Couldn’t search GIFs right now.")
     LaunchedEffect(query) {
         kotlinx.coroutines.delay(350)
         try { data = model.gifs(query); error = null }
         catch (e: kotlinx.coroutines.CancellationException) { throw e }
-        catch (e: Exception) { error = e.message }
+        catch (e: Exception) { error = e.message ?: failed }
     }
     Dialog(onDismissRequest = close) {
-        Column(Modifier.fillMaxWidth().heightIn(max = 430.dp).clip(RoundedCornerShape(12.dp)).background(Card).padding(12.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Field(query, { query = it.take(50) }, tr("Pesquisar no GIPHY", "Search GIPHY"), Modifier.fillMaxWidth())
-            if (error != null) Label(error.orEmpty(), color = Muted)
-            else LazyColumn(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                items(data.chunked(2)) { row ->
+        Column(Modifier.fillMaxWidth().heightIn(max = 440.dp).clip(RoundedCornerShape(8.dp)).background(ChatInput)
+            .border(1.dp, Color(0xff2b2d31), RoundedCornerShape(8.dp))) {
+            BasicTextField(query, { query = it.take(50) }, Modifier.padding(12.dp).fillMaxWidth().height(32.dp)
+                .clip(RoundedCornerShape(4.dp)).background(Color(0xff111214))
+                .semantics { contentDescription = "GIPHY" },
+                singleLine = true, cursorBrush = SolidColor(ChatText),
+                textStyle = TextStyle(color = ChatText, fontFamily = Inter, fontSize = 14.sp),
+                decorationBox = { inner ->
+                    Box(Modifier.fillMaxSize().padding(horizontal = 10.dp), contentAlignment = Alignment.CenterStart) {
+                        if (query.isEmpty()) Text(tr("Pesquisar no GIPHY", "Search GIPHY"), color = ChatFaint, fontFamily = Inter, fontSize = 14.sp)
+                        inner()
+                    }
+                })
+            HorizontalDivider(color = Color(0xff2b2d31))
+            val list = data
+            val note = when {
+                error != null -> error
+                list == null -> tr("Carregando...", "Loading...")
+                list.isEmpty() -> tr("Nenhum GIF encontrado.", "No GIFs found.")
+                else -> null
+            }
+            if (note != null) Text(note, Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 40.dp), color = ChatMuted,
+                fontFamily = Inter, fontSize = 14.sp, lineHeight = 21.sp, textAlign = TextAlign.Center)
+            else LazyColumn(contentPadding = PaddingValues(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                items(list.orEmpty().chunked(2)) { row ->
                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         row.forEach { item ->
                             AnimatedGif(item.preview, item.title, Modifier.weight(1f).height(104.dp)
-                                .clip(RoundedCornerShape(5.dp)).clickable { choose(item) })
+                                .clip(RoundedCornerShape(6.dp)).background(Color(0xff2b2d31)).clickable { choose(item) })
                         }
+                        if (row.size == 1) Spacer(Modifier.weight(1f))
                     }
                 }
             }
@@ -818,13 +1100,23 @@ private fun AnimatedGif(data: Any, description: String?, modifier: Modifier) {
 @Composable
 private fun AttachmentImage(model: RoomModel, file: Attachment) {
     var image by remember(file.hash) { mutableStateOf<ByteArray?>(null) }
+    var loading by remember(file.hash) { mutableStateOf(true) }
     var request by remember(file.hash) { mutableIntStateOf(0) }
-    LaunchedEffect(file.hash, request) { image = model.attachment(file) }
+    LaunchedEffect(file.hash, request) { loading = true; image = model.attachment(file); loading = false }
     val bytes = image
-    if (bytes != null) AnimatedGif(bytes, file.name, Modifier.widthIn(max = 245.dp).height(150.dp))
-    else Label(file.name, color = Muted, size = 12, modifier = Modifier.clickable { request++ }.padding(vertical = 5.dp))
+    when {
+        bytes != null -> AnimatedGif(bytes, file.name, Modifier.padding(top = 4.dp).widthIn(max = 400.dp).heightIn(max = 300.dp)
+            .clip(RoundedCornerShape(8.dp)))
+        loading -> Box(Modifier.padding(top = 4.dp).size(160.dp, 90.dp).clip(RoundedCornerShape(8.dp)).background(ChatInput),
+            contentAlignment = Alignment.Center) {
+            CircularProgressIndicator(Modifier.size(24.dp), color = ChatMuted, strokeWidth = 2.dp)
+        }
+        else -> Text(tr("Clique para ver o anexo", "Click to see attachment"), Modifier.clickable { request++ }.padding(vertical = 4.dp),
+            color = ChatMuted, fontFamily = Inter, fontSize = 13.sp)
+    }
 }
 
+// Settings, like the web (settings.css): navigation list, then one page at a time on phones.
 @Composable
 private fun Settings(model: RoomModel, selected: String, select: (String) -> Unit, close: () -> Unit, profile: () -> Unit) {
     val account = tr("Minha conta", "My account")
@@ -840,77 +1132,106 @@ private fun Settings(model: RoomModel, selected: String, select: (String) -> Uni
         Box(Modifier.fillMaxSize().clickable(interactionSource = remember { androidx.compose.foundation.interaction.MutableInteractionSource() }, indication = null, onClick = close))
         val listVisible = !narrow || selected == "list"
         Row(Modifier.padding(if (narrow) 0.dp else 24.dp).widthIn(max = 1180.dp).heightIn(max = 860.dp)
-            .fillMaxSize().clip(RoundedCornerShape(if (narrow) 0.dp else 16.dp)).background(Panel)
+            .fillMaxSize().clip(RoundedCornerShape(if (narrow) 0.dp else 16.dp)).background(Color(0xff121315))
             .pointerInput(Unit) { detectTapGestures { } }) {
             if (listVisible) Column((if (narrow) Modifier.fillMaxWidth() else Modifier.width(272.dp))
-                .fillMaxHeight().background(Background).verticalScroll(rememberScrollState()).padding(16.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    model.user?.let { Avatar(it, 44, Modifier.clickable(onClick = profile)) }
-                    Column(Modifier.weight(1f).padding(horizontal = 12.dp)) {
-                        Label(model.user?.name.orEmpty(), weight = FontWeight.Bold)
-                        Label(tr("Editar perfil", "Edit profile"), Modifier.clickable(onClick = profile), Muted, 12)
+                .fillMaxHeight().background(SettingsNav).padding(16.dp)) {
+                Column(Modifier.weight(1f).verticalScroll(rememberScrollState())) {
+                    Row(Modifier.fillMaxWidth().padding(start = 8.dp, top = 2.dp, bottom = 16.dp), verticalAlignment = Alignment.CenterVertically) {
+                        model.user?.let { Avatar(it, 44, Modifier.clickable(onClick = profile), background = Card, outline = null) }
+                        Column(Modifier.weight(1f).padding(horizontal = 12.dp)) {
+                            model.user?.let { Label(it.name, size = 15, weight = FontWeight.Bold, color = personColor(it), maxLines = 1) }
+                            Label(tr("Ver perfil", "View profile"), Modifier.clickable(onClick = profile), Muted, 13, FontWeight.Medium)
+                        }
+                        if (narrow) Box(Modifier.size(36.dp).clip(CircleShape).border(2.dp, Muted, CircleShape).clickable(onClick = close),
+                            contentAlignment = Alignment.Center) {
+                            Svg(R.drawable.web_close, tr("Fechar", "Close"), Muted, 18)
+                        }
                     }
-                    if (narrow) IconAction(Icons.Outlined.Close, tr("Fechar", "Close"), close)
-                }
-                Spacer(Modifier.height(12.dp))
-                Field(search, { search = it }, tr("Buscar", "Search"), Modifier.fillMaxWidth())
-                tabs.filter { it.second.contains(search, ignoreCase = true) }.forEach { (id, label) ->
-                    Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp))
-                        .background(if (!narrow && page == id) Card else Color.Transparent)
-                        .clickable { select(id) }.padding(12.dp), verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                        Glyph(when (id) { "account" -> Icons.Outlined.Person; "voice" -> Icons.Outlined.Mic; else -> Icons.Outlined.ScreenShare }, null)
-                        Label(label, Modifier.weight(1f), weight = FontWeight.Medium)
-                        if (narrow) Glyph(Icons.Outlined.ChevronRight, null, Muted, 18)
+                    SearchField(search, { search = it }, tr("Buscar", "Search"))
+                    Spacer(Modifier.height(12.dp))
+                    @Composable fun Link(id: String, label: String, icon: Int, danger: Boolean = false, run: () -> Unit) {
+                        val active = !narrow && page == id
+                        Row(Modifier.fillMaxWidth().height(43.dp).clip(RoundedCornerShape(8.dp))
+                            .background(if (active) TextColor.copy(alpha = .09f) else Color.Transparent)
+                            .clickable(onClick = run).padding(horizontal = 10.dp), verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                            val color = if (active) TextColor else Muted
+                            Svg(icon, null, color, 18)
+                            Label(label, Modifier.weight(1f), color, 15, FontWeight.Medium, maxLines = 1)
+                            if (narrow && !danger) Glyph(Icons.Outlined.ChevronRight, null, Soft, 18)
+                        }
+                    }
+                    val shown = tabs.filter { it.second.contains(search, ignoreCase = true) }.map { it.first }
+                    if ("account" in shown) Link("account", account, R.drawable.web_person) { select("account") }
+                    if ("voice" in shown || "share" in shown) Label(tr("Configurações do app", "App settings"),
+                        Modifier.padding(start = 10.dp, end = 10.dp, top = 14.dp, bottom = 6.dp), Soft, 12, FontWeight.SemiBold)
+                    if ("voice" in shown) Link("voice", voice, R.drawable.web_mic) { select("voice") }
+                    if ("share" in shown) Link("share", share, R.drawable.web_monitor) { select("share") }
+                    if (search.isBlank()) {
+                        Box(Modifier.padding(10.dp).fillMaxWidth().height(1.dp).background(Hairline))
+                        Link("logout", tr("Sair da conta", "Sign out"), R.drawable.web_logout, danger = true) { model.logout(); close() }
                     }
                 }
+                Label("kScreen", Modifier.padding(start = 10.dp, end = 10.dp, top = 14.dp, bottom = 2.dp), Soft, 12, FontWeight.Bold)
             }
             if (!narrow || !listVisible) Column(Modifier.weight(1f).fillMaxHeight()) {
-                Row(Modifier.fillMaxWidth().height(56.dp).padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
-                    if (narrow) IconAction(Icons.Outlined.ArrowBack, tr("Voltar", "Back"), { select("list") })
-                    Label(current, Modifier.weight(1f), size = 17, weight = FontWeight.Bold)
-                    if (!narrow) IconAction(Icons.Outlined.Close, tr("Fechar", "Close"), close)
+                Row(Modifier.fillMaxWidth().height(56.dp).padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (narrow) IconAction(R.drawable.web_chevron_left, tr("Voltar", "Back"), { select("list") }, size = 40, glyph = 20, radius = 20)
+                    Label(current, Modifier.weight(1f), size = 17, weight = FontWeight.Bold, maxLines = 1)
+                    if (!narrow) Box(Modifier.size(36.dp).clip(CircleShape).border(2.dp, Muted, CircleShape).clickable(onClick = close),
+                        contentAlignment = Alignment.Center) { Svg(R.drawable.web_close, tr("Fechar", "Close"), Muted, 18) }
                 }
-                HorizontalDivider(color = Line)
+                Box(Modifier.fillMaxWidth().height(1.dp).background(Hairline))
                 key(page) {
                     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())
-                        .padding(horizontal = if (narrow) 16.dp else 32.dp, vertical = 20.dp),
-                        verticalArrangement = Arrangement.spacedBy(18.dp)) {
+                        .padding(horizontal = if (narrow) 16.dp else 32.dp)) {
                         when (page) {
-                            "account" -> {
-                                model.user?.let { Profile ->
+                            "account" -> SettingsBlock(first = true) {
+                                model.user?.let { me ->
                                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                                        Avatar(Profile, 52)
-                                        Label(Profile.name, size = 17, weight = FontWeight.Bold)
+                                        Avatar(me, 52, outline = null)
+                                        Label(me.name, size = 17, weight = FontWeight.Bold, color = personColor(me))
                                     }
                                 }
-                                Action(tr("Editar perfil", "Edit profile"), profile, color = Card)
-                                Action(tr("Sair da conta", "Sign out"), { model.logout(); close() }, color = Card)
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    SheetButton(tr("Editar perfil", "Edit profile"), profile, accent = true)
+                                    SheetButton(tr("Sair da conta", "Sign out"), { model.logout(); close() })
+                                }
                             }
                             "voice" -> {
-                                SettingRow(tr("Áudio da sala", "Room audio"), tr("Silencia as vozes sem alterar o áudio da transmissão.", "Mute voices while keeping stream audio.")) {
-                                    Switch(model.deafened, { model.deafen() })
+                                SettingsBlock(first = true) {
+                                    SettingRow(tr("Áudio da sala", "Room audio"), tr("Silencia as vozes sem alterar o áudio da transmissão.", "Mute voices while keeping stream audio.")) {
+                                        KSwitch(model.deafened, tr("Áudio da sala", "Room audio")) { model.deafen() }
+                                    }
                                 }
-                                Label(tr("Microfone e câmera", "Microphone and camera"), size = 15, weight = FontWeight.Bold)
-                                Label(tr("Use os controles da chamada para ligar o microfone ou a câmera.", "Use the call controls to turn the microphone or camera on."), color = Muted)
+                                SettingsBlock(tr("Microfone e câmera", "Microphone and camera")) {
+                                    Label(tr("Use os controles da chamada para ligar o microfone ou a câmera.", "Use the call controls to turn the microphone or camera on."),
+                                        color = Muted, size = 13, maxLines = 4)
+                                }
                             }
                             else -> {
-                                Label(tr("Qualidade da transmissão", "Stream quality"), size = 17, weight = FontWeight.Bold)
-                                Label(tr("Resolução", "Resolution"), color = Muted)
-                                Segments(listOf(480 to "480p", 720 to "720p", 1080 to "1080p", 1440 to "1440p", 0 to tr("Fonte", "Source")),
-                                    model.quality.resolution) { model.chooseQuality(model.quality.copy(resolution = it)) }
-                                Label(tr("Quadros por segundo", "Frame rate"), color = Muted)
-                                Segments(listOf(15 to "15 FPS", 30 to "30 FPS", 60 to "60 FPS"),
-                                    model.quality.fps) { model.chooseQuality(model.quality.copy(fps = it)) }
-                                HorizontalDivider(color = Line)
-                                SettingRow("Instant Replay", tr("Guarda o vídeo dos últimos segundos da sua transmissão.", "Keeps the last seconds of your stream video.")) {
-                                    Switch(model.replayEnabled, { model.replaySettings(enabled = it) })
+                                SettingsBlock(tr("Qualidade da transmissão", "Stream quality"), first = true) {
+                                    FieldLabel(tr("Resolução", "Resolution"))
+                                    Segments(listOf(480 to "480p", 720 to "720p", 1080 to "1080p", 1440 to "1440p", 0 to tr("Fonte", "Source")),
+                                        model.quality.resolution, settings = true) { model.chooseQuality(model.quality.copy(resolution = it)) }
+                                    Label(tr("“Fonte” mantém a resolução da tela compartilhada.", "“Source” keeps the shared screen’s resolution."), color = Muted, size = 13, maxLines = 4)
+                                    Spacer(Modifier.height(8.dp))
+                                    FieldLabel(tr("Taxa de quadros", "Frame rate"))
+                                    Segments(listOf(15 to "15 FPS", 30 to "30 FPS", 60 to "60 FPS"),
+                                        model.quality.fps, settings = true) { model.chooseQuality(model.quality.copy(fps = it)) }
+                                    Label(tr("60 FPS para jogos e vídeos; 15 FPS economiza internet.", "60 FPS for games and videos; 15 FPS saves bandwidth."), color = Muted, size = 13, maxLines = 4)
                                 }
-                                if (model.replayEnabled) {
-                                    Label(tr("Duração do clipe", "Clip length"), color = Muted)
-                                    Segments(listOf(15 to "15 s", 30 to "30 s", 60 to "60 s"), model.replaySeconds) {
-                                        model.replaySettings(seconds = it)
+                                SettingsBlock("Instant Replay") {
+                                    SettingRow("Instant Replay", tr("Guarda o vídeo dos últimos segundos da sua transmissão.", "Keeps the last seconds of your stream video.")) {
+                                        KSwitch(model.replayEnabled, "Instant Replay") { model.replaySettings(enabled = it) }
+                                    }
+                                    if (model.replayEnabled) {
+                                        FieldLabel(tr("Duração do clipe", "Clip length"))
+                                        Segments(listOf(15 to "15 s", 30 to "30 s", 60 to "60 s"), model.replaySeconds, settings = true) {
+                                            model.replaySettings(seconds = it)
+                                        }
                                     }
                                 }
                             }
@@ -922,17 +1243,70 @@ private fun Settings(model: RoomModel, selected: String, select: (String) -> Uni
     }
 }
 
+/** One section of a settings page: optional 18 dp title, 22 dp padding, hairline above all but the first. */
+@Composable
+private fun SettingsBlock(title: String? = null, first: Boolean = false, content: @Composable ColumnScope.() -> Unit) {
+    if (!first) Box(Modifier.fillMaxWidth().height(1.dp).background(Hairline))
+    Column(Modifier.fillMaxWidth().padding(vertical = 22.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        title?.let { Label(it, Modifier.padding(bottom = 6.dp), size = 18, weight = FontWeight.Bold) }
+        content()
+    }
+}
+
+@Composable
+private fun FieldLabel(text: String) = Label(text, size = 15, weight = FontWeight.SemiBold)
+
 @Composable
 private fun SettingRow(title: String, hint: String, control: @Composable () -> Unit) {
-    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-            Label(title, weight = FontWeight.SemiBold)
-            Label(hint, color = Muted, size = 12)
+    Row(Modifier.fillMaxWidth().padding(vertical = 2.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(16.dp)) {
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+            Label(title, size = 15, weight = FontWeight.SemiBold)
+            Text(hint, color = Muted, fontFamily = Inter, fontSize = 13.sp, lineHeight = 18.2.sp)
         }
         control()
     }
 }
 
+/** The web's .k-switch: 36x20 pill, #4e5058 off, accent on, 16 dp white knob. */
+@Composable
+private fun KSwitch(checked: Boolean, label: String, change: (Boolean) -> Unit) {
+    val offset by androidx.compose.animation.core.animateDpAsState(if (checked) 18.dp else 2.dp, label = "switch")
+    Box(Modifier.size(36.dp, 20.dp).clip(RoundedCornerShape(999.dp)).background(if (checked) Accent else SwitchOff)
+        .toggleable(value = checked, role = androidx.compose.ui.semantics.Role.Switch, onValueChange = change)
+        .semantics { contentDescription = label }) {
+        Box(Modifier.offset(x = offset, y = 2.dp).size(16.dp).clip(CircleShape).background(Color.White))
+    }
+}
+
+@Composable
+private fun SearchField(value: String, change: (String) -> Unit, hint: String) {
+    BasicTextField(value, change, Modifier.fillMaxWidth().height(38.dp).clip(RoundedCornerShape(8.dp)).background(FieldBackground)
+        .border(1.dp, Line, RoundedCornerShape(8.dp)).semantics { contentDescription = hint },
+        singleLine = true, cursorBrush = SolidColor(Accent),
+        textStyle = TextStyle(color = TextColor, fontFamily = Inter, fontSize = 14.sp, fontWeight = FontWeight.Medium),
+        decorationBox = { inner ->
+            Row(Modifier.fillMaxSize().padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Svg(R.drawable.web_search, null, Muted, 16)
+                Box(Modifier.weight(1f)) {
+                    if (value.isEmpty()) Text(hint, color = Muted, fontFamily = Inter, fontSize = 14.sp, fontWeight = FontWeight.Medium)
+                    inner()
+                }
+            }
+        })
+}
+
+/** Label (13 dp), the control, then an optional muted hint, 8 dp apart (.plm-field). */
+@Composable
+private fun FormGroup(label: String, hint: String? = null, content: @Composable () -> Unit) {
+    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Label(label, size = 13)
+        content()
+        hint?.let { Label(it, color = Muted, size = 12, maxLines = 3) }
+    }
+}
+
+// Modal like the web .plm-modal: bottom sheet on phones, centered card on wider screens.
 @Composable
 private fun Sheet(title: String, close: () -> Unit, confirmLabel: String, confirm: () -> Unit,
     enabled: Boolean = true, maxCardWidth: Int = 560, body: @Composable ColumnScope.() -> Unit) {
@@ -945,35 +1319,60 @@ private fun Sheet(title: String, close: () -> Unit, confirmLabel: String, confir
                 indication = null, onClick = close))
             Column(Modifier.align(if (small) Alignment.BottomCenter else Alignment.Center)
                 .padding(horizontal = 16.dp, vertical = if (small) 10.dp else 20.dp)
-                .widthIn(max = maxCardWidth.dp).fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(Card)
+                .widthIn(max = maxCardWidth.dp).fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(SheetBackground)
                 .pointerInput(Unit) { detectTapGestures { } }.verticalScroll(rememberScrollState())) {
-                Label(title, Modifier.padding(start = inset, end = inset, top = 20.dp, bottom = 16.dp),
-                    size = if (smallTitle) 22 else 28, weight = FontWeight.Bold)
-                HorizontalDivider(color = Line)
-                Column(Modifier.fillMaxWidth().padding(horizontal = inset, vertical = 22.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(title, Modifier.padding(start = inset, end = inset, top = 20.dp, bottom = 16.dp), color = TextColor, fontFamily = Inter,
+                    fontWeight = FontWeight.ExtraBold, fontSize = if (smallTitle) 22.sp else 28.sp,
+                    letterSpacing = if (smallTitle) (-0.22).sp else (-0.28).sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                Box(Modifier.fillMaxWidth().height(1.dp).background(Hairline))
+                Column(Modifier.fillMaxWidth().padding(start = inset, end = inset, top = 22.dp, bottom = 24.dp),
+                    verticalArrangement = Arrangement.spacedBy(14.dp)) {
                     CompositionLocalProvider(LocalFormField provides true) { body() }
                 }
-                HorizontalDivider(color = Line)
-                Row(Modifier.fillMaxWidth().padding(horizontal = inset, vertical = 16.dp),
+                Box(Modifier.fillMaxWidth().height(1.dp).background(Hairline))
+                Row(Modifier.fillMaxWidth().padding(start = inset, end = inset, top = 16.dp, bottom = 18.dp),
                     horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End)) {
-                    Action(tr("Cancelar", "Cancel"), close, Modifier.widthIn(min = 88.dp), color = Color.Transparent, height = 36, fontSize = 14)
-                    Action(confirmLabel, confirm, Modifier.widthIn(min = 88.dp), color = Accent, height = 36, enabled = enabled, fontSize = 14)
+                    SheetButton(tr("Cancelar", "Cancel"), close)
+                    SheetButton(confirmLabel, confirm, accent = true, enabled = enabled)
                 }
             }
         }
     }
 }
 
+/** .plm-btn: 36 dp, 6 dp corners; ghost has a faint outline, accent is filled. */
 @Composable
-private fun Segments(options: List<Pair<Int, String>>, selected: Int, choose: (Int) -> Unit) {
-    Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp)).background(Input).padding(3.dp),
-        horizontalArrangement = Arrangement.spacedBy(3.dp)) {
-        options.forEach { (value, title) ->
-            Box(Modifier.weight(1f).height(34.dp).clip(RoundedCornerShape(5.dp))
-                .background(if (value == selected) Accent.copy(alpha = .30f) else Color.Transparent).clickable { choose(value) },
-                contentAlignment = Alignment.Center) {
-                Label(title, size = 13, weight = FontWeight.Bold, color = if (value == selected) Pink else TextColor)
+private fun SheetButton(title: String, run: () -> Unit, accent: Boolean = false, enabled: Boolean = true) {
+    val shape = RoundedCornerShape(6.dp)
+    Box(Modifier.height(36.dp).clip(shape).background(if (accent) Accent.copy(alpha = if (enabled) 1f else .42f) else Color.Transparent)
+        .border(1.dp, if (accent) Accent.copy(alpha = if (enabled) 1f else 0f) else TextColor.copy(alpha = .12f), shape)
+        .clickable(enabled = enabled, onClick = run).padding(horizontal = 18.dp), contentAlignment = Alignment.Center) {
+        Label(title, size = 14, weight = if (accent) FontWeight.Bold else FontWeight.Medium,
+            color = if (accent) Color.White.copy(alpha = if (enabled) 1f else .7f) else TextColor, maxLines = 1)
+    }
+}
+
+/**
+ * Segmented choice (.plm-segmented in dialogs, .set-seg in settings): field background, 10 dp corners,
+ * 36 dp options. Settings wraps to rows of four; a shorter last row spans the width, like the web.
+ */
+@Composable
+private fun Segments(options: List<Pair<Int, String>>, selected: Int, settings: Boolean = false, choose: (Int) -> Unit) {
+    val rows = if (settings) options.chunked(4) else listOf(options)
+    Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp)).background(FieldBackground).padding(4.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        rows.forEach { row ->
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.CenterHorizontally)) {
+                row.forEach { (value, title) ->
+                    val chosen = value == selected
+                    Box(Modifier.weight(1f).height(36.dp).clip(RoundedCornerShape(7.dp))
+                        .background(if (chosen) Accent.copy(alpha = if (settings) .22f else .30f) else Color.Transparent)
+                        .selectable(chosen, role = androidx.compose.ui.semantics.Role.RadioButton) { choose(value) }
+                        .padding(horizontal = 4.dp), contentAlignment = Alignment.Center) {
+                        Label(title, size = if (settings) 14 else 13, weight = if (settings) FontWeight.SemiBold else FontWeight.Bold,
+                            color = when { chosen -> Accent; settings -> Muted; else -> TextColor }, maxLines = 1)
+                    }
+                }
             }
         }
     }
@@ -988,30 +1387,40 @@ private fun Label(text: String, modifier: Modifier = Modifier, color: Color = Te
 
 @Composable
 private fun Action(title: String, run: () -> Unit, modifier: Modifier = Modifier, color: Color = Accent,
-    height: Int = 48, enabled: Boolean = true, fontSize: Int = 15, icon: (@Composable () -> Unit)? = null) {
-    val shape = RoundedCornerShape(9.dp)
+    height: Int = 48, enabled: Boolean = true, fontSize: Int = 15, radius: Int = 9, gap: Int = 10,
+    icon: (@Composable () -> Unit)? = null) {
+    val shape = RoundedCornerShape(radius.dp)
     Row(modifier.height(height.dp).clip(shape).background(color.copy(alpha = if (enabled) color.alpha else .42f))
         .then(if (color == Color.Transparent) Modifier.border(1.dp, Line, shape) else Modifier)
         .clickable(enabled = enabled, onClick = run).padding(horizontal = 12.dp),
-        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.CenterHorizontally)) {
+        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(gap.dp, Alignment.CenterHorizontally)) {
         icon?.invoke()
         Label(title, size = fontSize, weight = FontWeight.SemiBold, color = Color.White, maxLines = 2)
     }
 }
 
+/** Text field. Home: the room code box (#2a2a2a); dialogs (LocalFormField): .plm-input; elsewhere a plain input. */
 @Composable
 private fun Field(value: String, change: (String) -> Unit, hint: String, modifier: Modifier = Modifier,
     center: Boolean = false, password: Boolean = false, description: String = hint, home: Boolean = false,
     done: (() -> Unit)? = null) {
     val form = LocalFormField.current
     var focused by remember { mutableStateOf(false) }
-    val shape = RoundedCornerShape(9.dp)
+    val shape = RoundedCornerShape(if (form) 10.dp else 9.dp)
+    val border = when {
+        focused && form -> Accent.copy(alpha = .55f)
+        focused -> Pink
+        home -> Color(0xff363636)
+        form -> Color.Transparent
+        else -> Line
+    }
+    val size = if (form) 14.sp else 15.sp
     BasicTextField(value, change, modifier.onFocusChanged { focused = it.isFocused }.height(if (form) 38.dp else 48.dp)
-        .clip(shape).background(if (home) Color(0xff2a2a2a) else if (form) Color(0xff080809) else Input)
-        .border(1.dp, if (focused) Pink else if (home) Color(0xff363636) else if (form) Color.Transparent else Line, shape)
+        .clip(shape).background(if (home) Color(0xff2a2a2a) else if (form) FieldBackground else Input)
+        .border(1.dp, border, shape)
         .then(Modifier.semantics { contentDescription = description }),
-        textStyle = TextStyle(color = TextColor, fontFamily = if (center) FontFamily.Monospace else Inter,
-            fontSize = 15.sp, textAlign = if (center) TextAlign.Center else TextAlign.Start,
+        textStyle = TextStyle(color = if (home) Color.White else TextColor, fontFamily = if (center) FontFamily.Monospace else Inter,
+            fontSize = size, textAlign = if (center) TextAlign.Center else TextAlign.Start,
             letterSpacing = if (center) 1.sp else 0.sp),
         singleLine = true, cursorBrush = SolidColor(Accent),
         keyboardOptions = KeyboardOptions(keyboardType = if (password) KeyboardType.Password else KeyboardType.Text,
@@ -1019,10 +1428,10 @@ private fun Field(value: String, change: (String) -> Unit, hint: String, modifie
         keyboardActions = KeyboardActions(onDone = { done?.invoke() }),
         visualTransformation = if (password) PasswordVisualTransformation() else VisualTransformation.None,
         decorationBox = { inner ->
-            Box(Modifier.fillMaxSize().padding(horizontal = 12.dp),
+            Box(Modifier.fillMaxSize().padding(horizontal = if (form) 14.dp else 12.dp),
                 contentAlignment = if (center) Alignment.Center else Alignment.CenterStart) {
-                if (value.isEmpty()) Text(hint, color = Soft, fontFamily = if (center) FontFamily.Monospace else Inter,
-                    textAlign = if (center) TextAlign.Center else TextAlign.Start, fontSize = 15.sp,
+                if (value.isEmpty()) Text(hint, color = if (home) Color(0xff5d5d5d) else Soft, fontFamily = if (center) FontFamily.Monospace else Inter,
+                    textAlign = if (center) TextAlign.Center else TextAlign.Start, fontSize = size,
                     letterSpacing = if (center) 1.sp else 0.sp)
                 inner()
             }
@@ -1030,7 +1439,7 @@ private fun Field(value: String, change: (String) -> Unit, hint: String, modifie
 }
 
 @Composable
-private fun Avatar(person: Person, size: Int, modifier: Modifier = Modifier) {
+private fun Avatar(person: Person, size: Int, modifier: Modifier = Modifier, background: Color = Input, outline: Color? = Line) {
     val model = when {
         person.avatar.startsWith("/") -> BuildConfig.SERVER + person.avatar
         person.avatar.startsWith("https://") -> person.avatar
@@ -1038,7 +1447,8 @@ private fun Avatar(person: Person, size: Int, modifier: Modifier = Modifier) {
     }
     val bundled = person.avatar.removePrefix("/avatars/").removeSuffix(".jpg").toIntOrNull()
         ?.let { Avatars.getOrNull(it - 1) }
-    val shape = modifier.size(size.dp).clip(CircleShape).background(Input).border(1.dp, Line, CircleShape)
+    val shape = modifier.size(size.dp).clip(CircleShape).background(background)
+        .then(if (outline != null) Modifier.border(1.dp, outline, CircleShape) else Modifier)
     if (bundled != null || model == null) {
         Image(painterResource(bundled ?: DefaultAvatar), null, shape, contentScale = ContentScale.Crop)
     } else {
@@ -1053,23 +1463,59 @@ private fun personColor(person: Person): Color = if (person.color.isBlank()) Tex
 @Composable
 private fun RowScope.Dock(content: @Composable RowScope.() -> Unit) {
     Row(Modifier.clip(RoundedCornerShape(12.dp)).background(Panel).border(1.dp, Line, RoundedCornerShape(12.dp)).padding(4.dp),
-        horizontalArrangement = Arrangement.spacedBy(3.dp), verticalAlignment = Alignment.CenterVertically, content = content)
+        horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically, content = content)
+}
+
+/** A dock button and its arrow read as one control (2 dp apart). */
+@Composable
+private fun DockSplit(content: @Composable RowScope.() -> Unit) {
+    Row(horizontalArrangement = Arrangement.spacedBy(2.dp), verticalAlignment = Alignment.CenterVertically, content = content)
 }
 
 @Composable
-private fun DockAction(icon: ImageVector, label: String, run: () -> Unit, active: Boolean = false, tint: Color = TextColor) {
-    IconAction(icon, label, run, Modifier.clip(RoundedCornerShape(8.dp)).background(if (active) Accent.copy(alpha = .20f) else Color.Transparent),
-        tint = if (active) Pink else tint, size = 38)
+private fun DockAction(icon: ImageVector, label: String, run: () -> Unit, active: Boolean = false, muted: Boolean = false) {
+    Box(Modifier.size(38.dp, 40.dp).clip(RoundedCornerShape(8.dp)).background(if (active) Accent.copy(alpha = .16f) else Color.Transparent)
+        .clickable(onClick = run).semantics { contentDescription = label }, contentAlignment = Alignment.Center) {
+        Glyph(icon, null, when { active -> Accent; muted -> Danger; else -> DockIcon }, 20)
+    }
+}
+
+/** The arrow next to a dock button. Menus open upward, so it points up while closed. */
+@Composable
+private fun DockChevron(label: String, open: Boolean, run: () -> Unit) {
+    Box(Modifier.size(22.dp, 40.dp).clip(RoundedCornerShape(8.dp)).background(if (open) Color.White.copy(alpha = .08f) else Color.Transparent)
+        .clickable(onClick = run).semantics { contentDescription = label }, contentAlignment = Alignment.Center) {
+        Svg(R.drawable.web_chevron_down, null, if (open) Color.White else Muted, 14, Modifier.rotate(if (open) 0f else 180f))
+    }
 }
 
 @Composable
 private fun DockOptions(label: String, destination: String, open: () -> Unit) {
     var expanded by remember { mutableStateOf(false) }
     Box {
-        IconAction(Icons.Outlined.ExpandLess, label, { expanded = true }, size = 22)
-        DropdownMenu(expanded, { expanded = false }, containerColor = Card) {
-            DropdownMenuItem(text = { Label(destination) }, onClick = { expanded = false; open() })
+        DockChevron(label, expanded) { expanded = true }
+        DockMenu(expanded, { expanded = false }) {
+            MenuRow(destination) { expanded = false; open() }
         }
+    }
+}
+
+/** Same surface as the web menus (.discord-context-menu): #1a1b1f, 12 dp corners, 8 dp vertical padding. */
+@Composable
+private fun DockMenu(expanded: Boolean, dismiss: () -> Unit, content: @Composable ColumnScope.() -> Unit) {
+    DropdownMenu(expanded, dismiss, containerColor = Color(0xff1a1b1f), shape = RoundedCornerShape(12.dp),
+        tonalElevation = 0.dp, shadowElevation = 8.dp, modifier = Modifier.widthIn(min = 230.dp)) {
+        Column(Modifier.padding(horizontal = 8.dp), verticalArrangement = Arrangement.spacedBy(2.dp), content = content)
+    }
+}
+
+@Composable
+private fun MenuRow(title: String, danger: Boolean = false, enabled: Boolean = true, run: () -> Unit) {
+    Box(Modifier.fillMaxWidth().heightIn(min = 40.dp).clip(RoundedCornerShape(8.dp)).clickable(enabled = enabled, onClick = run)
+        .padding(horizontal = 12.dp, vertical = 8.dp), contentAlignment = Alignment.CenterStart) {
+        Label(title, size = 15, weight = FontWeight.Medium, color = when {
+            !enabled -> TextColor.copy(alpha = .45f); danger -> Accent; else -> TextColor
+        })
     }
 }
 
@@ -1079,6 +1525,20 @@ private fun IconAction(icon: ImageVector, label: String, run: () -> Unit, modifi
     Box(modifier.size(size.dp).clip(RoundedCornerShape(8.dp)).clickable(onClick = run), contentAlignment = Alignment.Center) {
         Glyph(icon, label, tint, if (size <= 25) 17 else 21)
     }
+}
+
+/** Icon button drawn with one of the web client's SVG icons. */
+@Composable
+private fun IconAction(icon: Int, label: String, run: () -> Unit, modifier: Modifier = Modifier,
+    tint: Color = TextColor, size: Int = 40, glyph: Int = 20, radius: Int = 8) {
+    Box(modifier.size(size.dp).clip(RoundedCornerShape(radius.dp)).clickable(onClick = run), contentAlignment = Alignment.Center) {
+        Svg(icon, label, tint, glyph)
+    }
+}
+
+@Composable
+private fun Svg(icon: Int, label: String?, tint: Color, size: Int, modifier: Modifier = Modifier) {
+    Icon(painterResource(icon), label, modifier.size(size.dp), tint = tint)
 }
 
 @Composable
