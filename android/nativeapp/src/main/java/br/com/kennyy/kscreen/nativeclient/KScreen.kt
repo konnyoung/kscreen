@@ -203,8 +203,9 @@ internal fun KScreen(
     ) {
         CompositionLocalProvider(LocalGifLoader provides imageLoader) {
             val backdrop by animateColorAsState(if (room == null) HomeBackground else Background, tween(300), label = "backdrop")
+            // A fullscreen card also covers the notch (cutout) area: only its own top bar stays clear of it.
             Box(Modifier.fillMaxSize().background(backdrop)
-                .safeDrawingPadding().imePadding()) {
+                .then(if (cardFullscreen) Modifier else Modifier.safeDrawingPadding().imePadding())) {
 
                 BackHandler(room != null) { leave = true }
                 val screen = when {
@@ -538,6 +539,10 @@ private fun RoomScreen(
         }
         onDispose { if (immersive) bars?.show(WindowInsetsCompat.Type.systemBars()) }
     }
+    DisposableEffect(expanded != null) {
+        cardFullscreen = expanded != null
+        onDispose { cardFullscreen = false }
+    }
     val expandedTile = tiles.firstOrNull { it.key == expanded }
     // Like a video player: a wide stream turns the phone to landscape, a tall one to portrait.
     val fullAspect = expandedTile?.takeIf { it.person.id != "local" || !it.screen }
@@ -710,6 +715,9 @@ private fun RoomScreen(
         }
     }
 }
+
+/** A call card is in fullscreen: the app drops the system-bar and notch padding. */
+private var cardFullscreen by mutableStateOf(false)
 
 /** What the app shows: login, loading, home or a call. */
 private data class Screen(val kind: String, val room: String? = null, val user: Person? = null)
@@ -1035,7 +1043,7 @@ private fun StageCard(model: RoomModel, tile: StageTile, target: Rect, role: Rol
                 else -> person.name
             }
             Row(Modifier.background(Brush.verticalGradient(listOf(Color.Black.copy(alpha = .65f), Color.Transparent)))
-                .padding(start = 6.dp, end = 16.dp, top = 6.dp, bottom = 24.dp),
+                .windowInsetsPadding(WindowInsets.safeDrawing).padding(start = 6.dp, end = 16.dp, top = 6.dp, bottom = 24.dp),
                 verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 IconAction(R.drawable.web_fullscreen_exit, tr("Sair da tela cheia", "Exit fullscreen"), { expand(null) },
                     tint = Color.White, size = 44, glyph = 22)
