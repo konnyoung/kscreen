@@ -22,7 +22,10 @@ import io.livekit.android.room.participant.Participant
 import io.livekit.android.room.track.LocalVideoTrack
 import io.livekit.android.room.track.RemoteTrackPublication
 import io.livekit.android.room.track.Track
+import io.livekit.android.room.track.VideoEncoding
 import io.livekit.android.room.track.VideoTrack
+import livekit.org.webrtc.EglBase
+import livekit.org.webrtc.KScreenCodecs
 import io.livekit.android.room.track.screencapture.ScreenCaptureParams
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -72,6 +75,9 @@ internal class RoomModel(private val app: Application) : AndroidViewModel(app) {
     private var mediaJob: Job? = null
     private var mesh: RtcMesh? = null
     private var liveKit: Room? = null
+    /** One GL context for every SFU session: the codecs above render and encode on it. */
+    private val sfuEglLazy = lazy { EglBase.create() }
+    private val sfuEgl by sfuEglLazy
     private var recorder: NativeReplay? = null
     private var mediaKey: String? = null
     private var invitedRoom: String? = null
@@ -415,7 +421,12 @@ internal class RoomModel(private val app: Application) : AndroidViewModel(app) {
                         .setUseHardwareNoiseSuppressor(false)
                         .setUseStereoOutput(true)
                 },
-                disableCommunicationModeWorkaround = true)))
+                disableCommunicationModeWorkaround = true),
+                // The P2P hardware codecs in low latency (KScreenCodecs). LiveKit's default sent the
+                // phone screen as software VP8: 1 to 2 frames per second at 1080x2400.
+                videoEncoderFactory = KScreenCodecs.encoders(sfuEgl.eglBaseContext),
+                videoDecoderFactory = KScreenCodecs.decoders(sfuEgl.eglBaseContext),
+                eglBase = sfuEgl))
             try {
                 rtc.connect(grant.getString("url"), grant.getString("token"), ConnectOptions(autoSubscribe = false))
                 if (this.session !== session) {
@@ -519,12 +530,8 @@ internal class RoomModel(private val app: Application) : AndroidViewModel(app) {
             val track = liveKit?.localParticipant?.getTrackPublication(Track.Source.SCREEN_SHARE)?.track as? LocalVideoTrack
             // The screen's real size: right after the share starts LiveKit may still report 0x0, and a
             // 0-wide capture throws "Texture width must be positive, but was 0" (SFU rooms).
-            val screen = android.util.DisplayMetrics().also {
-                @Suppress("DEPRECATION")
-                app.getSystemService(android.view.WindowManager::class.java).defaultDisplay.getRealMetrics(it)
-            }
             val (width, height) = track?.dimensions?.takeIf { it.width > 0 && it.height > 0 }?.let { it.width to it.height }
-                ?: (screen.widthPixels to screen.heightPixels)
+                ?: screenPixels()
             if (track != null && next.resolution > 0 && width > 0 && height > 0) {
                 val ratio = (next.resolution.toFloat() / minOf(width, height)).coerceAtMost(1f)
                 // Even sizes: the hardware encoders round odd ones down.
@@ -532,6 +539,14 @@ internal class RoomModel(private val app: Application) : AndroidViewModel(app) {
                 track.capturer.changeCaptureFormat(even(width * ratio), even(height * ratio), next.fps)
             }
         }
+    }
+
+    /** The phone screen in pixels, as the screen share captures it. */
+    private fun screenPixels(): Pair<Int, Int> {
+        val metrics = android.util.DisplayMetrics()
+        @Suppress("DEPRECATION")
+        app.getSystemService(android.view.WindowManager::class.java).defaultDisplay.getRealMetrics(metrics)
+        return metrics.widthPixels to metrics.heightPixels
     }
 
     fun startScreen(data: Intent) = guarded {
@@ -542,6 +557,14 @@ internal class RoomModel(private val app: Application) : AndroidViewModel(app) {
             val peerMesh = mesh
             when {
                 rtc != null -> {
+                    // Like the site (sfu-engine publishOptions): H.264, one layer, its bitrate ceiling,
+                    // frame rate first. The hardware H.264 encoder keeps up with a phone screen.
+                    val (width, height) = screenPixels()
+                    val fps = quality.fps
+                    val bitrate = (width.toLong() * height * maxOf(fps, 40) * 0.12).toLong().coerceIn(3_000_000, 30_000_000).toInt()
+                    rtc.screenShareTrackPublishDefaults = rtc.screenShareTrackPublishDefaults.copy(
+                        videoEncoding = VideoEncoding(bitrate, fps), simulcast = false, videoCodec = "h264",
+                        degradationPreference = livekit.org.webrtc.RtpParameters.DegradationPreference.MAINTAIN_FRAMERATE)
                     val params = ScreenCaptureParams(data, notification = CallService.notice(app), onStop = ::stopScreen)
                     sharing = rtc.localParticipant.setScreenShareEnabled(true, params)
                     chooseQuality(quality)
