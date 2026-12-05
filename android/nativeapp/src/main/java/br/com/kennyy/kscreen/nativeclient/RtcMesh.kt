@@ -12,15 +12,16 @@ import livekit.org.webrtc.AudioSource
 import livekit.org.webrtc.AudioTrack
 import livekit.org.webrtc.Camera2Enumerator
 import livekit.org.webrtc.DataChannel
-import livekit.org.webrtc.DefaultVideoDecoderFactory
-import livekit.org.webrtc.DefaultVideoEncoderFactory
 import livekit.org.webrtc.EglBase
 import livekit.org.webrtc.IceCandidate
+import livekit.org.webrtc.KScreenCodecs
 import livekit.org.webrtc.MediaConstraints
 import livekit.org.webrtc.MediaStream
 import livekit.org.webrtc.MediaStreamTrack
 import livekit.org.webrtc.PeerConnection
 import livekit.org.webrtc.PeerConnectionFactory
+import livekit.org.webrtc.RtpCapabilities
+import livekit.org.webrtc.RtpParameters
 import livekit.org.webrtc.RtpReceiver
 import livekit.org.webrtc.RtpTransceiver
 import livekit.org.webrtc.ScreenCapturerAndroid
@@ -76,8 +77,8 @@ internal class RtcMesh(
     init {
         PeerConnectionFactory.initialize(PeerConnectionFactory.InitializationOptions.builder(context).createInitializationOptions())
         factory = PeerConnectionFactory.builder()
-            .setVideoEncoderFactory(DefaultVideoEncoderFactory(egl.eglBaseContext, true, true))
-            .setVideoDecoderFactory(DefaultVideoDecoderFactory(egl.eglBaseContext))
+            .setVideoEncoderFactory(KScreenCodecs.encoders(egl.eglBaseContext))
+            .setVideoDecoderFactory(KScreenCodecs.decoders(egl.eglBaseContext))
             .createPeerConnectionFactory()
     }
 
@@ -127,6 +128,7 @@ internal class RtcMesh(
             MediaStreamTrack.MediaType.MEDIA_TYPE_AUDIO, MediaStreamTrack.MediaType.MEDIA_TYPE_VIDEO).mapNotNull { type ->
             peer.pc.addTransceiver(type, init)
         }
+        preferH264(peer)
         attach(peer)
         val description = peer.pc.description(true)
         peer.pc.setDescription(description, true)
@@ -144,6 +146,7 @@ internal class RtcMesh(
                 peer.pc.setDescription(payload.description("offer"), false)
                 peer.transceivers = peer.pc.transceivers
                 peer.transceivers.forEach { it.setDirection(RtpTransceiver.RtpTransceiverDirection.SEND_RECV) }
+                preferH264(peer)
                 attach(peer)
                 flush(peer)
                 val answer = peer.pc.description(false)
@@ -172,6 +175,27 @@ internal class RtcMesh(
             "redial" -> if (myId < from) offer(from, peers[from]?.watching == true)
             "bye" -> if (peers[from]?.connectionId == conn) remove(from)
         }
+    }
+
+    // H.264 first, as the site does (preferHardwareCodecs): it is the codec phones and GPUs encode
+    // and decode in hardware, and a PC streaming with the native capture sends nothing else. The
+    // PC reads the first negotiated codec; with VP8 first it took this phone as "no H.264" and the
+    // stream stayed black. Profiles go from High down, like h264Rank on the site.
+    private fun preferH264(peer: Link) {
+        val codecs = runCatching { factory.getRtpReceiverCapabilities(MediaStreamTrack.MediaType.MEDIA_TYPE_VIDEO).codecs }
+            .getOrNull().orEmpty()
+        val (h264, rest) = codecs.partition { it.name.equals("H264", ignoreCase = true) }
+        if (h264.isEmpty()) return
+        val ordered = h264.sortedBy(::h264Rank) + rest
+        peer.transceivers.filter { it.mediaType == MediaStreamTrack.MediaType.MEDIA_TYPE_VIDEO }
+            .forEach { runCatching { it.setCodecPreferences(ordered) } }
+    }
+
+    private fun h264Rank(codec: RtpCapabilities.CodecCapability): Int {
+        val fmtp = codec.parameters.orEmpty()
+        val profile = fmtp["profile-level-id"].orEmpty().take(4).lowercase()
+        val rank = listOf("6400", "4d00", "42e0", "4200").indexOf(profile).let { if (it < 0) 5 else it }
+        return (if (fmtp["packetization-mode"] == "1") 0 else 10) + rank
     }
 
     private fun flush(peer: Link) {
@@ -277,11 +301,34 @@ internal class RtcMesh(
         val streams = peer.transceivers
         val videos = streams.filter { it.mediaType == MediaStreamTrack.MediaType.MEDIA_TYPE_VIDEO }
         val audios = streams.filter { it.mediaType == MediaStreamTrack.MediaType.MEDIA_TYPE_AUDIO }
-        videos.getOrNull(0)?.sender?.setTrack(screen?.track?.takeIf { peer.watching }, false)
+        videos.getOrNull(0)?.sender?.let { sender ->
+            val track = screen?.track?.takeIf { peer.watching }
+            sender.setTrack(track, false)
+            if (track != null) encoding(sender)
+        }
         videos.getOrNull(1)?.sender?.setTrack(camera?.track, false)
         audios.getOrNull(1)?.sender?.setTrack(micTrack?.takeIf { it.enabled() }, false)
         (audios.getOrNull(0)?.receiver?.track() as? AudioTrack)?.setEnabled(peer.id in watched)
         (audios.getOrNull(1)?.receiver?.track() as? AudioTrack)?.setEnabled(!deafened)
+    }
+
+    // The site's streamBitrate: ~0.12 bit per pixel per frame, 3 to 30 Mbps. Without a ceiling
+    // WebRTC kept a phone screen near 2.5 Mbps. Frame rate first (the site's 'motion'): a
+    // screencast source would rather drop frames to keep the resolution, which read as stutter.
+    private fun encoding(sender: livekit.org.webrtc.RtpSender) {
+        val (width, height) = screenSize()
+        val fps = quality.fps
+        val bitrate = (width.toLong() * height * maxOf(fps, 40) * 0.12).toLong().coerceIn(3_000_000, 30_000_000).toInt()
+        runCatching {
+            val params = sender.parameters
+            val first = params.encodings.firstOrNull() ?: return
+            if (first.maxBitrateBps == bitrate && first.maxFramerate == fps &&
+                params.degradationPreference == RtpParameters.DegradationPreference.MAINTAIN_FRAMERATE) return
+            first.maxBitrateBps = bitrate
+            first.maxFramerate = fps
+            params.degradationPreference = RtpParameters.DegradationPreference.MAINTAIN_FRAMERATE
+            sender.setParameters(params)
+        }
     }
 
     fun watch(ids: Set<String>) {
@@ -311,7 +358,7 @@ internal class RtcMesh(
                 override fun onStop() { scope.launch { onScreenEnded() } }
             })
             val (width, height) = screenSize()
-            screen = capture(capturer, true, width, height, quality.fps)
+            screen = capture(capturer, width, height, quality.fps)
             peers.values.forEach { attach(it); announce(it) }
         } catch (error: Exception) {
             ProjectionService.finish(context)
@@ -331,6 +378,7 @@ internal class RtcMesh(
         quality = value
         val (width, height) = screenSize()
         screen?.capturer?.changeCaptureFormat(width, height, value.fps)
+        if (screen != null) peers.values.forEach(::attach)
     }
 
     private fun screenSize(): Pair<Int, Int> {
@@ -355,7 +403,7 @@ internal class RtcMesh(
             val cameras = Camera2Enumerator(context)
             val device = cameras.deviceNames.firstOrNull(cameras::isFrontFacing) ?: cameras.deviceNames.firstOrNull()
             val capturer = device?.let { cameras.createCapturer(it, null) } ?: error("Câmera indisponível.")
-            camera = capture(capturer, false, 640, 480, 30)
+            camera = capture(capturer, 640, 480, 30)
         } else {
             val old = camera
             camera = null
@@ -365,8 +413,10 @@ internal class RtcMesh(
         peers.values.forEach { attach(it); announce(it) }
     }
 
-    private fun capture(capturer: VideoCapturer, isScreen: Boolean, width: Int, height: Int, fps: Int): Capture {
-        val source = factory.createVideoSource(isScreen)
+    private fun capture(capturer: VideoCapturer, width: Int, height: Int, fps: Int): Capture {
+        // Not a "screencast" source: that mode trades frames for sharpness, and a phone screen
+        // (games, video) reads better smooth. The sender keeps the frame rate (encoding).
+        val source = factory.createVideoSource(false)
         val helper = checkNotNull(SurfaceTextureHelper.create("kScreen capture", egl.eglBaseContext))
         var track: VideoTrack? = null
         try {

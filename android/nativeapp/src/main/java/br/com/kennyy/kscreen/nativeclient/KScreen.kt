@@ -10,6 +10,24 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.Crossfade
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.CubicBezierEasing
+import androidx.compose.animation.core.MutableTransitionState
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.selection.selectable
@@ -144,19 +162,41 @@ internal fun KScreen(
         typography = Typography(bodyMedium = TextStyle(fontFamily = Inter, fontSize = 14.sp))
     ) {
         CompositionLocalProvider(LocalGifLoader provides imageLoader) {
-            Box(Modifier.fillMaxSize().background(if (room == null) HomeBackground else Background)
+            val backdrop by animateColorAsState(if (room == null) HomeBackground else Background, tween(300), label = "backdrop")
+            Box(Modifier.fillMaxSize().background(backdrop)
                 .safeDrawingPadding().imePadding()) {
 
                 BackHandler(room != null) { leave = true }
-                when {
-                    room != null && user != null -> RoomScreen(model, room, user, askMic, askCamera, shareScreen,
-                        { invite(room) }, { panel = it }, { leave = true })
-                    user != null -> Home(user, model.busy, open, { create = true }, { model.join(it) },
-                        { panel = "list" }, { profile = true }, model::logout)
-                    model.busy && !guest -> CircularProgressIndicator(Modifier.size(28.dp).align(Alignment.Center), strokeWidth = 3.dp)
-                    else -> Login(open, { model.discord(open) }, { guest = true })
+                val screen = when {
+                    room != null && user != null -> Screen("room", room, user)
+                    user != null -> Screen("home", null, user)
+                    model.busy && !guest -> Screen("loading")
+                    else -> Screen("login")
                 }
-                if (panel != null && user != null) Settings(model, panel.orEmpty(), { panel = it }, { panel = null }, { profile = true })
+                // Login → home → call: a crossfade, never a cut. contentKey keeps a profile edit
+                // or a roster change from fading the same screen again.
+                AnimatedContent(screen, Modifier.fillMaxSize(), contentKey = { it.kind }, label = "screen",
+                    transitionSpec = { fadeIn(tween(300, easing = WebEase)) togetherWith fadeOut(tween(200)) }) { current ->
+                    Box(Modifier.fillMaxSize()) {
+                        when (current.kind) {
+                            "room" -> RoomScreen(model, current.room!!, current.user!!, askMic, askCamera, shareScreen,
+                                { invite(current.room) }, { panel = it }, { leave = true })
+                            "home" -> Home(current.user!!, model.busy, open, { create = true }, { model.join(it) },
+                                { panel = "list" }, { profile = true }, model::logout)
+                            "loading" -> CircularProgressIndicator(Modifier.size(28.dp).align(Alignment.Center), strokeWidth = 3.dp)
+                            else -> Login(open, { model.discord(open) }, { guest = true })
+                        }
+                    }
+                }
+                // The settings keep their last page while they fade out.
+                var settingsPage by remember { mutableStateOf("list") }
+                panel?.let { settingsPage = it }
+                AnimatedVisibility(panel != null && user != null, Modifier.fillMaxSize(),
+                    enter = fadeIn(tween(250, easing = WebEase)), exit = fadeOut(tween(180))) {
+                    Settings(model, settingsPage, { panel = it }, { panel = null }, { profile = true },
+                        Modifier.animateEnterExit(enter = scaleIn(tween(300, easing = WebEase), initialScale = .95f),
+                            exit = scaleOut(tween(180), targetScale = .95f)))
+                }
 
                 if (guest && user == null) GuestDialog({ guest = false }) { name, image, color ->
                     model.guest(name, image, color)
@@ -175,16 +215,22 @@ internal fun KScreen(
                     tr("Sair", "Leave"), { leave = false; model.leave() }, maxCardWidth = 440) {
                     Label(tr("Você será desconectado e voltará para a tela inicial.", "You’ll disconnect and return to the home screen."), color = Muted)
                 }
-                model.error?.let {
-                    // Web .toast: above the dock in a call, above the user dock on the home screen.
-                    Box(Modifier.align(Alignment.BottomCenter).padding(bottom = if (room == null) 120.dp else 72.dp, start = 16.dp, end = 16.dp)
-                        .clip(RoundedCornerShape(8.dp)).background(Color(0xf018191d)).border(1.dp, Accent, RoundedCornerShape(8.dp))
+                // Web .toast: above the dock in a call, above the user dock on the home screen. It rises
+                // in (toast-in) and keeps its text while it fades away.
+                var toast by remember { mutableStateOf("") }
+                model.error?.let { toast = it }
+                AnimatedVisibility(model.error != null,
+                    Modifier.align(Alignment.BottomCenter).padding(bottom = if (room == null) 120.dp else 72.dp, start = 16.dp, end = 16.dp),
+                    enter = fadeIn(tween(200, easing = WebEase)) + slideInVertically(tween(200, easing = WebEase)) { it / 3 } +
+                        scaleIn(tween(200, easing = WebEase), initialScale = .96f),
+                    exit = fadeOut(tween(200)) + slideOutVertically(tween(200)) { it / 3 } + scaleOut(tween(200), targetScale = .96f)) {
+                    Box(Modifier.clip(RoundedCornerShape(8.dp)).background(Color(0xf018191d)).border(1.dp, Accent, RoundedCornerShape(8.dp))
                         .clickable(onClick = model::dismissError).padding(horizontal = 18.dp, vertical = 10.dp)) {
-                        Text(it, color = Color.White, fontFamily = Inter, fontWeight = FontWeight.Medium, fontSize = 13.sp,
+                        Text(toast, color = Color.White, fontFamily = Inter, fontWeight = FontWeight.Medium, fontSize = 13.sp,
                             textAlign = TextAlign.Center, maxLines = 3, overflow = TextOverflow.Ellipsis)
                     }
-                    LaunchedEffect(it) { kotlinx.coroutines.delay(6500); model.dismissError() }
                 }
+                model.error?.let { LaunchedEffect(it) { kotlinx.coroutines.delay(6500); model.dismissError() } }
             }
         }
     }
@@ -399,18 +445,49 @@ private fun RoomScreen(
     var showChat by remember(room) { mutableStateOf(false) }
     var inviteMenu by remember(room) { mutableStateOf(false) }
     var shareMenu by remember(room) { mutableStateOf(false) }
-    var grid by remember(room) { mutableStateOf(false) }
+    // Web layout: the grid by default; tapping a card puts it in focus (spotlight), tapping the
+    // focused card goes back to the grid. [pinned]: the person picked it, so a stream doesn't take over.
+    var spotlight by remember(room) { mutableStateOf(false) }
+    var focusKey by remember(room) { mutableStateOf<String?>(null) }
+    var pinned by remember(room) { mutableStateOf(false) }
     var fullscreen by remember(room) { mutableStateOf(false) }
-    var focused by remember(room) { mutableStateOf<String?>(null) }
     val clipboard = LocalClipboardManager.current
     val self = user.copy(id = "local", screen = model.sharing, camera = model.camera, muted = !model.microphone)
     val people = listOf(self) + model.roster
     val screens = people.filter { it.screen }
-    val active = screens.firstOrNull { it.id == focused } ?: screens.firstOrNull { it.id == "local" }
-        ?: screens.firstOrNull { it.id in model.watched }
-    var streamAspect by remember(active?.id) { mutableFloatStateOf(16f / 9f) }
-    val stoppingWatch = active?.id?.takeIf { it != "local" && it in model.watched }
+    val tiles = screens.map { StageTile(it, true) } + people.map { StageTile(it, false) }
+    // Only a stream you watch (or your own) takes the focus by itself (renderStage on the web).
+    val streamer = tiles.firstOrNull { it.screen && it.person.id != "local" && it.person.id in model.watched }
+        ?: tiles.firstOrNull { it.screen && it.person.id == "local" }
+    val chosen = tiles.firstOrNull { it.key == focusKey }
+    val focus = when {
+        // The focused card went away (stopped sharing, left): their own card, or the stream.
+        chosen == null -> streamer ?: focusKey?.substringBeforeLast(':')?.let { id -> tiles.firstOrNull { it.person.id == id } } ?: tiles.first()
+        !pinned && !chosen.screen && streamer != null -> streamer
+        else -> chosen
+    }
+    SideEffect {
+        if (chosen == null) pinned = false
+        focusKey = focus.key
+    }
+    fun select(tile: StageTile) {
+        val id = tile.person.id
+        // Tapping someone's stream starts watching it, straight into focus.
+        if (tile.screen && id != "local" && id !in model.watched) {
+            model.watch(id)
+            focusKey = tile.key; pinned = true; spotlight = true
+            return
+        }
+        if (spotlight && focus.key == tile.key) { spotlight = false; pinned = false; return }
+        focusKey = tile.key; pinned = true; spotlight = true
+    }
+    var streamAspect by remember(focus.key) { mutableFloatStateOf(16f / 9f) }
+    val stoppingWatch = focus.person.id.takeIf { spotlight && focus.screen && it != "local" && it in model.watched }
     val revision = model.debugRevision
+    val chatState = remember { MutableTransitionState(false) }
+    chatState.targetState = showChat
+    // On a phone the chat covers the call: the call leaves only once the chat finished sliding in.
+    val chatCovers = chatState.currentState && chatState.isIdle
     BackHandler(showChat || fullscreen) { if (showChat) showChat = false else fullscreen = false }
 
     BoxWithConstraints(Modifier.fillMaxSize().background(Background)) {
@@ -424,7 +501,8 @@ private fun RoomScreen(
         // Settings / fullscreen sit in the bottom corners only when they clear the dock
         // (dock 314 dp, 338 dp with the stream menu arrow, plus 64 dp per corner button).
         val bottomCorners = callWidth >= (if (model.sharing) 466.dp else 442.dp)
-        if (!compactChat || !showChat) Box(Modifier.fillMaxSize().padding(end = if (showChat) chatWidth else 0.dp)) {
+        val chatPadding by animateDpAsState(if (showChat && !compactChat) chatWidth else 0.dp, tween(300, easing = WebEase), label = "chat")
+        if (!compactChat || !chatCovers) Box(Modifier.fillMaxSize().padding(end = chatPadding)) {
             Column(Modifier.fillMaxSize()) {
                 if (!fullscreen) Row(Modifier.fillMaxWidth().height(if (shortLandscape) 40.dp else if (smallRoom) 48.dp else 54.dp).padding(horizontal = if (smallRoom) 10.dp else 16.dp),
                     verticalAlignment = Alignment.CenterVertically) {
@@ -435,8 +513,9 @@ private fun RoomScreen(
                                 if (model.locked) Glyph(Icons.Outlined.Lock, null, Muted, 14)
                                 Label(room, Modifier.weight(1f, fill = false), maxLines = 1, size = if (smallRoom) 15 else 17,
                                     weight = FontWeight.SemiBold, color = Color.White)
+                                val turn by animateFloatAsState(if (inviteMenu) 180f else 0f, tween(200), label = "invite")
                                 Svg(R.drawable.web_chevron_down, tr("Convidar para a sala", "Invite to the room"), Color.White.copy(alpha = .6f), 14,
-                                    Modifier.rotate(if (inviteMenu) 180f else 0f))
+                                    Modifier.rotate(turn))
                             }
                             val copyCode = tr("Copiar código da sala", "Copy room code")
                             val copyLink = tr("Copiar link da sala", "Copy room link")
@@ -451,7 +530,8 @@ private fun RoomScreen(
                             Box(Modifier.padding(horizontal = if (smallRoom) 8.dp else 16.dp).size(1.dp, 18.dp)
                                 .background(Color.White.copy(alpha = .22f)))
                             val headline = when {
-                                active != null && !grid -> tr("Tela de ${active.name}", "${active.name}’s screen")
+                                spotlight && focus.screen -> tr("Tela de ${focus.person.name}", "${focus.person.name}’s screen")
+                                spotlight -> focus.person.name
                                 screens.size == 1 -> tr("Tela de ${screens.first().name}", "${screens.first().name}’s screen")
                                 screens.isNotEmpty() -> tr("${screens.size} telas ao vivo", "${screens.size} live screens")
                                 else -> tr("${people.size} na sala", "${people.size} in the room")
@@ -461,11 +541,14 @@ private fun RoomScreen(
                         }
                     }
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(if (smallRoom) 6.dp else 12.dp)) {
-                        if (active != null && !grid) Text(tr("AO VIVO", "LIVE"), color = Color.White, fontFamily = Inter,
+                        if (spotlight && focus.screen) Text(tr("AO VIVO", "LIVE"), color = Color.White, fontFamily = Inter,
                             fontWeight = FontWeight.Bold, fontSize = 11.sp, lineHeight = 11.sp, letterSpacing = 0.22.sp,
                             modifier = Modifier.clip(RoundedCornerShape(4.dp)).background(Accent).padding(horizontal = 6.dp, vertical = 4.dp))
-                        if (screens.isNotEmpty()) IconAction(if (grid) Icons.Outlined.ViewAgenda else Icons.Outlined.GridView,
-                            tr("Alternar layout", "Toggle layout"), { grid = !grid }, tint = TopbarIcon, size = 36)
+                        if (tiles.size > 1) IconAction(if (spotlight) Icons.Outlined.GridView else Icons.Outlined.ViewAgenda,
+                            tr("Alternar layout", "Toggle layout"), {
+                                spotlight = !spotlight
+                                if (!spotlight) pinned = false
+                            }, tint = TopbarIcon, size = 36)
                         if (!bottomCorners) {
                             IconAction(R.drawable.original_settings, tr("Configurações", "Settings"), { settings("list") }, tint = TopbarIcon, size = 36, glyph = 20)
                             IconAction(R.drawable.web_fullscreen, tr("Tela cheia", "Fullscreen"), { fullscreen = true }, tint = TopbarIcon, size = 36, glyph = 20)
@@ -475,42 +558,50 @@ private fun RoomScreen(
                             tint = TopbarIcon, size = 36, glyph = 22)
                     }
                 }
-                if (active != null && !grid) {
-                    val feed = remember(revision, active.id) { model.video(active.id) }
+                // Grid ⇄ focus, and one focused card to another: a fade with a slight zoom (web plmScaleIn).
+                AnimatedContent(if (spotlight) focus.key else null, Modifier.weight(1f).fillMaxWidth(), label = "stage",
+                    transitionSpec = {
+                        (fadeIn(tween(250, easing = WebEase)) + scaleIn(tween(300, easing = WebEase), initialScale = .96f)) togetherWith
+                            fadeOut(tween(150))
+                    }) { stageKey ->
+                Column(Modifier.fillMaxSize()) {
+                val shown = stageKey?.let { key -> tiles.firstOrNull { it.key == key } }
+                if (shown != null) {
+                    val watchingShown = shown.person.id in model.watched
+                    val feed = remember(revision, shown.key, watchingShown, shown.person.camera) {
+                        if (shown.screen) model.video(shown.person.id)
+                        else if (shown.person.camera) model.video(shown.person.id, true) else null
+                    }
                     @Composable fun Stage(modifier: Modifier) {
-                        VideoCard(active, feed, true, modifier, active.id in model.watched, aspectChanged = { streamAspect = it }) {
-                            if (active.id != "local") model.watch(active.id)
-                        }
+                        if (shown.screen) VideoCard(shown.person, feed, true, modifier.clickable { select(shown) }, watchingShown,
+                            aspectChanged = { streamAspect = it }) { select(shown) }
+                        else Participant(shown.person, modifier, false, feed) { select(shown) }
                     }
-                    val strip = screens.filter { it.id != active.id }.map { it to true } + people.map { it to false }
-                    @Composable fun Member(entry: Pair<Person, Boolean>, modifier: Modifier) {
-                        val (person, screen) = entry
+                    val strip = tiles.filter { it.key != shown.key }
+                    @Composable fun Member(tile: StageTile, modifier: Modifier) {
+                        val person = tile.person
                         val watching = person.id in model.watched
-                        val video = remember(revision, person.id, screen, person.camera, watching) {
-                            if (screen && (person.id == "local" || watching)) model.video(person.id)
-                            else if (!screen && person.camera) model.video(person.id, true) else null
+                        val video = remember(revision, person.id, tile.screen, person.camera, watching) {
+                            if (tile.screen && (person.id == "local" || watching)) model.video(person.id)
+                            else if (!tile.screen && person.camera) model.video(person.id, true) else null
                         }
-                        if (screen) {
-                            val select = {
-                                focused = person.id
-                                if (person.id != "local" && !watching) model.watch(person.id)
-                            }
-                            VideoCard(person, video, false, modifier.clickable(onClick = select), watching, strip = true, watch = select)
-                        } else Participant(person, modifier, true, video)
+                        if (tile.screen) VideoCard(person, video, false, modifier.clickable { select(tile) }, watching, strip = true) { select(tile) }
+                        else Participant(person, modifier, true, video) { select(tile) }
                     }
+                    val aspect = if (shown.screen) streamAspect else 16f / 9f
                     if (fullscreen) Stage(Modifier.fillMaxSize())
                     else if (shortLandscape) {
                         Row(Modifier.weight(1f).fillMaxWidth().padding(horizontal = 12.dp),
                             verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                             Stage(Modifier.weight(1f).fillMaxHeight())
                             LazyColumn(Modifier.width(168.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                items(strip, key = { (person, screen) -> "${person.id}-$screen" }) { Member(it, Modifier.fillMaxWidth().aspectRatio(16f / 9f)) }
+                                items(strip, key = { it.key }) { Member(it, Modifier.animateItem().fillMaxWidth().aspectRatio(16f / 9f)) }
                             }
                         }
                     } else if (portraitStrip) {
                         BoxWithConstraints(Modifier.weight(1f).fillMaxWidth().padding(horizontal = 10.dp)) {
                             val stripWidth = maxWidth
-                            val stageHeight = minOf(maxHeight * .6f, maxWidth / streamAspect)
+                            val stageHeight = minOf(maxHeight * .6f, maxWidth / aspect)
                             val oneColumn = maxWidth / (16f / 9f) * strip.size + 8.dp * (strip.size - 1)
                             val columns = when {
                                 oneColumn <= maxHeight - stageHeight - 10.dp -> 1
@@ -518,10 +609,10 @@ private fun RoomScreen(
                                 else -> ((maxWidth.value + 8) / (if (maxWidth < 600.dp) 118 else 178)).toInt().coerceIn(2, 4)
                             }
                             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                                Stage(Modifier.align(Alignment.CenterHorizontally).size(minOf(stripWidth, stageHeight * streamAspect), stageHeight))
+                                Stage(Modifier.align(Alignment.CenterHorizontally).size(minOf(stripWidth, stageHeight * aspect), stageHeight))
                                 LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    items(strip.chunked(columns)) { row ->
-                                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    items(strip.chunked(columns), key = { row -> row.joinToString { it.key } }) { row ->
+                                        Row(Modifier.animateItem(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                             row.forEach { Member(it, Modifier.width((stripWidth - 8.dp * (columns - 1)) / columns).aspectRatio(16f / 9f)) }
                                         }
                                     }
@@ -532,8 +623,8 @@ private fun RoomScreen(
                         Stage(Modifier.weight(1f).fillMaxWidth().padding(horizontal = 16.dp))
                         androidx.compose.foundation.lazy.LazyRow(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = if (smallRoom) 10.dp else 14.dp),
                             horizontalArrangement = Arrangement.spacedBy(if (smallRoom) 8.dp else 14.dp, Alignment.CenterHorizontally)) {
-                            items(strip, key = { (person, screen) -> "${person.id}-$screen" }) {
-                                Member(it, if (smallRoom) Modifier.size(104.dp, 76.dp) else Modifier.size(217.dp, 122.dp))
+                            items(strip, key = { it.key }) {
+                                Member(it, Modifier.animateItem().then(if (smallRoom) Modifier.size(104.dp, 76.dp) else Modifier.size(217.dp, 122.dp)))
                             }
                         }
                     }
@@ -541,8 +632,7 @@ private fun RoomScreen(
                     BoxWithConstraints(Modifier.weight(1f).fillMaxWidth().padding(horizontal = if (smallRoom) 10.dp else 16.dp)) {
                         val gridWidth = maxWidth
                         val phone = !landscape && smallRoom
-                        val cards = screens.map { it to true } + people.map { it to false }
-                        val count = cards.size
+                        val count = tiles.size
                         val gap = if (phone) 10.dp else 16.dp
                         fun widthFor(columns: Int): androidx.compose.ui.unit.Dp {
                             val rows = (count + columns - 1) / columns
@@ -561,27 +651,29 @@ private fun RoomScreen(
                             widthFor(best) >= minimum -> widthFor(best)
                             else -> minOf((maxWidth - gap * (columns - 1)) / columns, minimum * 1.25f)
                         }
-                        val (full, normal) = cards.partition { (p, screen) -> phone && (screen || p.camera) }
+                        val (full, normal) = tiles.partition { phone && (it.screen || it.person.camera) }
                         LazyColumn(Modifier.fillMaxSize(), horizontalAlignment = Alignment.CenterHorizontally,
                             verticalArrangement = Arrangement.spacedBy(gap, Alignment.CenterVertically)) {
-                            items(full.map { listOf(it) } + normal.chunked(columns)) { row ->
-                                Row(horizontalArrangement = Arrangement.spacedBy(gap)) {
-                                    row.forEach { (person, screen) ->
+                            items(full.map { listOf(it) } + normal.chunked(columns), key = { row -> row.joinToString { it.key } }) { row ->
+                                Row(Modifier.animateItem(), horizontalArrangement = Arrangement.spacedBy(gap)) {
+                                    row.forEach { card ->
+                                        val person = card.person
                                         val watching = person.id in model.watched
-                                        val feed = remember(revision, person.id, screen, watching, person.camera) {
-                                            if (screen && (person.id == "local" || watching)) model.video(person.id)
-                                            else if (!screen && person.camera) model.video(person.id, true) else null
+                                        val feed = remember(revision, person.id, card.screen, watching, person.camera) {
+                                            if (card.screen && (person.id == "local" || watching)) model.video(person.id)
+                                            else if (!card.screen && person.camera) model.video(person.id, true) else null
                                         }
-                                        val width = if (phone && (screen || person.camera)) gridWidth else tile
+                                        val width = if (phone && (card.screen || person.camera)) gridWidth else tile
                                         val modifier = Modifier.width(width).aspectRatio(16f / 9f)
-                                        if (screen) VideoCard(person, feed, false, modifier, watching) {
-                                            if (person.id != "local") { model.watch(person.id); focused = person.id }
-                                        } else Participant(person, modifier, false, feed)
+                                        if (card.screen) VideoCard(person, feed, false, modifier.clickable { select(card) }, watching) { select(card) }
+                                        else Participant(person, modifier, false, feed) { select(card) }
                                     }
                                 }
                             }
                         }
                     }
+                }
+                }
                 }
                 if (!fullscreen) Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 6.dp, vertical = 10.dp),
                     horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally),
@@ -623,7 +715,10 @@ private fun RoomScreen(
                         }
                     }
                     Box(Modifier.size(50.dp).clip(RoundedCornerShape(12.dp)).background(Accent)
-                        .clickable { if (stoppingWatch == null) leave() else { model.watch(stoppingWatch); focused = null } },
+                        .clickable {
+                            if (stoppingWatch == null) leave()
+                            else { model.watch(stoppingWatch); spotlight = false; pinned = false }
+                        },
                         contentAlignment = Alignment.Center) {
                         if (stoppingWatch == null) Glyph(Icons.Outlined.CallEnd, tr("Sair da sala", "Leave room"), Color.White, 22)
                         else Icon(painterResource(R.drawable.original_stop_watching), tr("Parar de assistir", "Stop watching"), Modifier.size(22.dp), tint = Color.White)
@@ -640,8 +735,24 @@ private fun RoomScreen(
                     Modifier.align(Alignment.BottomEnd).padding(bottom = 17.dp, end = 20.dp), tint = Muted, size = 36, glyph = 20)
             }
         }
-        if (showChat) Chat(model, room, compactChat, { showChat = false }, if (compactChat) Modifier.fillMaxSize() else Modifier.align(Alignment.CenterEnd).width(chatWidth).fillMaxHeight())
+        // Web: the chat panel slides in from the right.
+        AnimatedVisibility(chatState, if (compactChat) Modifier.fillMaxSize() else Modifier.align(Alignment.CenterEnd).width(chatWidth).fillMaxHeight(),
+            enter = slideInHorizontally(tween(300, easing = WebEase)) { it } + fadeIn(tween(200)),
+            exit = slideOutHorizontally(tween(220)) { it } + fadeOut(tween(220))) {
+            Chat(model, room, compactChat, { showChat = false }, Modifier.fillMaxSize())
+        }
     }
+}
+
+/** What the app shows: login, loading, home or a call. */
+private data class Screen(val kind: String, val room: String? = null, val user: Person? = null)
+
+/** The web's --anim-easing (cubic-bezier(0.16, 1, 0.3, 1)): fast start, soft landing. */
+private val WebEase = CubicBezierEasing(0.16f, 1f, 0.3f, 1f)
+
+/** One card of the call: someone's screen or the person (avatar or camera). */
+private data class StageTile(val person: Person, val screen: Boolean) {
+    val key get() = person.id + if (screen) ":screen" else ":person"
 }
 
 /** Card of someone in the call (avatar or camera). [strip] is the smaller card under a focused screen. */
@@ -776,7 +887,12 @@ private fun Chat(model: RoomModel, room: String, full: Boolean, close: () -> Uni
     val messages = model.chat
     val rows = remember(messages, locale) { chatRows(messages, locale) }
     val listState = androidx.compose.foundation.lazy.rememberLazyListState()
-    LaunchedEffect(rows.size) { listState.scrollToItem(rows.size) }
+    var scrolled by remember { mutableStateOf(false) }
+    LaunchedEffect(rows.size) {
+        // The first time straight to the end; then new messages scroll in smoothly.
+        if (scrolled) listState.animateScrollToItem(rows.size) else listState.scrollToItem(rows.size)
+        scrolled = true
+    }
     val canSend = (text.isNotBlank() || selection != null) && text.length <= CHAT_LIMIT
     val messageLabel = tr("Mensagem", "Message")
     val sendLabel = if (editing != null) tr("Salvar", "Save") else tr("Enviar", "Send")
@@ -804,9 +920,11 @@ private fun Chat(model: RoomModel, room: String, full: Boolean, close: () -> Uni
                 contentPadding = PaddingValues(bottom = 18.dp), verticalArrangement = Arrangement.Bottom) {
                 item(key = "welcome") { ChatWelcome() }
                 items(rows, key = { it.key }) { row ->
-                    when (row) {
-                        is ChatRow.Day -> ChatDay(row.label)
-                        is ChatRow.Message -> ChatMessage(model, row.item, row.head, locale) { actions = row.item }
+                    Box(Modifier.animateItem(fadeInSpec = tween(200), placementSpec = tween(200, easing = WebEase), fadeOutSpec = tween(200))) {
+                        when (row) {
+                            is ChatRow.Day -> ChatDay(row.label)
+                            is ChatRow.Message -> ChatMessage(model, row.item, row.head, locale) { actions = row.item }
+                        }
                     }
                 }
             }
@@ -1019,7 +1137,8 @@ private fun ChatActions(item: ChatItem, close: () -> Unit, react: (String) -> Un
     Dialog(onDismissRequest = close, properties = DialogProperties(usePlatformDefaultWidth = false)) {
         Box(Modifier.fillMaxSize().safeDrawingPadding().clickable(interactionSource = remember { androidx.compose.foundation.interaction.MutableInteractionSource() },
             indication = null, onClick = close)) {
-            Column(Modifier.align(Alignment.BottomCenter).padding(10.dp).widthIn(max = 440.dp).fillMaxWidth()
+            Appear(Modifier.align(Alignment.BottomCenter), rise = true) {
+            Column(Modifier.padding(10.dp).widthIn(max = 440.dp).fillMaxWidth()
                 .clip(RoundedCornerShape(12.dp)).background(Color(0xff1a1b1f)).pointerInput(Unit) { detectTapGestures { } }
                 .padding(vertical = 8.dp)) {
                 Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp), horizontalArrangement = Arrangement.SpaceBetween) {
@@ -1036,6 +1155,7 @@ private fun ChatActions(item: ChatItem, close: () -> Unit, react: (String) -> Un
                     copy?.let { MenuRow(tr("Copiar texto", "Copy text"), run = it) }
                     delete?.let { MenuRow(tr("Apagar mensagem", "Delete message"), danger = true, run = it) }
                 }
+            }
             }
         }
     }
@@ -1118,23 +1238,31 @@ private fun AttachmentImage(model: RoomModel, file: Attachment) {
 
 // Settings, like the web (settings.css): navigation list, then one page at a time on phones.
 @Composable
-private fun Settings(model: RoomModel, selected: String, select: (String) -> Unit, close: () -> Unit, profile: () -> Unit) {
+private fun Settings(model: RoomModel, selected: String, select: (String) -> Unit, close: () -> Unit, profile: () -> Unit,
+    card: Modifier = Modifier) {
     val account = tr("Minha conta", "My account")
     val voice = tr("Voz e vídeo", "Voice & video")
     val share = tr("Transmissão", "Stream")
     var search by remember { mutableStateOf("") }
     val tabs = listOf("account" to account, "voice" to voice, "share" to share)
     val page = if (selected == "list") "account" else selected
-    val current = tabs.first { it.first == page }.second
     BoxWithConstraints(Modifier.fillMaxSize().background(Color.Black.copy(alpha = .6f)), contentAlignment = Alignment.Center) {
         val narrow = maxWidth <= 760.dp
         BackHandler { if (narrow && selected != "list") select("list") else close() }
         Box(Modifier.fillMaxSize().clickable(interactionSource = remember { androidx.compose.foundation.interaction.MutableInteractionSource() }, indication = null, onClick = close))
-        val listVisible = !narrow || selected == "list"
-        Row(Modifier.padding(if (narrow) 0.dp else 24.dp).widthIn(max = 1180.dp).heightIn(max = 860.dp)
+        Row(card.padding(if (narrow) 0.dp else 24.dp).widthIn(max = 1180.dp).heightIn(max = 860.dp)
             .fillMaxSize().clip(RoundedCornerShape(if (narrow) 0.dp else 16.dp)).background(Color(0xff121315))
             .pointerInput(Unit) { detectTapGestures { } }) {
-            if (listVisible) Column((if (narrow) Modifier.fillMaxWidth() else Modifier.width(272.dp))
+            // Phone: the list and a page slide sideways, like a navigation stack. Wide: no slide.
+            AnimatedContent(if (narrow) selected else "wide", Modifier.fillMaxSize(), label = "settings",
+                transitionSpec = {
+                    val forward = targetState != "list"
+                    (slideInHorizontally(tween(280, easing = WebEase)) { if (forward) it / 3 else -it / 3 } + fadeIn(tween(220))) togetherWith
+                        (slideOutHorizontally(tween(200)) { if (forward) -it / 3 else it / 3 } + fadeOut(tween(150)))
+                }) { shownSel ->
+            val shownPage = if (!narrow) page else if (shownSel == "list") "account" else shownSel
+            Row(Modifier.fillMaxSize()) {
+            if (!narrow || shownSel == "list") Column((if (narrow) Modifier.fillMaxWidth() else Modifier.width(272.dp))
                 .fillMaxHeight().background(SettingsNav).padding(16.dp)) {
                 Column(Modifier.weight(1f).verticalScroll(rememberScrollState())) {
                     Row(Modifier.fillMaxWidth().padding(start = 8.dp, top = 2.dp, bottom = 16.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -1175,19 +1303,19 @@ private fun Settings(model: RoomModel, selected: String, select: (String) -> Uni
                 }
                 Label("kScreen", Modifier.padding(start = 10.dp, end = 10.dp, top = 14.dp, bottom = 2.dp), Soft, 12, FontWeight.Bold)
             }
-            if (!narrow || !listVisible) Column(Modifier.weight(1f).fillMaxHeight()) {
+            if (!narrow || shownSel != "list") Column(Modifier.weight(1f).fillMaxHeight()) {
                 Row(Modifier.fillMaxWidth().height(56.dp).padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     if (narrow) IconAction(R.drawable.web_chevron_left, tr("Voltar", "Back"), { select("list") }, size = 40, glyph = 20, radius = 20)
-                    Label(current, Modifier.weight(1f), size = 17, weight = FontWeight.Bold, maxLines = 1)
+                    Label(tabs.first { it.first == shownPage }.second, Modifier.weight(1f), size = 17, weight = FontWeight.Bold, maxLines = 1)
                     if (!narrow) Box(Modifier.size(36.dp).clip(CircleShape).border(2.dp, Muted, CircleShape).clickable(onClick = close),
                         contentAlignment = Alignment.Center) { Svg(R.drawable.web_close, tr("Fechar", "Close"), Muted, 18) }
                 }
                 Box(Modifier.fillMaxWidth().height(1.dp).background(Hairline))
-                key(page) {
+                Crossfade(shownPage, animationSpec = tween(200), label = "page") { pageShown ->
                     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())
                         .padding(horizontal = if (narrow) 16.dp else 32.dp)) {
-                        when (page) {
+                        when (pageShown) {
                             "account" -> SettingsBlock(first = true) {
                                 model.user?.let { me ->
                                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -1238,6 +1366,8 @@ private fun Settings(model: RoomModel, selected: String, select: (String) -> Uni
                         }
                     }
                 }
+            }
+            }
             }
         }
     }
@@ -1317,7 +1447,8 @@ private fun Sheet(title: String, close: () -> Unit, confirmLabel: String, confir
             val inset = if (smallTitle) 20.dp else 30.dp
             Box(Modifier.fillMaxSize().clickable(interactionSource = remember { androidx.compose.foundation.interaction.MutableInteractionSource() },
                 indication = null, onClick = close))
-            Column(Modifier.align(if (small) Alignment.BottomCenter else Alignment.Center)
+            Appear(Modifier.align(if (small) Alignment.BottomCenter else Alignment.Center), rise = small) {
+            Column(Modifier
                 .padding(horizontal = 16.dp, vertical = if (small) 10.dp else 20.dp)
                 .widthIn(max = maxCardWidth.dp).fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(SheetBackground)
                 .pointerInput(Unit) { detectTapGestures { } }.verticalScroll(rememberScrollState())) {
@@ -1336,8 +1467,22 @@ private fun Sheet(title: String, close: () -> Unit, confirmLabel: String, confir
                     SheetButton(confirmLabel, confirm, accent = true, enabled = enabled)
                 }
             }
+            }
         }
     }
+}
+
+/**
+ * Entrance of a dialog card, as the web modals: a zoom from 95 % (plmScaleIn) or, for the
+ * bottom sheets on a phone, a rise from below. Dialogs leave at once, as on the web.
+ */
+@Composable
+private fun Appear(modifier: Modifier, rise: Boolean, content: @Composable () -> Unit) {
+    val state = remember { MutableTransitionState(false) }.apply { targetState = true }
+    AnimatedVisibility(state, modifier, label = "appear",
+        enter = fadeIn(tween(300, easing = WebEase)) +
+            (if (rise) slideInVertically(tween(300, easing = WebEase)) { it / 2 }
+            else scaleIn(tween(300, easing = WebEase), initialScale = .95f))) { content() }
 }
 
 /** .plm-btn: 36 dp, 6 dp corners; ghost has a faint outline, accent is filled. */
@@ -1365,8 +1510,10 @@ private fun Segments(options: List<Pair<Int, String>>, selected: Int, settings: 
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.CenterHorizontally)) {
                 row.forEach { (value, title) ->
                     val chosen = value == selected
+                    val fill by animateColorAsState(if (chosen) Accent.copy(alpha = if (settings) .22f else .30f) else Color.Transparent,
+                        tween(200), label = "segment")
                     Box(Modifier.weight(1f).height(36.dp).clip(RoundedCornerShape(7.dp))
-                        .background(if (chosen) Accent.copy(alpha = if (settings) .22f else .30f) else Color.Transparent)
+                        .background(fill)
                         .selectable(chosen, role = androidx.compose.ui.semantics.Role.RadioButton) { choose(value) }
                         .padding(horizontal = 4.dp), contentAlignment = Alignment.Center) {
                         Label(title, size = if (settings) 14 else 13, weight = if (settings) FontWeight.SemiBold else FontWeight.Bold,
@@ -1474,9 +1621,11 @@ private fun DockSplit(content: @Composable RowScope.() -> Unit) {
 
 @Composable
 private fun DockAction(icon: ImageVector, label: String, run: () -> Unit, active: Boolean = false, muted: Boolean = false) {
-    Box(Modifier.size(38.dp, 40.dp).clip(RoundedCornerShape(8.dp)).background(if (active) Accent.copy(alpha = .16f) else Color.Transparent)
+    val fill by animateColorAsState(if (active) Accent.copy(alpha = .16f) else Color.Transparent, tween(200), label = "dock")
+    val tint by animateColorAsState(when { active -> Accent; muted -> Danger; else -> DockIcon }, tween(200), label = "dock")
+    Box(Modifier.size(38.dp, 40.dp).clip(RoundedCornerShape(8.dp)).background(fill)
         .clickable(onClick = run).semantics { contentDescription = label }, contentAlignment = Alignment.Center) {
-        Glyph(icon, null, when { active -> Accent; muted -> Danger; else -> DockIcon }, 20)
+        Glyph(icon, null, tint, 20)
     }
 }
 
@@ -1485,7 +1634,8 @@ private fun DockAction(icon: ImageVector, label: String, run: () -> Unit, active
 private fun DockChevron(label: String, open: Boolean, run: () -> Unit) {
     Box(Modifier.size(22.dp, 40.dp).clip(RoundedCornerShape(8.dp)).background(if (open) Color.White.copy(alpha = .08f) else Color.Transparent)
         .clickable(onClick = run).semantics { contentDescription = label }, contentAlignment = Alignment.Center) {
-        Svg(R.drawable.web_chevron_down, null, if (open) Color.White else Muted, 14, Modifier.rotate(if (open) 0f else 180f))
+        val turn by animateFloatAsState(if (open) 0f else 180f, tween(200), label = "chevron")
+        Svg(R.drawable.web_chevron_down, null, if (open) Color.White else Muted, 14, Modifier.rotate(turn))
     }
 }
 
