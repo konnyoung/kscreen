@@ -88,6 +88,46 @@ import coil.compose.SubcomposeAsyncImage
 import coil.decode.ImageDecoderDecoder
 import io.livekit.android.renderer.TextureViewRenderer
 import livekit.org.webrtc.RendererCommon
+import android.app.Activity
+import android.content.Context
+import android.content.ContextWrapper
+import android.content.pm.ActivityInfo
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.animate
+import androidx.compose.animation.core.animateRectAsState
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.shrinkVertically
+import androidx.compose.foundation.gestures.Orientation
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculatePan
+import androidx.compose.foundation.gestures.calculateZoom
+import androidx.compose.foundation.gestures.rememberScrollableState
+import androidx.compose.foundation.gestures.scrollable
+import androidx.compose.runtime.snapshots.SnapshotStateMap
+import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.positionChanged
+import androidx.compose.ui.layout.layout
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.unit.Constraints
+import androidx.compose.ui.unit.constrainHeight
+import androidx.compose.ui.unit.constrainWidth
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.zIndex
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlin.math.abs
+import kotlin.math.roundToInt
 
 private val Background = Color(0xff0b0c0e)
 private val HomeBackground = Color(0xff0d0d0d)
@@ -481,14 +521,55 @@ private fun RoomScreen(
         if (spotlight && focus.key == tile.key) { spotlight = false; pinned = false; return }
         focusKey = tile.key; pinned = true; spotlight = true
     }
-    var streamAspect by remember(focus.key) { mutableFloatStateOf(16f / 9f) }
+    // Double tap: one card fills the screen (system fullscreen), turned to the video's orientation.
+    var expanded by remember(room) { mutableStateOf<String?>(null) }
+    val aspects = remember(room) { mutableStateMapOf<String, Float>() }
+    SideEffect { if (expanded != null && tiles.none { it.key == expanded }) expanded = null }
+    fun goFullscreen() { if (spotlight) expanded = focus.key else fullscreen = true }
+    val immersive = expanded != null || fullscreen
+    val activity = LocalContext.current.findActivity()
+    val view = LocalView.current
+    DisposableEffect(immersive) {
+        val window = activity?.window
+        val bars = window?.let { WindowCompat.getInsetsController(it, view) }
+        if (immersive && bars != null) {
+            bars.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            bars.hide(WindowInsetsCompat.Type.systemBars())
+        }
+        onDispose { if (immersive) bars?.show(WindowInsetsCompat.Type.systemBars()) }
+    }
+    val expandedTile = tiles.firstOrNull { it.key == expanded }
+    // Like a video player: a wide stream turns the phone to landscape, a tall one to portrait.
+    val fullAspect = expandedTile?.takeIf { it.person.id != "local" || !it.screen }
+        ?.let { aspects[it.key] ?: if (it.screen) 16f / 9f else null }
+    val orientation = when {
+        fullAspect == null -> null
+        fullAspect > 1.05f -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+        fullAspect < .95f -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
+        else -> null
+    }
+    DisposableEffect(orientation) {
+        val before = activity?.requestedOrientation
+        if (orientation != null) activity?.requestedOrientation = orientation
+        onDispose { if (orientation != null && before != null) activity.requestedOrientation = before }
+    }
+    // A watched stream or a fullscreen card keeps the screen on.
+    DisposableEffect(immersive, model.watched.isNotEmpty()) {
+        view.keepScreenOn = immersive || model.watched.isNotEmpty()
+        onDispose { view.keepScreenOn = false }
+    }
     val stoppingWatch = focus.person.id.takeIf { spotlight && focus.screen && it != "local" && it in model.watched }
-    val revision = model.debugRevision
     val chatState = remember { MutableTransitionState(false) }
     chatState.targetState = showChat
     // On a phone the chat covers the call: the call leaves only once the chat finished sliding in.
     val chatCovers = chatState.currentState && chatState.isIdle
-    BackHandler(showChat || fullscreen) { if (showChat) showChat = false else fullscreen = false }
+    BackHandler(showChat || expanded != null || fullscreen) {
+        when {
+            showChat -> showChat = false
+            expanded != null -> expanded = null
+            else -> fullscreen = false
+        }
+    }
 
     BoxWithConstraints(Modifier.fillMaxSize().background(Background)) {
         val landscape = maxWidth > maxHeight
@@ -504,7 +585,7 @@ private fun RoomScreen(
         val chatPadding by animateDpAsState(if (showChat && !compactChat) chatWidth else 0.dp, tween(300, easing = WebEase), label = "chat")
         if (!compactChat || !chatCovers) Box(Modifier.fillMaxSize().padding(end = chatPadding)) {
             Column(Modifier.fillMaxSize()) {
-                if (!fullscreen) Row(Modifier.fillMaxWidth().height(if (shortLandscape) 40.dp else if (smallRoom) 48.dp else 54.dp).padding(horizontal = if (smallRoom) 10.dp else 16.dp),
+                AnimatedVisibility(!immersive, enter = expandVertically(tween(280, easing = WebEase)) + fadeIn(tween(200)), exit = shrinkVertically(tween(240, easing = WebEase)) + fadeOut(tween(160))) { Row(Modifier.fillMaxWidth().height(if (shortLandscape) 40.dp else if (smallRoom) 48.dp else 54.dp).padding(horizontal = if (smallRoom) 10.dp else 16.dp),
                     verticalAlignment = Alignment.CenterVertically) {
                     Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically) {
                         Box(Modifier.widthIn(max = callWidth * .46f)) {
@@ -551,131 +632,17 @@ private fun RoomScreen(
                             }, tint = TopbarIcon, size = 36)
                         if (!bottomCorners) {
                             IconAction(R.drawable.original_settings, tr("Configurações", "Settings"), { settings("list") }, tint = TopbarIcon, size = 36, glyph = 20)
-                            IconAction(R.drawable.web_fullscreen, tr("Tela cheia", "Fullscreen"), { fullscreen = true }, tint = TopbarIcon, size = 36, glyph = 20)
+                            IconAction(R.drawable.web_fullscreen, tr("Tela cheia", "Fullscreen"), ::goFullscreen, tint = TopbarIcon, size = 36, glyph = 20)
                         }
                         // The panel has its own close button, so the toggle hides while the chat is open (web).
                         if (!showChat) IconAction(R.drawable.web_chat, tr("Chat da sala", "Room chat"), { showChat = true },
                             tint = TopbarIcon, size = 36, glyph = 22)
                     }
-                }
-                // Grid ⇄ focus, and one focused card to another: a fade with a slight zoom (web plmScaleIn).
-                AnimatedContent(if (spotlight) focus.key else null, Modifier.weight(1f).fillMaxWidth(), label = "stage",
-                    transitionSpec = {
-                        (fadeIn(tween(250, easing = WebEase)) + scaleIn(tween(300, easing = WebEase), initialScale = .96f)) togetherWith
-                            fadeOut(tween(150))
-                    }) { stageKey ->
-                Column(Modifier.fillMaxSize()) {
-                val shown = stageKey?.let { key -> tiles.firstOrNull { it.key == key } }
-                if (shown != null) {
-                    val watchingShown = shown.person.id in model.watched
-                    val feed = remember(revision, shown.key, watchingShown, shown.person.camera) {
-                        if (shown.screen) model.video(shown.person.id)
-                        else if (shown.person.camera) model.video(shown.person.id, true) else null
-                    }
-                    @Composable fun Stage(modifier: Modifier) {
-                        if (shown.screen) VideoCard(shown.person, feed, true, modifier.clickable { select(shown) }, watchingShown,
-                            aspectChanged = { streamAspect = it }) { select(shown) }
-                        else Participant(shown.person, modifier, false, feed) { select(shown) }
-                    }
-                    val strip = tiles.filter { it.key != shown.key }
-                    @Composable fun Member(tile: StageTile, modifier: Modifier) {
-                        val person = tile.person
-                        val watching = person.id in model.watched
-                        val video = remember(revision, person.id, tile.screen, person.camera, watching) {
-                            if (tile.screen && (person.id == "local" || watching)) model.video(person.id)
-                            else if (!tile.screen && person.camera) model.video(person.id, true) else null
-                        }
-                        if (tile.screen) VideoCard(person, video, false, modifier.clickable { select(tile) }, watching, strip = true) { select(tile) }
-                        else Participant(person, modifier, true, video) { select(tile) }
-                    }
-                    val aspect = if (shown.screen) streamAspect else 16f / 9f
-                    if (fullscreen) Stage(Modifier.fillMaxSize())
-                    else if (shortLandscape) {
-                        Row(Modifier.weight(1f).fillMaxWidth().padding(horizontal = 12.dp),
-                            verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                            Stage(Modifier.weight(1f).fillMaxHeight())
-                            LazyColumn(Modifier.width(168.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                items(strip, key = { it.key }) { Member(it, Modifier.animateItem().fillMaxWidth().aspectRatio(16f / 9f)) }
-                            }
-                        }
-                    } else if (portraitStrip) {
-                        BoxWithConstraints(Modifier.weight(1f).fillMaxWidth().padding(horizontal = 10.dp)) {
-                            val stripWidth = maxWidth
-                            val stageHeight = minOf(maxHeight * .6f, maxWidth / aspect)
-                            val oneColumn = maxWidth / (16f / 9f) * strip.size + 8.dp * (strip.size - 1)
-                            val columns = when {
-                                oneColumn <= maxHeight - stageHeight - 10.dp -> 1
-                                strip.size <= 6 -> 2
-                                else -> ((maxWidth.value + 8) / (if (maxWidth < 600.dp) 118 else 178)).toInt().coerceIn(2, 4)
-                            }
-                            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                                Stage(Modifier.align(Alignment.CenterHorizontally).size(minOf(stripWidth, stageHeight * aspect), stageHeight))
-                                LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    items(strip.chunked(columns), key = { row -> row.joinToString { it.key } }) { row ->
-                                        Row(Modifier.animateItem(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                            row.forEach { Member(it, Modifier.width((stripWidth - 8.dp * (columns - 1)) / columns).aspectRatio(16f / 9f)) }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    } else {
-                        Stage(Modifier.weight(1f).fillMaxWidth().padding(horizontal = 16.dp))
-                        androidx.compose.foundation.lazy.LazyRow(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = if (smallRoom) 10.dp else 14.dp),
-                            horizontalArrangement = Arrangement.spacedBy(if (smallRoom) 8.dp else 14.dp, Alignment.CenterHorizontally)) {
-                            items(strip, key = { it.key }) {
-                                Member(it, Modifier.animateItem().then(if (smallRoom) Modifier.size(104.dp, 76.dp) else Modifier.size(217.dp, 122.dp)))
-                            }
-                        }
-                    }
-                } else {
-                    BoxWithConstraints(Modifier.weight(1f).fillMaxWidth().padding(horizontal = if (smallRoom) 10.dp else 16.dp)) {
-                        val gridWidth = maxWidth
-                        val phone = !landscape && smallRoom
-                        val count = tiles.size
-                        val gap = if (phone) 10.dp else 16.dp
-                        fun widthFor(columns: Int): androidx.compose.ui.unit.Dp {
-                            val rows = (count + columns - 1) / columns
-                            return minOf((maxWidth - gap * (columns - 1)) / columns,
-                                (maxHeight - gap * (rows - 1)) / rows * (16f / 9f))
-                        }
-                        val minimum = minOf(maxWidth, if (shortLandscape) 120.dp else 150.dp)
-                        val best = (1..count).maxBy { widthFor(it) }
-                        val columns = when {
-                            phone -> if (count <= 4) 1 else 2
-                            widthFor(best) >= minimum -> best
-                            else -> ((maxWidth + gap) / (minimum + gap)).toInt().coerceAtLeast(1)
-                        }
-                        val tile = when {
-                            phone -> (maxWidth - gap * (columns - 1)) / columns
-                            widthFor(best) >= minimum -> widthFor(best)
-                            else -> minOf((maxWidth - gap * (columns - 1)) / columns, minimum * 1.25f)
-                        }
-                        val (full, normal) = tiles.partition { phone && (it.screen || it.person.camera) }
-                        LazyColumn(Modifier.fillMaxSize(), horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.spacedBy(gap, Alignment.CenterVertically)) {
-                            items(full.map { listOf(it) } + normal.chunked(columns), key = { row -> row.joinToString { it.key } }) { row ->
-                                Row(Modifier.animateItem(), horizontalArrangement = Arrangement.spacedBy(gap)) {
-                                    row.forEach { card ->
-                                        val person = card.person
-                                        val watching = person.id in model.watched
-                                        val feed = remember(revision, person.id, card.screen, watching, person.camera) {
-                                            if (card.screen && (person.id == "local" || watching)) model.video(person.id)
-                                            else if (!card.screen && person.camera) model.video(person.id, true) else null
-                                        }
-                                        val width = if (phone && (card.screen || person.camera)) gridWidth else tile
-                                        val modifier = Modifier.width(width).aspectRatio(16f / 9f)
-                                        if (card.screen) VideoCard(person, feed, false, modifier.clickable { select(card) }, watching) { select(card) }
-                                        else Participant(person, modifier, false, feed) { select(card) }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                }
-                }
-                if (!fullscreen) Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 6.dp, vertical = 10.dp),
+                } }
+                // Cards move from where they were to where the layout puts them now (web renderStage rules).
+                CallStage(model, tiles, if (spotlight) focus else null, expanded, aspects, landscape, shortLandscape,
+                    portraitStrip, smallRoom, ::select, { expanded = it }, Modifier.weight(1f).fillMaxWidth())
+                AnimatedVisibility(!immersive, enter = expandVertically(tween(280, easing = WebEase)) + fadeIn(tween(200)), exit = shrinkVertically(tween(240, easing = WebEase)) + fadeOut(tween(160))) { Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 6.dp, vertical = 10.dp),
                     horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally),
                     verticalAlignment = Alignment.CenterVertically) {
                     Dock {
@@ -723,15 +690,15 @@ private fun RoomScreen(
                         if (stoppingWatch == null) Glyph(Icons.Outlined.CallEnd, tr("Sair da sala", "Leave room"), Color.White, 22)
                         else Icon(painterResource(R.drawable.original_stop_watching), tr("Parar de assistir", "Stop watching"), Modifier.size(22.dp), tint = Color.White)
                     }
-                }
+                } }
             }
-            if (bottomCorners && !fullscreen) {
+            if (bottomCorners && !immersive) {
                 IconAction(R.drawable.original_settings, tr("Configurações", "Settings"), { settings("list") },
                     Modifier.align(Alignment.BottomStart).padding(bottom = 17.dp, start = 20.dp), tint = Muted, size = 36, glyph = 20)
             }
-            if (bottomCorners || fullscreen) {
+            if (expanded == null && (bottomCorners || fullscreen)) {
                 IconAction(if (fullscreen) R.drawable.web_fullscreen_exit else R.drawable.web_fullscreen,
-                    tr("Tela cheia", "Fullscreen"), { fullscreen = !fullscreen },
+                    tr("Tela cheia", "Fullscreen"), { if (fullscreen) fullscreen = false else goFullscreen() },
                     Modifier.align(Alignment.BottomEnd).padding(bottom = 17.dp, end = 20.dp), tint = Muted, size = 36, glyph = 20)
             }
         }
@@ -755,19 +722,402 @@ private data class StageTile(val person: Person, val screen: Boolean) {
     val key get() = person.id + if (screen) ":screen" else ":person"
 }
 
+/** Where a card sits: the grid, the focused card (stage) or the row/column beside it (strip). */
+private enum class Role { Grid, Stage, Strip }
+
+/**
+ * Card positions in px. [vertical], [extent] and [viewport] say how the grid or the strip scrolls;
+ * [shield] is the band over the stage that hides strip cards scrolled under it (portrait phone).
+ */
+private class StagePlan(val rects: Map<String, Rect>, val roles: Map<String, Role>, val vertical: Boolean,
+    val extent: Float, val viewport: Float, val shield: Float)
+
+/** The largest rect of [aspect] centered in [region]. */
+private fun fit(region: Rect, aspect: Float): Rect {
+    val width = minOf(region.width, region.height * aspect).coerceAtLeast(0f)
+    val height = (width / aspect).coerceAtLeast(0f)
+    return Rect(Offset(region.left + (region.width - width) / 2, region.top + (region.height - height) / 2), Size(width, height))
+}
+
+/** Same rules as the web's renderStage: grid by default, or a focused card with the others beside it. */
+private fun planStage(tiles: List<StageTile>, focus: StageTile?, aspects: Map<String, Float>, width: Float, height: Float,
+    dp: Float, landscape: Boolean, shortLandscape: Boolean, portraitStrip: Boolean, smallRoom: Boolean): StagePlan {
+    val rects = HashMap<String, Rect>()
+    val roles = HashMap<String, Role>()
+    val wide = 16f / 9f
+    if (focus == null) {
+        val pad = (if (smallRoom) 10 else 16) * dp
+        val gridWidth = (width - 2 * pad).coerceAtLeast(1f)
+        val phone = !landscape && smallRoom
+        val count = tiles.size.coerceAtLeast(1)
+        val gap = (if (phone) 10 else 16) * dp
+        fun widthFor(columns: Int): Float {
+            val rows = (count + columns - 1) / columns
+            return minOf((gridWidth - gap * (columns - 1)) / columns, (height - gap * (rows - 1)) / rows * wide)
+        }
+        val minimum = minOf(gridWidth, (if (shortLandscape) 120 else 150) * dp)
+        val best = (1..count).maxBy { widthFor(it) }
+        val columns = when {
+            phone -> if (count <= 4) 1 else 2
+            widthFor(best) >= minimum -> best
+            else -> ((gridWidth + gap) / (minimum + gap)).toInt().coerceAtLeast(1)
+        }
+        val tile = when {
+            phone -> (gridWidth - gap * (columns - 1)) / columns
+            widthFor(best) >= minimum -> widthFor(best)
+            else -> minOf((gridWidth - gap * (columns - 1)) / columns, minimum * 1.25f)
+        }.coerceAtLeast(1f)
+        // On a phone, screens and cameras get a whole row.
+        val (full, normal) = tiles.partition { phone && (it.screen || it.person.camera) }
+        val rows = full.map { listOf(it) to gridWidth } + normal.chunked(columns).map { it to tile }
+        val total = rows.sumOf { (_, cardWidth) -> (cardWidth / wide).toDouble() }.toFloat() + gap * (rows.size - 1).coerceAtLeast(0)
+        var y = maxOf(0f, (height - total) / 2)
+        for ((row, cardWidth) in rows) {
+            val rowWidth = cardWidth * row.size + gap * (row.size - 1)
+            var x = pad + (gridWidth - rowWidth) / 2
+            for (card in row) {
+                rects[card.key] = Rect(x, y, x + cardWidth, y + cardWidth / wide)
+                roles[card.key] = Role.Grid
+                x += cardWidth + gap
+            }
+            y += cardWidth / wide + gap
+        }
+        return StagePlan(rects, roles, true, maxOf(total, height), height, 0f)
+    }
+    val strip = tiles.filter { it.key != focus.key }
+    val aspect = aspects[focus.key]?.takeIf { focus.screen || focus.person.camera } ?: wide
+    roles[focus.key] = Role.Stage
+    strip.forEach { roles[it.key] = Role.Strip }
+    when {
+        shortLandscape -> {
+            val pad = 12 * dp
+            val stripWidth = 168 * dp
+            val region = if (strip.isEmpty()) Rect(pad, 0f, width - pad, height)
+                else Rect(pad, 0f, (width - pad - stripWidth - 10 * dp).coerceAtLeast(pad), height)
+            rects[focus.key] = fit(region, aspect)
+            val cardHeight = stripWidth / wide
+            val gap = 8 * dp
+            val total = strip.size * cardHeight + gap * (strip.size - 1).coerceAtLeast(0)
+            var y = maxOf(0f, (height - total) / 2)
+            val x = width - pad - stripWidth
+            strip.forEach { rects[it.key] = Rect(x, y, x + stripWidth, y + cardHeight); y += cardHeight + gap }
+            return StagePlan(rects, roles, true, maxOf(total, height), height, 0f)
+        }
+        portraitStrip -> {
+            val pad = 10 * dp
+            val inner = (width - 2 * pad).coerceAtLeast(1f)
+            val gap = 8 * dp
+            val stageHeight = if (strip.isEmpty()) height else minOf(height * .6f, inner / aspect)
+            rects[focus.key] = fit(Rect(pad, 0f, pad + inner, stageHeight), aspect)
+            val top = stageHeight + 10 * dp
+            val room = (height - top).coerceAtLeast(0f)
+            val oneColumn = inner / wide * strip.size + gap * (strip.size - 1)
+            val innerDp = inner / dp
+            val columns = when {
+                oneColumn <= room -> 1
+                strip.size <= 6 -> 2
+                else -> ((innerDp + 8) / (if (innerDp < 600) 118 else 178)).toInt().coerceIn(2, 4)
+            }
+            val cardWidth = (inner - gap * (columns - 1)) / columns
+            val cardHeight = cardWidth / wide
+            strip.forEachIndexed { index, card ->
+                val x = pad + (index % columns) * (cardWidth + gap)
+                val y = top + (index / columns) * (cardHeight + gap)
+                rects[card.key] = Rect(x, y, x + cardWidth, y + cardHeight)
+            }
+            val rowCount = (strip.size + columns - 1) / columns
+            val total = rowCount * cardHeight + gap * (rowCount - 1).coerceAtLeast(0)
+            return StagePlan(rects, roles, true, maxOf(total, room), room, if (strip.isEmpty()) 0f else stageHeight + 5 * dp)
+        }
+        else -> {
+            val pad = 16 * dp
+            val cardWidth = (if (smallRoom) 104 else 217) * dp
+            val cardHeight = (if (smallRoom) 76 else 122) * dp
+            val edge = (if (smallRoom) 10 else 14) * dp
+            val gap = (if (smallRoom) 8 else 14) * dp
+            val region = if (strip.isEmpty()) Rect(pad, 0f, width - pad, height)
+                else Rect(pad, 0f, width - pad, (height - cardHeight - 2 * edge).coerceAtLeast(0f))
+            rects[focus.key] = fit(region, aspect)
+            val total = strip.size * cardWidth + gap * (strip.size - 1).coerceAtLeast(0)
+            var x = if (total <= width - 2 * pad) (width - total) / 2 else pad
+            val y = height - edge - cardHeight
+            strip.forEach { rects[it.key] = Rect(x, y, x + cardWidth, y + cardHeight); x += cardWidth + gap }
+            return StagePlan(rects, roles, false, maxOf(total + 2 * pad, width), width, 0f)
+        }
+    }
+}
+
+/**
+ * The call's cards on one canvas. Each card animates from where it was to where the layout puts it
+ * now, so going to focus, back to the grid or swapping the focused card moves the cards instead of
+ * cutting to another screen. Double tap puts a card in fullscreen (see [StageCard]).
+ */
+@Composable
+private fun CallStage(model: RoomModel, tiles: List<StageTile>, focus: StageTile?, expanded: String?,
+    aspects: SnapshotStateMap<String, Float>, landscape: Boolean, shortLandscape: Boolean, portraitStrip: Boolean,
+    smallRoom: Boolean, select: (StageTile) -> Unit, expand: (String?) -> Unit, modifier: Modifier) {
+    val density = LocalDensity.current
+    BoxWithConstraints(modifier.clipToBounds()) {
+        val width = constraints.maxWidth.toFloat()
+        val height = constraints.maxHeight.toFloat()
+        val plan = planStage(tiles, focus, aspects, width, height, density.density, landscape, shortLandscape, portraitStrip, smallRoom)
+        val maxScroll = (plan.extent - plan.viewport).coerceAtLeast(0f)
+        val limit by rememberUpdatedState(maxScroll)
+        val scroll = remember(focus == null, plan.vertical) { mutableFloatStateOf(0f) }
+        val scrolling = rememberScrollableState { delta ->
+            val before = scroll.floatValue.coerceIn(0f, limit)
+            val after = (before - delta).coerceIn(0f, limit)
+            scroll.floatValue = after
+            before - after
+        }
+        Box(Modifier.fillMaxSize().scrollable(scrolling, if (plan.vertical) Orientation.Vertical else Orientation.Horizontal,
+            enabled = expanded == null && maxScroll > 0f)) {
+            if (plan.shield > 0f) Box(Modifier.zIndex(1.5f).fillMaxWidth().height(with(density) { plan.shield.toDp() }).background(Background))
+            tiles.forEach { tile ->
+                key(tile.key) {
+                    val role = plan.roles[tile.key] ?: Role.Grid
+                    StageCard(model, tile, plan.rects[tile.key] ?: Rect(0f, 0f, 0f, 0f), role,
+                        full = expanded == tile.key, hidden = expanded != null && expanded != tile.key,
+                        canvas = Size(width, height), vertical = plan.vertical,
+                        shift = { if (role == Role.Stage) 0f else scroll.floatValue.coerceIn(0f, limit) },
+                        aspects = aspects, select = select, expand = expand)
+                }
+            }
+        }
+    }
+}
+
+/**
+ * One card of [CallStage]. In fullscreen: pinch to zoom (up to 5x) and drag to pan, double tap to
+ * reset the zoom or leave, swipe down to leave, tap to show or hide the top bar (it hides by itself).
+ */
+@Composable
+private fun StageCard(model: RoomModel, tile: StageTile, target: Rect, role: Role, full: Boolean, hidden: Boolean,
+    canvas: Size, vertical: Boolean, shift: () -> Float, aspects: SnapshotStateMap<String, Float>,
+    select: (StageTile) -> Unit, expand: (String?) -> Unit) {
+    val goal = if (full) Rect(Offset.Zero, canvas) else target
+    val motion = spring(dampingRatio = .86f, stiffness = 380f, visibilityThreshold = Rect(.5f, .5f, .5f, .5f))
+    val rect = animateRectAsState(goal, motion, label = "card")
+    val fullness = animateFloatAsState(if (full) 1f else 0f, spring(dampingRatio = .86f, stiffness = 380f), label = "full")
+    val latestGoal by rememberUpdatedState(goal)
+    val moving by remember { derivedStateOf { rect.value != latestGoal } }
+    val appear = remember { Animatable(0f) }
+    LaunchedEffect(Unit) { appear.animateTo(1f, tween(280, easing = WebEase)) }
+    val shown by animateFloatAsState(if (hidden) 0f else 1f, tween(220), label = "hidden")
+    val corner by animateDpAsState(if (full) 0.dp else 12.dp, tween(260, easing = WebEase), label = "corner")
+    val tap by rememberUpdatedState(select)
+    val isHidden by rememberUpdatedState(hidden)
+    val scope = rememberCoroutineScope()
+    var zoom by remember { mutableFloatStateOf(1f) }
+    var pan by remember { mutableStateOf(Offset.Zero) }
+    var drop by remember { mutableFloatStateOf(0f) }
+    var overlay by remember { mutableStateOf(true) }
+    var touched by remember { mutableIntStateOf(0) }
+    LaunchedEffect(full) {
+        overlay = true
+        if (!full && (zoom != 1f || pan != Offset.Zero || drop != 0f)) {
+            val fromZoom = zoom
+            val fromPan = pan
+            val fromDrop = drop
+            animate(0f, 1f, animationSpec = tween(240, easing = WebEase)) { value, _ ->
+                zoom = fromZoom + (1f - fromZoom) * value
+                pan = fromPan * (1f - value)
+                drop = fromDrop * (1f - value)
+            }
+        }
+    }
+    LaunchedEffect(full, overlay, touched) { if (full && overlay) { delay(3000); overlay = false } }
+    val z = when { full -> 3f; moving -> 2.5f; role == Role.Stage -> 2f; else -> 0f }
+    Box(Modifier.zIndex(z)
+        .offset {
+            val r = rect.value
+            val s = shift() * (1f - fullness.value)
+            if (vertical) IntOffset(r.left.roundToInt(), (r.top - s).roundToInt()) else IntOffset((r.left - s).roundToInt(), r.top.roundToInt())
+        }
+        .layout { measurable, constraints ->
+            val r = rect.value
+            val w = r.width.roundToInt().coerceAtLeast(0)
+            val h = r.height.roundToInt().coerceAtLeast(0)
+            val placeable = measurable.measure(Constraints.fixed(w, h))
+            layout(constraints.constrainWidth(w), constraints.constrainHeight(h)) { placeable.place(0, 0) }
+        }
+        .graphicsLayer {
+            alpha = appear.value * shown
+            val grow = .94f + .06f * appear.value
+            scaleX = grow; scaleY = grow
+        }
+        .background(Color.Black.copy(alpha = fullness.value * (1f - (drop / canvas.height.coerceAtLeast(1f)).coerceIn(0f, 1f))))
+        .clipToBounds()
+        .pointerInput(tile.key, full) {
+            detectTapGestures(
+                onTap = {
+                    if (full) { overlay = !overlay; touched++ }
+                    else if (!isHidden) tap(tile)
+                },
+                onDoubleTap = {
+                    if (!full) { if (!isHidden) expand(tile.key) }
+                    else if (zoom > 1.01f) scope.launch {
+                        val from = zoom
+                        val start = pan
+                        animate(0f, 1f, animationSpec = tween(240, easing = WebEase)) { value, _ ->
+                            zoom = from + (1f - from) * value
+                            pan = start * (1f - value)
+                        }
+                    } else expand(null)
+                })
+        }
+        .pointerInput(tile.key, full) {
+            if (!full) return@pointerInput
+            awaitEachGesture {
+                awaitFirstDown(requireUnconsumed = false)
+                var moved = false
+                var dismissing = false
+                var travel = Offset.Zero
+                do {
+                    val event = awaitPointerEvent()
+                    if (event.changes.any { it.isConsumed }) break
+                    val fingers = event.changes.count { it.pressed }
+                    val zoomChange = event.calculateZoom()
+                    val panChange = event.calculatePan()
+                    if (!moved) {
+                        travel += panChange
+                        if (travel.getDistance() > viewConfiguration.touchSlop || (fingers > 1 && zoomChange != 1f)) {
+                            moved = true
+                            dismissing = fingers == 1 && zoom <= 1.01f && travel.y > 0 && abs(travel.y) > abs(travel.x)
+                        }
+                    }
+                    if (moved) {
+                        if (dismissing) drop = (drop + panChange.y).coerceAtLeast(0f)
+                        else {
+                            val next = (zoom * zoomChange).coerceIn(1f, 5f)
+                            val maxX = size.width * (next - 1f) / 2f
+                            val maxY = size.height * (next - 1f) / 2f
+                            pan = Offset((pan.x + panChange.x).coerceIn(-maxX, maxX), (pan.y + panChange.y).coerceIn(-maxY, maxY))
+                            zoom = next
+                        }
+                        event.changes.forEach { if (it.positionChanged()) it.consume() }
+                    }
+                } while (event.changes.any { it.pressed })
+                if (dismissing) {
+                    if (drop > size.height * .16f) expand(null)
+                    else scope.launch { animate(drop, 0f, animationSpec = tween(220, easing = WebEase)) { value, _ -> drop = value } }
+                }
+            }
+        }) {
+        val person = tile.person
+        val watching = person.id in model.watched
+        val revision = model.debugRevision
+        val feed = remember(revision, person.id, tile.screen, watching, person.camera) {
+            if (tile.screen && person.id != "local" && watching) model.video(person.id)
+            else if (!tile.screen && person.camera) model.video(person.id, true) else null
+        }
+        Box(Modifier.fillMaxSize().graphicsLayer {
+            val pull = 1f - .25f * (drop / size.height.coerceAtLeast(1f)).coerceIn(0f, 1f)
+            scaleX = zoom * pull; scaleY = zoom * pull
+            translationX = pan.x
+            translationY = pan.y + drop
+        }) {
+            when {
+                // Like Discord: no preview of your own screen (it would mirror itself), a notice instead.
+                tile.screen && person.id == "local" -> SharingPlaceholder(corner, full, role == Role.Strip, model::stopScreen)
+                tile.screen -> VideoCard(person, feed, role == Role.Stage || full, Modifier.fillMaxSize(), watching,
+                    aspectChanged = { aspects[tile.key] = it }, strip = role == Role.Strip, corner = corner, full = full) { tap(tile) }
+                else -> Participant(person, Modifier.fillMaxSize(), role == Role.Strip, feed, corner = corner, full = full,
+                    aspectChanged = { aspects[tile.key] = it })
+            }
+        }
+        if (full) AnimatedVisibility(overlay && drop == 0f, Modifier.align(Alignment.TopStart).fillMaxWidth(),
+            enter = fadeIn(tween(180)), exit = fadeOut(tween(220))) {
+            val title = when {
+                tile.screen && person.id == "local" -> tr("Sua tela", "Your screen")
+                tile.screen -> tr("Tela de ${person.name}", "${person.name}’s screen")
+                person.id == "local" -> person.name + tr(" (Você)", " (You)")
+                else -> person.name
+            }
+            Row(Modifier.background(Brush.verticalGradient(listOf(Color.Black.copy(alpha = .65f), Color.Transparent)))
+                .padding(start = 6.dp, end = 16.dp, top = 6.dp, bottom = 24.dp),
+                verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                IconAction(R.drawable.web_fullscreen_exit, tr("Sair da tela cheia", "Exit fullscreen"), { expand(null) },
+                    tint = Color.White, size = 44, glyph = 22)
+                Label(title, Modifier.weight(1f, fill = false), Color.White, 16, FontWeight.SemiBold, maxLines = 1)
+                if (tile.screen) Text(tr("AO VIVO", "LIVE"), color = Color.White, fontFamily = Inter,
+                    fontWeight = FontWeight.Bold, fontSize = 11.sp, lineHeight = 11.sp, letterSpacing = 0.22.sp,
+                    modifier = Modifier.clip(RoundedCornerShape(4.dp)).background(Accent).padding(horizontal = 6.dp, vertical = 4.dp))
+            }
+        }
+    }
+}
+
+/**
+ * Your own screen card while sharing (Discord shows the same): the preview would repeat the screen
+ * inside itself, so the card says it is being shared and offers to stop. Small cards get a compact version.
+ */
+@Composable
+private fun SharingPlaceholder(corner: androidx.compose.ui.unit.Dp, full: Boolean, strip: Boolean, stop: () -> Unit) {
+    val phone = LocalConfiguration.current.screenWidthDp <= 600
+    val shape = RoundedCornerShape(corner)
+    BoxWithConstraints(Modifier.fillMaxSize().clip(shape)
+        .background(Brush.verticalGradient(listOf(Color(0xff1a1b20), Color(0xff111215))))
+        .then(if (full) Modifier else Modifier.border(1.dp, Accent.copy(alpha = .35f), shape))) {
+        val compact = maxHeight < 190.dp || maxWidth < 240.dp
+        val tall = maxHeight
+        val across = maxWidth
+        if (compact) {
+            Column(Modifier.align(Alignment.Center).padding(bottom = if (tall > 70.dp) 18.dp else 0.dp),
+                horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Box(Modifier.size(if (strip) 28.dp else 36.dp).clip(CircleShape).background(Accent), contentAlignment = Alignment.Center) {
+                    Glyph(Icons.Outlined.ScreenShare, null, Color.White, if (strip) 15 else 19)
+                }
+                if (tall > 90.dp) Label(tr("Compartilhando", "Sharing"), color = Color.White, size = if (strip) 11 else 12,
+                    weight = FontWeight.Medium, maxLines = 1)
+            }
+            if (tall > 70.dp) Nametag(tr("Sua tela", "Your screen"), Color.White, false, true, phone,
+                Modifier.align(Alignment.BottomStart), live = true)
+        } else {
+            Column(Modifier.align(Alignment.Center).padding(horizontal = 24.dp),
+                horizontalAlignment = Alignment.CenterHorizontally) {
+                Image(painterResource(R.drawable.sharing_screen), null,
+                    Modifier.width(minOf(160.dp, across * .5f)).aspectRatio(160f / 112f))
+                Spacer(Modifier.height(if (tall > 300.dp) 18.dp else 10.dp))
+                Text(tr("Você está compartilhando sua tela!", "You’re sharing your screen!"), color = Color.White,
+                    fontFamily = Inter, fontWeight = FontWeight.SemiBold, fontSize = 17.sp, textAlign = TextAlign.Center)
+                if (tall > 260.dp) {
+                    Spacer(Modifier.height(6.dp))
+                    Text(tr("A prévia fica escondida para a tela não se repetir dentro dela mesma.",
+                        "The preview stays hidden so the screen doesn’t repeat inside itself."), color = Muted,
+                        fontFamily = Inter, fontSize = 13.sp, lineHeight = 17.sp, textAlign = TextAlign.Center)
+                }
+                Spacer(Modifier.height(if (tall > 300.dp) 18.dp else 12.dp))
+                Box(Modifier.height(40.dp).clip(RoundedCornerShape(20.dp)).background(Accent).clickable(onClick = stop)
+                    .padding(horizontal = 20.dp), contentAlignment = Alignment.Center) {
+                    Label(tr("Parar de compartilhar", "Stop sharing"), color = Color.White, size = 14, weight = FontWeight.SemiBold, maxLines = 1)
+                }
+            }
+            if (!full) Nametag(tr("Sua tela", "Your screen"), Color.White, false, false, phone, Modifier.align(Alignment.BottomStart), live = true)
+        }
+    }
+}
+
+private tailrec fun Context.findActivity(): Activity? = when (this) {
+    is Activity -> this
+    is ContextWrapper -> baseContext.findActivity()
+    else -> null
+}
+
 /** Card of someone in the call (avatar or camera). [strip] is the smaller card under a focused screen. */
 @Composable
-private fun Participant(person: Person, modifier: Modifier, strip: Boolean, feed: VideoFeed?, action: (() -> Unit)? = null) {
+private fun Participant(person: Person, modifier: Modifier, strip: Boolean, feed: VideoFeed?, action: (() -> Unit)? = null,
+    corner: androidx.compose.ui.unit.Dp = 12.dp, full: Boolean = false, aspectChanged: ((Float) -> Unit)? = null) {
     val avatarNumber = person.avatar.substringAfterLast('/').substringBefore('.').toIntOrNull()
     val tileColor = AvatarTileColors.getOrNull((avatarNumber ?: 0) - 1) ?: Card
     val phone = LocalConfiguration.current.screenWidthDp <= 600
-    BoxWithConstraints(modifier.clip(RoundedCornerShape(12.dp)).background(if (feed != null) Color.Black else tileColor)
+    BoxWithConstraints(modifier.clip(RoundedCornerShape(corner)).background(if (feed != null) Color.Black else tileColor)
         .then(if (action == null) Modifier else Modifier.clickable(onClick = action))) {
-        if (feed != null) NativeVideo(feed, Modifier.fillMaxSize(), mirror = person.id == "local")
+        if (feed != null) NativeVideo(feed, Modifier.fillMaxSize(), mirror = person.id == "local", aspectChanged = aspectChanged)
         else Avatar(person, if (strip) (if (phone) 36 else 60) else (maxWidth.value * .24f).toInt().coerceIn(40, 96),
             Modifier.align(Alignment.Center), outline = null)
         val name = if (person.id == "local") person.name + tr(" (Você)", " (You)") else person.name
-        Nametag(name, personColor(person), person.muted, strip, phone, Modifier.align(Alignment.BottomStart))
+        if (!full) Nametag(name, personColor(person), person.muted, strip, phone, Modifier.align(Alignment.BottomStart))
     }
 }
 
@@ -786,11 +1136,13 @@ private fun Nametag(name: String, color: Color, muted: Boolean, strip: Boolean, 
 
 @Composable
 private fun VideoCard(person: Person, feed: VideoFeed?, focused: Boolean, modifier: Modifier, watching: Boolean,
-    aspectChanged: ((Float) -> Unit)? = null, strip: Boolean = false, watch: () -> Unit) {
+    aspectChanged: ((Float) -> Unit)? = null, strip: Boolean = false, corner: androidx.compose.ui.unit.Dp = 12.dp,
+    full: Boolean = false, watch: () -> Unit) {
     val title = if (person.id == "local") tr("Sua tela", "Your screen") else tr("Tela de ${person.name}", "${person.name}’s screen")
     val phone = LocalConfiguration.current.screenWidthDp <= 600
-    val shape = RoundedCornerShape(12.dp)
+    val shape = RoundedCornerShape(corner)
     Box(modifier.clip(shape).background(Color.Black).then(when {
+        full -> Modifier
         focused -> Modifier.border(1.dp, Line, shape)
         strip -> Modifier
         else -> Modifier.border(1.dp, Accent.copy(alpha = .35f), shape)
@@ -805,7 +1157,7 @@ private fun VideoCard(person: Person, feed: VideoFeed?, focused: Boolean, modifi
                     color = Color.White, maxLines = 1)
             }
         } else CircularProgressIndicator(Modifier.align(Alignment.Center).size(30.dp), color = TextColor, strokeWidth = 2.dp)
-        Nametag(title, Color.White, false, strip, phone, Modifier.align(Alignment.BottomStart), live = true)
+        if (!full) Nametag(title, Color.White, false, strip, phone, Modifier.align(Alignment.BottomStart), live = true)
     }
 }
 

@@ -10,7 +10,10 @@ import androidx.compose.runtime.setValue
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import io.livekit.android.ConnectOptions
+import io.livekit.android.AudioOptions
+import io.livekit.android.AudioType
 import io.livekit.android.LiveKit
+import io.livekit.android.LiveKitOverrides
 import io.livekit.android.events.RoomEvent
 import io.livekit.android.events.collect
 import io.livekit.android.renderer.TextureViewRenderer
@@ -112,6 +115,8 @@ internal class RoomModel(private val app: Application) : AndroidViewModel(app) {
         private set
 
     init {
+        CallService.stopShare = ::stopScreen
+        CallService.leave = { leave() }
         viewModelScope.launch {
             try {
                 val result = api.request("auth/me")
@@ -230,6 +235,7 @@ internal class RoomModel(private val app: Application) : AndroidViewModel(app) {
         val current = Session(joinedCode, password, joined.optInt("maxPeers"))
         session = current
         room = joinedCode
+        syncCall()
         locked = joined.optBoolean("locked")
         val turn = runCatching { api.request("turn") }.getOrDefault(JSONObject())
         if (session !== current) return
@@ -390,7 +396,7 @@ internal class RoomModel(private val app: Application) : AndroidViewModel(app) {
         if (key == "mesh") {
             val rtc = RtcMesh(app, viewModelScope, id, files, { user?.name.orEmpty() },
                 { peer, kind, payload -> session.outbound.trySend(Outbound(peer, kind, payload)) },
-                ::mediaChanged, ::stopScreen)
+                ::mediaChanged, ::stopScreen, { on -> projecting = on; CallService.sync(app, callWant()) })
             mesh = rtc
             rtc.configureTurn(session.turn)
             rtc.quality(quality)
@@ -400,7 +406,16 @@ internal class RoomModel(private val app: Application) : AndroidViewModel(app) {
             rtc.camera(camera)
         } else {
             val grant = api.request("sfu/token", json("roomId" to session.code, "peerId" to id))
-            val rtc = LiveKit.create(app)
+            // Media audio here too (see RtcMesh.audio): no call mode on the phone.
+            val rtc = LiveKit.create(app, overrides = LiveKitOverrides(audioOptions = AudioOptions(
+                audioOutputType = AudioType.MediaAudioType(),
+                javaAudioDeviceModuleCustomizer = { builder ->
+                    builder.setAudioSource(android.media.MediaRecorder.AudioSource.MIC)
+                        .setUseHardwareAcousticEchoCanceler(false)
+                        .setUseHardwareNoiseSuppressor(false)
+                        .setUseStereoOutput(true)
+                },
+                disableCommunicationModeWorkaround = true)))
             try {
                 rtc.connect(grant.getString("url"), grant.getString("token"), ConnectOptions(autoSubscribe = false))
                 if (this.session !== session) {
@@ -478,6 +493,7 @@ internal class RoomModel(private val app: Application) : AndroidViewModel(app) {
         liveKit?.localParticipant?.setMicrophoneEnabled(on)
         mesh?.microphone(on)
         microphone = on
+        syncCall()
     }
 
     fun deafen() {
@@ -492,6 +508,7 @@ internal class RoomModel(private val app: Application) : AndroidViewModel(app) {
         mesh?.camera(on)
         camera = on
         mediaChanged()
+        syncCall()
     }
 
     fun chooseQuality(next: Quality) {
@@ -516,7 +533,7 @@ internal class RoomModel(private val app: Application) : AndroidViewModel(app) {
             val peerMesh = mesh
             when {
                 rtc != null -> {
-                    val params = ScreenCaptureParams(data, notification = ProjectionService.notice(app), onStop = ::stopScreen)
+                    val params = ScreenCaptureParams(data, notification = CallService.notice(app), onStop = ::stopScreen)
                     sharing = rtc.localParticipant.setScreenShareEnabled(true, params)
                     chooseQuality(quality)
                 }
@@ -559,6 +576,8 @@ internal class RoomModel(private val app: Application) : AndroidViewModel(app) {
         locked = false
         dropMedia()
         files.clear()
+        projecting = false
+        syncCall()
         if (notifyServer) guarded {
             api.request("room/leave", json("roomId" to current.code, "peerId" to id, "final" to true))
         }
@@ -575,6 +594,23 @@ internal class RoomModel(private val app: Application) : AndroidViewModel(app) {
         }
         liveKit?.let { old -> liveKit = null; old.disconnect(); old.release() }
         mediaKey = null
+    }
+
+    private var projecting = false
+
+    private fun callWant() = CallService.Want(room = room,
+        microphone = androidx.core.content.ContextCompat.checkSelfPermission(app, android.Manifest.permission.RECORD_AUDIO) ==
+            android.content.pm.PackageManager.PERMISSION_GRANTED,
+        camera = camera, projection = projecting)
+
+    /** Keeps the call running with the app minimized or the screen locked (CallService). */
+    private fun syncCall() {
+        val want = callWant()
+        viewModelScope.launch {
+            try { CallService.sync(app, want) }
+            catch (e: CancellationException) { throw e }
+            catch (e: Exception) { android.util.Log.w("RoomModel", "Serviço da chamada: $e") }
+        }
     }
 
     private fun mediaChanged() {
@@ -632,7 +668,11 @@ internal class RoomModel(private val app: Application) : AndroidViewModel(app) {
     }
 
     override fun onCleared() {
+        CallService.stopShare = null
+        CallService.leave = null
         leave(false)
+        // viewModelScope is already cancelled here: stop the call service directly.
+        app.stopService(android.content.Intent(app, CallService::class.java))
         super.onCleared()
     }
 

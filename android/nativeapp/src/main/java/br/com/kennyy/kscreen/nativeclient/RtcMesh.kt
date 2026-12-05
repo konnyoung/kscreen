@@ -31,6 +31,7 @@ import livekit.org.webrtc.SurfaceTextureHelper
 import livekit.org.webrtc.VideoCapturer
 import livekit.org.webrtc.VideoSource
 import livekit.org.webrtc.VideoTrack
+import livekit.org.webrtc.audio.JavaAudioDeviceModule
 import org.json.JSONArray
 import org.json.JSONObject
 import java.nio.ByteBuffer
@@ -49,7 +50,9 @@ internal class RtcMesh(
     private val name: () -> String,
     private val send: (String, String, JSONObject) -> Unit,
     private val changed: () -> Unit,
-    private val onScreenEnded: () -> Unit
+    private val onScreenEnded: () -> Unit,
+    /** Adds or removes the screen-capture type of the call service (CallService). */
+    private val projection: suspend (Boolean) -> Unit
 ) {
     val egl = EglBase.create()
     private val factory: PeerConnectionFactory
@@ -74,9 +77,24 @@ internal class RtcMesh(
         continualGatheringPolicy = PeerConnection.ContinualGatheringPolicy.GATHER_CONTINUALLY
     }
 
+    // Media audio, not a phone call: WebRTC's default plays voices as USAGE_VOICE_COMMUNICATION and
+    // records from VOICE_COMMUNICATION, which puts the phone in call mode (call volume, mono,
+    // worse Bluetooth). The site's audio is music and game sound too. Echo is removed in software
+    // (WebRTC's own canceller), which is what runs when the hardware one is off.
+    private val audio = JavaAudioDeviceModule.builder(context)
+        .setAudioSource(android.media.MediaRecorder.AudioSource.MIC)
+        .setAudioAttributes(android.media.AudioAttributes.Builder()
+            .setUsage(android.media.AudioAttributes.USAGE_MEDIA)
+            .setContentType(android.media.AudioAttributes.CONTENT_TYPE_MUSIC).build())
+        .setUseHardwareAcousticEchoCanceler(false)
+        .setUseHardwareNoiseSuppressor(false)
+        .setUseStereoOutput(true)
+        .createAudioDeviceModule()
+
     init {
         PeerConnectionFactory.initialize(PeerConnectionFactory.InitializationOptions.builder(context).createInitializationOptions())
         factory = PeerConnectionFactory.builder()
+            .setAudioDeviceModule(audio)
             .setVideoEncoderFactory(KScreenCodecs.encoders(egl.eglBaseContext))
             .setVideoDecoderFactory(KScreenCodecs.decoders(egl.eglBaseContext))
             .createPeerConnectionFactory()
@@ -352,7 +370,7 @@ internal class RtcMesh(
 
     suspend fun startScreen(consent: Intent) {
         stopScreen()
-        ProjectionService.begin(context) { scope.launch { onScreenEnded() } }
+        projection(true)
         try {
             val capturer = ScreenCapturerAndroid(consent, object : MediaProjection.Callback() {
                 override fun onStop() { scope.launch { onScreenEnded() } }
@@ -361,7 +379,7 @@ internal class RtcMesh(
             screen = capture(capturer, width, height, quality.fps)
             peers.values.forEach { attach(it); announce(it) }
         } catch (error: Exception) {
-            ProjectionService.finish(context)
+            projection(false)
             throw error
         }
     }
@@ -371,7 +389,7 @@ internal class RtcMesh(
         screen = null
         peers.values.forEach { attach(it); announce(it) }
         old.close()
-        ProjectionService.finish(context)
+        scope.launch { runCatching { projection(false) } }
     }
 
     fun quality(value: Quality) {
@@ -454,6 +472,7 @@ internal class RtcMesh(
         micTrack?.dispose()
         micSource?.dispose()
         factory.dispose()
+        audio.release()
         egl.release()
     }
 
