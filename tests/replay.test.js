@@ -119,6 +119,17 @@ test('buffer keeps the configured length, starting on a keyframe', () => {
   assert.ok(snap.seconds >= 10 && snap.seconds < 12.1, `clip of ${snap.seconds} s`);
 });
 
+test('a clip excludes audio packets beyond the end of its video', () => {
+  const { replay } = makeReplay();
+  const r = runningRecorder(replay, fakeTrack());
+  feedVideo(r, 5);
+  const track = new AudioTrackRecorder(r, 'screen', {}, { force: false, name: 'screen' });
+  track.info = { codec: 'opus' };
+  track.samples = [4_000_000, 4_990_000, 5_500_000].map(t => ({ t, duration: 20_000 }));
+  r.audioTracks.screen = track;
+  assert.deepEqual(r.snapshot(5).audios[0].samples.map(sample => sample.t), [4_000_000]);
+});
+
 test('raising the length mid-share raises the memory cap too (clips were stuck at the old size)', () => {
   const { replay } = makeReplay();
   const r = runningRecorder(replay, fakeTrack());

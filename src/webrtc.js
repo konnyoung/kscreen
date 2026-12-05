@@ -12,6 +12,8 @@
 import noiseWorkletUrl from './noise-worklet.js?url';
 import rnnoiseWasmUrl from './vendor/rnnoise/rnnoise-0.2.wasm?url';
 import { NativeCapture, prepareNativeSender } from './native-capture.js';
+import { AndroidCapture, isAndroidApp } from './android-capture.js';
+import { tr } from './i18n.js';
 
 let rnnoiseBytes = null;
 function loadRnnoise() {
@@ -337,6 +339,7 @@ const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms));
 // 'desktop' (the Windows/Linux app), 'mobile' (phones and tablets) or 'browser'.
 export function detectDevice() {
   if (typeof window === 'undefined') return 'browser';
+  if (isAndroidApp) return 'mobile';
   if (window.kscreenDesktop?.isDesktop) return 'desktop';
   const ua = navigator.userAgent || '';
   const mobile = navigator.userAgentData?.mobile
@@ -1328,7 +1331,8 @@ export class P2PEngine {
     }
     try {
       // Constraints are replaced wholesale, so "Original" drops the size limits.
-      await track.applyConstraints(this.videoConstraints());
+      if (this.androidCapture) this.androidCapture.configure(next);
+      else await track.applyConstraints(this.videoConstraints());
     } catch (err) {
       this.log(`O navegador não aceitou ${SHARE_RESOLUTIONS[next.resolution].label} a ${next.fps} FPS: ${err.message}`, 'warn');
     }
@@ -1907,6 +1911,7 @@ export class P2PEngine {
 
   async startScreenShare() {
     if (this.localStream) return this.localStream;
+    if (isAndroidApp) return this.shareAndroidScreen();
     const bridge = window.kscreenDesktop?.nativeVideo;
     const room = this.activeRoomId;
     let stream;
@@ -1921,6 +1926,40 @@ export class P2PEngine {
     }
     stream ??= await this.captureDisplay();
     // A new share always starts with its audio on.
+    this.shareAudioEnabled = true;
+    this.goLive(stream);
+    this.log('Compartilhamento de tela iniciado.', 'success');
+    return stream;
+  }
+
+  async shareAndroidScreen() {
+    if (this.androidPending) throw new DOMException('Seleção em andamento.', 'AbortError');
+    const room = this.activeRoomId;
+    if (!room) throw new DOMException('A sala mudou.', 'AbortError');
+    const previous = this.androidCapture;
+    const capture = new AndroidCapture(tr);
+    this.androidPending = capture;
+    capture.onEnded = (err) => {
+      if (this.androidCapture !== capture || this.androidPending) return;
+      this.stopScreenShare();
+      if (err.name !== 'AbortError') this.log(err.message, 'warn');
+    };
+    let stream;
+    try {
+      stream = await capture.start(this.shareSettings, previous ? this.shareAudioEnabled : true);
+      if (room !== this.activeRoomId || capture.closed) throw new DOMException('A sala mudou.', 'AbortError');
+    } catch (err) {
+      capture.end(err, true);
+      if (this.androidPending === capture) {
+        this.androidPending = null;
+        if (previous?.closed && this.androidCapture === previous) this.stopScreenShare();
+      }
+      throw err;
+    }
+    this.androidPending = null;
+    this.androidCapture = capture;
+    previous?.end(undefined, true);
+    this.captureHidden = false;
     this.shareAudioEnabled = true;
     this.goLive(stream);
     this.log('Compartilhamento de tela iniciado.', 'success');
@@ -2061,6 +2100,7 @@ export class P2PEngine {
   // "Alterar a transmissão": pick another window/screen without ending the live.
   async switchScreenShare() {
     if (!this.localStream) return this.startScreenShare();
+    if (isAndroidApp) return this.shareAndroidScreen();
     const old = this.localStream;
     const native = this.nativeCapture;
     if (native && !native.closed) return this.switchNativeSource(native);
@@ -2175,6 +2215,11 @@ export class P2PEngine {
   }
 
   stopScreenShare() {
+    const android = this.androidCapture;
+    const pending = this.androidPending;
+    this.androidCapture = this.androidPending = null;
+    pending?.end(undefined, true);
+    android?.end(undefined, true);
     const stream = this.localStream;
     if (!stream) return;
     this.localStream = null;

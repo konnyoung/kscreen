@@ -100,8 +100,7 @@ export function sameAspect(size, video) {
 }
 
 // Null when there's no replay here (web, old app, missing feature).
-export async function initReplay(engine, { onChange = () => {}, toast = () => {}, onSaved = () => {}, roomVoices = () => null } = {}) {
-  const bridge = window.kscreenDesktop?.replay;
+export async function initReplay(engine, { bridge = window.kscreenDesktop?.replay, onChange = () => {}, toast = () => {}, onSaved = () => {}, roomVoices = () => null } = {}) {
   if (!bridge || bridge.api !== REPLAY_API || typeof bridge.capabilities !== 'function') return null;
   let caps;
   try { caps = await bridge.capabilities(); } catch { return null; }
@@ -322,7 +321,7 @@ export class InstantReplay {
       this.hotkeyWarned = true;
       this.toast(`Para salvar clipes por atalho no Hyprland, adicione ao ${this.shortcut.configFile || 'hyprland.conf'}: ${this.shortcut.bindLine}`, 12000);
     }
-    if (!this.hotkeyRegistered && !this.hotkeyWarned) {
+    if (this.shortcut.via !== 'app' && !this.hotkeyRegistered && !this.hotkeyWarned) {
       this.hotkeyWarned = true;
       this.toast(this.wayland
         ? `No Wayland o atalho depende do sistema. Use o botão no menu da transmissão, ou crie um atalho do sistema com o comando ${this.saveClipCommand}.`
@@ -392,7 +391,7 @@ export class InstantReplay {
         if (result.audio === 'opus') this.diag('aac-failed');
         this.toast(`Clipe salvo (${Math.round(snapshot.seconds)} s): ${result.name}`, 5000, {
           onClick: () => this.showClip(result.path),
-          title: 'Mostrar na pasta'
+          title: this.shortcut.via === 'app' ? 'Abrir clipe' : 'Mostrar na pasta'
         });
         console.info('[replay] clipe salvo', result.path);
       }
@@ -768,8 +767,11 @@ export class Recorder {
     }
     const samples = this.gops.slice(first).flatMap(g => g.samples);
     const start = samples[0].t;
+    const last = samples.at(-1).t;
+    // Audio may run ahead of the last encoded video frame, especially on a still screen.
+    const end = last + (samples.length > 1 ? last - samples.at(-2).t : 33_333);
     const audios = [this.audioTracks.screen, this.audioTracks.mic, this.audioTracks.room]
-      .map(track => track?.snapshot(start))
+      .map(track => track?.snapshot(start, end))
       .filter(Boolean);
     return {
       seconds: (this.lastVideoT - start) / 1e6,
@@ -1030,10 +1032,10 @@ export class AudioTrackRecorder {
     this.recorder.bytes -= freed;
   }
 
-  snapshot(start) {
+  snapshot(start, end = Infinity) {
     // AAC needs its decoder description; Opus can do without (defaults).
     if (!this.info || (!this.info.description && this.info.codec !== 'opus')) return null;
-    const samples = this.samples.filter(a => a.t >= start);
+    const samples = this.samples.filter(a => a.t >= start && a.t + (a.duration || 20_000) <= end);
     return samples.length ? { ...this.info, samples } : null;
   }
 

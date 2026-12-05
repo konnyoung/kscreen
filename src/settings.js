@@ -936,9 +936,11 @@ export function initSettings(api) {
     if (cur.enabled) {
       items.push(
         field('Duração do clipe', segmented(r.durations().map(n => ({ id: n, label: `${n} s` })), cur.seconds, (seconds) => r.set({ seconds: Number(seconds) }), 'Duração do clipe'),
-          'Quanto tempo para trás o clipe guarda.', 'segundos tempo'),
+          'Quanto tempo para trás o clipe guarda.', 'segundos tempo'));
+      if (r.hotkeys().length) items.push(
         field('Atalho para salvar', select(r.hotkeys().map(k => ({ id: k, label: k })), cur.hotkey, (hotkey) => r.set({ hotkey }), 'Atalho para salvar'),
-          'Funciona mesmo com o jogo em primeiro plano, enquanto o Instant Replay estiver ativo. Nesse tempo a tecla não chega ao jogo.', 'tecla atalho hotkey'),
+          'Funciona mesmo com o jogo em primeiro plano, enquanto o Instant Replay estiver ativo. Nesse tempo a tecla não chega ao jogo.', 'tecla atalho hotkey'));
+      items.push(
         switchItem('Gravar o microfone', 'Sua voz, como a sala ouve (com a supressão de ruído).', cur.mic !== false, (on) => r.set({ mic: on }), { search: 'voz microfone mic' }),
         switchItem('Gravar o microfone mesmo mutado', 'Sua voz vai para o clipe mesmo com o microfone mutado na sala. Só fica no seu computador: a sala continua sem ouvir nada. O microfone fica aberto enquanto você transmite.', cur.mic !== false && !!cur.micAlways, (on) => r.set({ micAlways: on }), { disabled: cur.mic === false, search: 'mudo mutado sempre voz' }),
         switchItem('Gravar as vozes da sala', 'As vozes de quem está na sala, como você ouve (com os volumes que você ajustou). Fica só no seu computador.', !!cur.voices, (on) => r.set({ voices: on }), { search: 'vozes sala chamada amigos call' }));
@@ -966,10 +968,10 @@ export function initSettings(api) {
           : tr('No Wayland o sistema define a tecla (pode pedir confirmação quando o replay liga). Se não funcionar, crie um atalho do sistema com o comando: {cmd}').replace('{cmd}', r.saveClipCommand())));
       } else if (r.wayland()) {
         items.push(note(tr('No Wayland, quem libera atalhos globais é o sistema (pode pedir permissão). Se não funcionar, crie um atalho em Configurações do sistema → Teclado com o comando: {cmd}').replace('{cmd}', r.saveClipCommand())));
-      } else if (live && r.active() && !r.hotkeyRegistered()) {
+      } else if (r.hotkeys().length && live && r.active() && !r.hotkeyRegistered()) {
         items.push(note(tr('O atalho {key} está em uso por outro programa. Escolha outro.').replace('{key}', cur.hotkey), 'warn'));
       }
-      const gpu = gpuBlock(r);
+      const gpu = sc.via === 'app' ? null : gpuBlock(r);
       if (gpu) items.push(gpu);
       if (r.aacMissing()) items.push(note('Sem o ffmpeg instalado, o áudio dos clipes sai em Opus, que alguns celulares e editores não tocam. Instale o ffmpeg para ele sair em AAC.', 'warn'));
       if (r.error()) items.push(note(r.error(), 'warn'));
@@ -977,7 +979,7 @@ export function initSettings(api) {
     }
     items.push(h('div', { class: 'set-row', 'data-search': 'pasta clipes vídeos abrir' },
       h('span', { class: 'set-row-text' }, h('span', { class: 'set-row-label' }, 'Clipes salvos'),
-        h('span', { class: 'set-row-hint' }, 'Ficam na pasta Vídeos, em kScreen.')),
+        h('span', { class: 'set-row-hint' }, r.shortcut().via === 'app' ? 'Ficam na pasta Filmes, em kScreen.' : 'Ficam na pasta Vídeos, em kScreen.')),
       button('Abrir pasta', () => r.openFolder())));
     return block('Instant Replay', ...items);
   }

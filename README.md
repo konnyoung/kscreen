@@ -103,6 +103,10 @@ pela GPU e links `kscreen://`. Detalhes de build e de cada sistema no
 cd desktop && npm install && npm run dev
 ```
 
+## App Android
+
+O projeto em [`android/`](android/) usa a interface original e publica a captura nativa nas mesmas salas do site. O [guia de compilação](android/README.md) descreve os requisitos e como conectar o app a um servidor próprio.
+
 ## Licença
 
 [GPL-3.0](LICENSE). Pode usar, modificar e hospedar; se distribuir uma versão modificada, o código

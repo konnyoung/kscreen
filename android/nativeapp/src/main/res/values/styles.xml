@@ -1,0 +1,8 @@
+<resources>
+    <style name="NativeTheme" parent="android:style/Theme.Material.NoActionBar">
+        <item name="android:windowBackground">#0d0d0d</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:windowLightNavigationBar">false</item>
+        <item name="android:windowSoftInputMode">adjustResize</item>
+    </style>
+</resources>
