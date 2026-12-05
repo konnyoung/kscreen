@@ -75,6 +75,8 @@ internal class RoomModel(private val app: Application) : AndroidViewModel(app) {
     private var mediaJob: Job? = null
     private var mesh: RtcMesh? = null
     private var liveKit: Room? = null
+    /** The audio module of each SFU room: LiveKit doesn't release one it was given. */
+    private val sfuAudio = HashMap<Room, livekit.org.webrtc.audio.JavaAudioDeviceModule>()
     /** One GL context for every SFU session: the codecs above render and encode on it. */
     private val sfuEglLazy = lazy { EglBase.create() }
     private val sfuEgl by sfuEglLazy
@@ -412,16 +414,15 @@ internal class RoomModel(private val app: Application) : AndroidViewModel(app) {
             rtc.camera(camera)
         } else {
             val grant = api.request("sfu/token", json("roomId" to session.code, "peerId" to id))
-            // Media audio here too (see RtcMesh.audio): no call mode on the phone.
+            // Media audio here too, with the microphone closed while muted (see mediaAudioModule).
+            val audio = mediaAudioModule(app).also { it.setAudioRecordEnabled(microphone) }
             val rtc = LiveKit.create(app, overrides = LiveKitOverrides(audioOptions = AudioOptions(
                 audioOutputType = AudioType.MediaAudioType(),
-                javaAudioDeviceModuleCustomizer = { builder ->
-                    builder.setAudioSource(android.media.MediaRecorder.AudioSource.MIC)
-                        .setUseHardwareAcousticEchoCanceler(false)
-                        .setUseHardwareNoiseSuppressor(false)
-                        .setUseStereoOutput(true)
-                },
-                disableCommunicationModeWorkaround = true),
+                audioDeviceModule = audio,
+                disableCommunicationModeWorkaround = true,
+                // LiveKit opens the microphone on connect to have it warm for the first unmute:
+                // muted people saw the phone's "microphone in use" mark the whole call.
+                disableAudioPrewarming = true),
                 // The P2P hardware codecs in low latency (KScreenCodecs). LiveKit's default sent the
                 // phone screen as software VP8: 1 to 2 frames per second at 1080x2400.
                 videoEncoderFactory = KScreenCodecs.encoders(sfuEgl.eglBaseContext),
@@ -431,9 +432,11 @@ internal class RoomModel(private val app: Application) : AndroidViewModel(app) {
                 rtc.connect(grant.getString("url"), grant.getString("token"), ConnectOptions(autoSubscribe = false))
                 if (this.session !== session) {
                     rtc.release()
+                    audio.release()
                     return
                 }
                 liveKit = rtc
+                sfuAudio[rtc] = audio
                 mediaJob = viewModelScope.launch {
                     rtc.events.collect { event ->
                         if (liveKit === rtc) {
@@ -457,6 +460,8 @@ internal class RoomModel(private val app: Application) : AndroidViewModel(app) {
             } catch (e: Exception) {
                 liveKit = null
                 rtc.release()
+                sfuAudio.remove(rtc)
+                audio.release()
                 throw e
             }
         }
@@ -501,6 +506,7 @@ internal class RoomModel(private val app: Application) : AndroidViewModel(app) {
 
     fun mic() = guarded {
         val on = !microphone
+        liveKit?.let { rtc -> sfuAudio[rtc]?.setAudioRecordEnabled(on) }
         liveKit?.localParticipant?.setMicrophoneEnabled(on)
         mesh?.microphone(on)
         microphone = on
@@ -624,7 +630,7 @@ internal class RoomModel(private val app: Application) : AndroidViewModel(app) {
             mesh = null
             old.close()
         }
-        liveKit?.let { old -> liveKit = null; old.disconnect(); old.release() }
+        liveKit?.let { old -> liveKit = null; old.disconnect(); old.release(); sfuAudio.remove(old)?.release() }
         mediaKey = null
     }
 

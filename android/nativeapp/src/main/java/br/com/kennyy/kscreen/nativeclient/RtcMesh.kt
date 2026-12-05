@@ -81,15 +81,7 @@ internal class RtcMesh(
     // records from VOICE_COMMUNICATION, which puts the phone in call mode (call volume, mono,
     // worse Bluetooth). The site's audio is music and game sound too. Echo is removed in software
     // (WebRTC's own canceller), which is what runs when the hardware one is off.
-    private val audio = JavaAudioDeviceModule.builder(context)
-        .setAudioSource(android.media.MediaRecorder.AudioSource.MIC)
-        .setAudioAttributes(android.media.AudioAttributes.Builder()
-            .setUsage(android.media.AudioAttributes.USAGE_MEDIA)
-            .setContentType(android.media.AudioAttributes.CONTENT_TYPE_MUSIC).build())
-        .setUseHardwareAcousticEchoCanceler(false)
-        .setUseHardwareNoiseSuppressor(false)
-        .setUseStereoOutput(true)
-        .createAudioDeviceModule()
+    private val audio = mediaAudioModule(context)
 
     init {
         PeerConnectionFactory.initialize(PeerConnectionFactory.InitializationOptions.builder(context).createInitializationOptions())
@@ -365,6 +357,8 @@ internal class RtcMesh(
             micTrack = factory.createAudioTrack("mic-$myId", micSource)
         }
         micTrack?.setEnabled(on)
+        // Muted, the phone's microphone is closed (WebRTC sends silence), not just left unsent.
+        audio.setAudioRecordEnabled(on)
         peers.values.forEach { attach(it); announce(it) }
     }
 
@@ -527,3 +521,25 @@ private suspend fun PeerConnection.setDescription(sdp: SessionDescription, local
         }
         if (local) setLocalDescription(observer, sdp) else setRemoteDescription(observer, sdp)
     }
+
+/**
+ * Media audio, not a phone call: WebRTC's default plays voices as USAGE_VOICE_COMMUNICATION and
+ * records from VOICE_COMMUNICATION, which puts the phone in call mode (call volume, mono, worse
+ * Bluetooth). The site's audio is music and game sound too. Echo is removed in software (WebRTC's
+ * own canceller), which is what runs when the hardware one is off.
+ *
+ * The microphone starts closed: WebRTC opens it as soon as a call can send audio, even with no
+ * microphone track, so a muted person had the phone's "microphone in use" mark the whole call.
+ * [JavaAudioDeviceModule.setAudioRecordEnabled] opens and closes it with the mute button.
+ */
+internal fun mediaAudioModule(context: android.content.Context): JavaAudioDeviceModule =
+    JavaAudioDeviceModule.builder(context)
+        .setAudioSource(android.media.MediaRecorder.AudioSource.MIC)
+        .setAudioAttributes(android.media.AudioAttributes.Builder()
+            .setUsage(android.media.AudioAttributes.USAGE_MEDIA)
+            .setContentType(android.media.AudioAttributes.CONTENT_TYPE_MUSIC).build())
+        .setUseHardwareAcousticEchoCanceler(false)
+        .setUseHardwareNoiseSuppressor(false)
+        .setUseStereoOutput(true)
+        .createAudioDeviceModule()
+        .also { it.setAudioRecordEnabled(false) }
