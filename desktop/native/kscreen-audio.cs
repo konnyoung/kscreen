@@ -137,8 +137,11 @@ static class Program
     // admin). Measured with Minecraft + shaders at 99% GPU: DXGI capture + AMF encode = 10 FPS at
     // normal priority, 31 at HIGH, 58 at REALTIME. The per-machine installer (UAC) registers a
     // SYSTEM task that runs "--boost-app" from Program Files (admin-only writable); the app starts
-    // it with "schtasks /run" when a share begins. The task takes no arguments and only touches
-    // processes whose image is this installation's kScreen.exe.
+    // it with "schtasks /run" when a share begins and again once the native capture helper is
+    // running. The task takes no arguments and only touches processes whose image is this
+    // installation's kScreen.exe or resources\kscreen-capture.exe. The helper does the capture
+    // and the encoding: left at normal priority while the rest of kScreen ran at REALTIME, a game
+    // at 100% GPU starved only it (Desktop Duplication and AMF stalled for seconds, 04/12/2026).
     const string GpuTaskName = "kScreen GPU";
     const int D3DKMT_PRIORITY_NORMAL = 2;
 
@@ -154,9 +157,18 @@ static class Program
 
     static int BoostApp()
     {
-        string target = AppExe();
+        int ok = BoostImage("kScreen", AppExe());
+        string capture = Path.Combine(Path.GetDirectoryName(AppExe()), "resources", "kscreen-capture.exe");
+        ok += BoostImage("kscreen-capture", capture);
+        Console.WriteLine(ok);
+        return ok > 0 ? 0 : 1;
+    }
+
+    // REALTIME for the processes with this name whose image is exactly `target`.
+    static int BoostImage(string processName, string target)
+    {
         int ok = 0;
-        foreach (Process p in Process.GetProcessesByName("kScreen"))
+        foreach (Process p in Process.GetProcessesByName(processName))
         {
             IntPtr h = OpenProcess(PROCESS_SET_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION, false, p.Id);
             if (h == IntPtr.Zero) continue;
@@ -171,8 +183,7 @@ static class Program
             catch { /* old Windows */ }
             finally { CloseHandle(h); }
         }
-        Console.WriteLine(ok);
-        return ok > 0 ? 0 : 1;
+        return ok;
     }
 
     static int InstallGpuTask()

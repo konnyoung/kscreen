@@ -200,6 +200,69 @@ impl LowerLayer<'_> {
 }
 
 
+// The capture and the encoder run here, so this process needs the GPU priority the rest of
+// kScreen gets. At normal priority a game at 100% GPU starved only it: Desktop Duplication and
+// AMF stopped for seconds while kScreen's other processes ran at REALTIME. HIGH needs no admin.
+// REALTIME comes from the installer's elevated task ("kScreen GPU"). It is run here and awaited
+// before the D3D11 device exists: creating the device at HIGH with a game at full GPU took up to
+// 38 s, and the AMD capture needs REALTIME to keep up.
+fn raise_priority() {
+    #[link(name = "gdi32")]
+    unsafe extern "system" {
+        fn D3DKMTSetProcessSchedulingPriorityClass(process: isize, class: i32) -> i32;
+        fn D3DKMTGetProcessSchedulingPriorityClass(process: isize, class: *mut i32) -> i32;
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn SetPriorityClass(process: isize, class: u32) -> i32;
+    }
+    const CURRENT_PROCESS: isize = -1;
+    const D3DKMT_SCHEDULINGPRIORITYCLASS_HIGH: i32 = 4;
+    const D3DKMT_SCHEDULINGPRIORITYCLASS_REALTIME: i32 = 5;
+    const ABOVE_NORMAL_PRIORITY_CLASS: u32 = 0x8000;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    unsafe {
+        let gpu = D3DKMTSetProcessSchedulingPriorityClass(CURRENT_PROCESS, D3DKMT_SCHEDULINGPRIORITYCLASS_HIGH);
+        if gpu != 0 {
+            eprintln!("Prioridade de GPU HIGH recusada ({gpu:#x})");
+        }
+        SetPriorityClass(CURRENT_PROCESS, ABOVE_NORMAL_PRIORITY_CLASS);
+    }
+    // Installed: resources\kscreen-capture.exe next to ..\kScreen.exe (older apps don't pass
+    // KSCREEN_REALTIME_TASK). The task only boosts that installed path.
+    let installed = env::current_exe().ok().is_some_and(|exe| {
+        exe.parent()
+            .and_then(|dir| dir.parent())
+            .is_some_and(|dir| dir.join("kScreen.exe").exists())
+    });
+    if !installed && env::var_os("KSCREEN_REALTIME_TASK").is_none() {
+        return;
+    }
+    use std::os::windows::process::CommandExt;
+    let ran = std::process::Command::new("schtasks.exe")
+        .args(["/run", "/tn", "kScreen GPU"])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .status()
+        .is_ok_and(|status| status.success());
+    if !ran {
+        eprintln!("Tarefa de prioridade REALTIME indisponível");
+        return;
+    }
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(3) {
+        let mut class = 0;
+        unsafe { D3DKMTGetProcessSchedulingPriorityClass(CURRENT_PROCESS, &mut class) };
+        if class == D3DKMT_SCHEDULINGPRIORITYCLASS_REALTIME {
+            eprintln!("Prioridade de GPU: REALTIME");
+            return;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    eprintln!("Prioridade de GPU REALTIME não chegou em 3 s");
+}
+
 fn record(
     source: Source,
     software: bool,
@@ -208,7 +271,8 @@ fn record(
     commands: Option<&mpsc::Receiver<Command>>,
     output: &mut Output<'_>,
 ) -> Result<()> {
-    let mut capture = Capture::new(source).context("captura")?;
+    raise_priority();
+    let mut capture = Capture::new(source, settings.fps).context("captura")?;
     let hardware = Hardware::open(&capture, software);
     let mut pipeline: Option<Pipeline<'_>> = None;
     let mut layer_count = 0;
@@ -229,6 +293,7 @@ fn record(
     let mut awaiting_frame_since = start;
     let mut observed_size = capture.size();
     let mut size_changed_at = start;
+    crate::diag::start();
 
     loop {
         if let Some(command) = command.take() {
@@ -287,6 +352,7 @@ fn record(
             break;
         }
         // Deliver the lower access units before the original triggers the canvas paint.
+        crate::diag::stage(crate::diag::Stage::Output);
         for (index, layer) in layers[..layer_count].iter_mut().enumerate() {
             if let Some(p) = &mut layer.pipeline {
                 p.encoder
@@ -322,7 +388,9 @@ fn record(
                 if current_frame.is_some() {
                     awaiting_frame_since = now;
                 }
+                crate::diag::stage(crate::diag::Stage::Capture);
                 capture.latest(&mut current_frame)?;
+                crate::diag::stage(crate::diag::Stage::Capture);
             }
             let source = capture.size();
             if source != observed_size {
@@ -467,11 +535,15 @@ fn record(
                         layer.needs_idr = false;
                     }
                 }
+                crate::diag::stage(crate::diag::Stage::Convert);
                 let texture = p
                     .converter
                     .nv12(frame, p.encoder.reusable_texture())
                     .context("BGRA → NV12")?;
-                if p.encoder.submit(&texture, pts, needs_idr)? {
+                crate::diag::stage(crate::diag::Stage::Submit);
+                let accepted = p.encoder.submit(&texture, pts, needs_idr)?;
+                crate::diag::submitted(accepted);
+                if accepted {
                     needs_idr = false;
                     if let Some(requested) = requested_idr.take() {
                         eprintln!(
@@ -485,6 +557,7 @@ fn record(
                 bail!("WGC não entregou nenhum quadro");
             }
         }
+        crate::diag::stage(crate::diag::Stage::Wait);
         let until = next.saturating_duration_since(Instant::now());
         let delay = until.min(Duration::from_millis(2));
         if let Some(rx) = commands {

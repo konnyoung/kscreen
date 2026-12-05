@@ -191,6 +191,7 @@ impl Output<'_> {
                 "IDR sem SPS/PPS (NALs: {nals:#x})"
             );
         }
+        crate::diag::stage(crate::diag::Stage::Write);
         if self.stream {
             self.writer
                 .write_all(&header(1, layer, key, pts, (width, height), bytes.len()))?;
@@ -198,6 +199,9 @@ impl Output<'_> {
         self.writer.write_all(bytes)?;
         if self.stream {
             self.writer.flush()?;
+        }
+        if layer == 0 {
+            crate::diag::wrote();
         }
         self.frames += u64::from(layer == 0);
         Ok(())

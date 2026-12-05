@@ -69,7 +69,10 @@ module.exports = {
         });
       }),
       start(settings, { software = false } = {}) {
-        const child = spawn(capturePath(), software ? ['--software'] : [], { windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
+        // Installed builds have the elevated "kScreen GPU" task: the helper runs it and waits for
+        // REALTIME GPU priority before creating its device (AMD capture needs it under a game).
+        const env = app.isPackaged ? { ...process.env, KSCREEN_REALTIME_TASK: '1' } : process.env;
+        const child = spawn(capturePath(), software ? ['--software'] : [], { windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'], env });
         child.stdin.on('error', () => {});
         child.stderr.on('data', d => console.warn('[kscreen-capture]', String(d).trim()));
         const handle = handleOf(child);

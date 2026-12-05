@@ -791,6 +791,10 @@ async function selectNativeCapture(event, input, switching) {
       previous.stop();
     }
     live = true;
+    // The helper does the capture and the encoding: it needs the same GPU priority as the rest of
+    // kScreen (the elevated task now covers kscreen-capture.exe too), or a game at 100% GPU
+    // starves only it and the share stops.
+    boostSharePriority();
     for (const chunk of early.splice(0)) {
       if (!sender.isDestroyed()) sender.send('native-capture:data', chunk);
     }

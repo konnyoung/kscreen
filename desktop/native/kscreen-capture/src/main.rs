@@ -5,6 +5,7 @@
 // The Linux helper is single-layer: parts of the shared protocol only serve Windows.
 #![cfg_attr(not(windows), allow(dead_code))]
 
+mod diag;
 mod modes;
 mod protocol;
 

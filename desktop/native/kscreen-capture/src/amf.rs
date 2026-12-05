@@ -1,4 +1,14 @@
-use std::{ffi::c_void, ptr, slice};
+use std::{
+    ffi::c_void,
+    ptr, slice,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
+    thread,
+    time::Duration,
+};
 
 use anyhow::{Result, bail, ensure};
 use windows::{
@@ -22,6 +32,8 @@ const AMF_REPEAT: i32 = 24;
 const AMF_INPUT_FULL: i32 = 25;
 const AMF_DX11_0: i32 = 110;
 const AMF_SURFACE_NV12: i32 = 1;
+const AMF_SURFACE_BGRA: i32 = 3;
+const AMF_MEMORY_DX11: i32 = 3;
 const AMF_MEMORY_HOST: i32 = 1;
 const AMF_BUFFER_ID: GUID = GUID::from_u128(0xb04b7248_b6f0_4321_b691_baa4740f9fcb);
 
@@ -109,6 +121,23 @@ struct Data {
     _unused: [usize; 5],
     set_pts: unsafe extern "system" fn(Raw, i64),
     get_pts: unsafe extern "system" fn(Raw) -> i64,
+}
+
+#[repr(C)]
+struct Surface {
+    _data: Data,
+    _duration: [usize; 2],
+    format: unsafe extern "system" fn(Raw) -> i32,
+    _planes_count: usize,
+    plane_at: unsafe extern "system" fn(Raw, usize) -> Raw,
+}
+
+// AMFPlane: AMFInterface (acquire, release, query), then GetType and GetNative.
+#[repr(C)]
+struct Plane {
+    _interface: [usize; 3],
+    _kind: usize,
+    native: unsafe extern "system" fn(Raw) -> Raw,
 }
 
 #[repr(C)]
@@ -351,5 +380,157 @@ impl Drop for Encoder<'_> {
     fn drop(&mut self) {
         let component = self.component.0;
         unsafe { (vtable::<Component>(component).terminate)(component) };
+    }
+}
+
+// AMD's display capture (AMFDisplayCapture, the capture behind ReLive): reads the monitor's
+// output in the driver instead of the DWM. Desktop Duplication and WGC hand out a copy the DWM
+// makes from the game's frame, and with a game holding the GPU that copy runs seconds late;
+// this one keeps 60 fps (docs/captura-nativa-travamento-amf.md). Needs the helper at REALTIME
+// GPU priority: below that it stalls the same way.
+//
+// QueryOutput waits for the next presented frame and, on a still screen, fails after ~1 s, so
+// it runs on a thread of its own; the capture loop takes the newest surface without waiting.
+pub struct DisplayCapture {
+    shared: Arc<Shared>,
+    // The surface last handed out, until the caller has queued and flushed its copy.
+    held: Option<Object>,
+    thread: Option<thread::JoinHandle<()>>,
+}
+
+#[derive(Default)]
+struct Shared {
+    newest: Mutex<Option<Sendable<Object>>>,
+    error: Mutex<Option<String>>,
+    stop: AtomicBool,
+}
+
+struct Sendable<T>(T);
+// AMF objects and D3D11 devices are free-threaded; only one thread uses each at a time here.
+unsafe impl<T> Send for Sendable<T> {}
+
+impl DisplayCapture {
+    pub fn new(device: &ID3D11Device, monitor: usize, fps: u32) -> Result<Self> {
+        let shared = Arc::new(Shared::default());
+        let (ready, started) = mpsc::channel();
+        let device = Sendable(device.clone());
+        let thread = {
+            let shared = shared.clone();
+            thread::spawn(move || {
+                let device = device;
+                let opened = (|| -> Result<(Runtime, Object)> {
+                    let runtime = Runtime::new(&device.0)?;
+                    let mut component = ptr::null_mut();
+                    unsafe {
+                        check(
+                            "CreateComponent(AMFDisplayCapture)",
+                            (vtable::<Factory>(runtime.factory).component)(
+                                runtime.factory,
+                                runtime.context.0,
+                                w!("AMFDisplayCapture").as_ptr(),
+                                &mut component,
+                            ),
+                        )?;
+                    }
+                    let component = Object::new(component)?;
+                    component.set("MonitorIndex", Variant::integer(monitor as i64))?;
+                    component.set("FrameRate", Variant::rate(fps))?;
+                    unsafe {
+                        check(
+                            "DisplayCapture.Init",
+                            (vtable::<Component>(component.0).init)(component.0, 0, 0, 0),
+                        )?;
+                    }
+                    Ok((runtime, component))
+                })();
+                let (_runtime, component) = match opened {
+                    Ok(opened) => {
+                        let _ = ready.send(Ok(()));
+                        opened
+                    }
+                    Err(err) => {
+                        let _ = ready.send(Err(err));
+                        return;
+                    }
+                };
+                let query = unsafe { vtable::<Component>(component.0).output };
+                while !shared.stop.load(Ordering::Relaxed) {
+                    let mut data = ptr::null_mut();
+                    match unsafe { query(component.0, &mut data) } {
+                        AMF_OK if !data.is_null() => {
+                            if let Ok(surface) = Object::new(data) {
+                                // Replaces (and gives back) a surface nobody took.
+                                *shared.newest.lock().unwrap() = Some(Sendable(surface));
+                            }
+                        }
+                        AMF_EOF => {
+                            *shared.error.lock().unwrap() = Some("captura AMD encerrada".into());
+                            break;
+                        }
+                        // No new frame yet, or ~1 s of still screen (AMF_FAIL): ask again.
+                        AMF_OK | AMF_REPEAT => thread::sleep(Duration::from_millis(1)),
+                        _ => {}
+                    }
+                }
+                shared.newest.lock().unwrap().take();
+                unsafe { (vtable::<Component>(component.0).terminate)(component.0) };
+            })
+        };
+        started
+            .recv()
+            .map_err(|_| anyhow::anyhow!("thread da captura AMD encerrou"))??;
+        Ok(Self {
+            shared,
+            held: None,
+            thread: Some(thread),
+        })
+    }
+
+    // The newest captured picture since the last call, if any.
+    pub fn latest(&mut self) -> Result<Option<ID3D11Texture2D>> {
+        if let Some(error) = self.shared.error.lock().unwrap().clone() {
+            bail!(error);
+        }
+        let Some(Sendable(surface)) = self.shared.newest.lock().unwrap().take() else {
+            return Ok(None);
+        };
+        let texture = unsafe {
+            let v = vtable::<Surface>(surface.0);
+            ensure!(
+                (v._data.memory_type)(surface.0) == AMF_MEMORY_DX11,
+                "captura AMD fora do DX11"
+            );
+            ensure!(
+                (v.format)(surface.0) == AMF_SURFACE_BGRA,
+                "captura AMD em formato inesperado ({})",
+                (v.format)(surface.0)
+            );
+            // The plane belongs to the surface and is not released on its own.
+            let plane = (v.plane_at)(surface.0, 0);
+            ensure!(!plane.is_null(), "captura AMD sem plano");
+            let native = (vtable::<Plane>(plane).native)(plane);
+            ID3D11Texture2D::from_raw_borrowed(&native)
+                .cloned()
+                .ok_or_else(|| anyhow::anyhow!("captura AMD sem textura"))?
+        };
+        self.held = Some(surface);
+        Ok(Some(texture))
+    }
+}
+
+impl DisplayCapture {
+    // Gives the last surface back once the copy from it is queued and flushed.
+    pub fn release(&mut self) {
+        self.held = None;
+    }
+}
+
+impl Drop for DisplayCapture {
+    fn drop(&mut self) {
+        self.held = None;
+        self.shared.stop.store(true, Ordering::Relaxed);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
     }
 }

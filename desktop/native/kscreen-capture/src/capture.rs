@@ -23,17 +23,23 @@ use windows::{
     Win32::{
         Foundation::{HWND, POINT, RECT},
         Graphics::{
-            Direct3D::{D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1},
+            Direct3D::{
+                D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
+                D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
+                Fxc::{D3DCOMPILE_OPTIMIZATION_LEVEL3, D3DCompile},
+                ID3DBlob,
+            },
             Direct3D11::*,
             Dxgi::{
                 Common::*, CreateDXGIFactory1, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_NOT_FOUND,
                 DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO, DXGI_OUTPUT_DESC, IDXGIAdapter, IDXGIAdapter1,
                 IDXGIDevice, IDXGIFactory1, IDXGIOutput, IDXGIOutput1, IDXGIOutputDuplication,
-                IDXGISurface1,
             },
             Gdi::{
-                BITMAP, DeleteObject, GetObjectW, HGDIOBJ, MONITOR_DEFAULTTONEAREST,
-                MONITOR_DEFAULTTOPRIMARY, MonitorFromPoint, MonitorFromWindow,
+                BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, CreateDIBSection,
+                DIB_RGB_COLORS, DeleteDC, DeleteObject, GdiFlush, GetObjectW, HGDIOBJ,
+                MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY, MonitorFromPoint,
+                MonitorFromWindow, SelectObject,
             },
         },
         System::WinRT::{
@@ -45,7 +51,7 @@ use windows::{
             ICONINFO, IsIconic, IsWindow,
         },
     },
-    core::{Interface, factory},
+    core::{Interface, PCSTR, factory, s},
 };
 
 pub enum Source {
@@ -112,6 +118,15 @@ fn create_device(adapter: &IDXGIAdapter1) -> Result<(ID3D11Device, u32)> {
     let device = device.unwrap();
     let multithread: ID3D11Multithread = device.cast()?;
     let _ = unsafe { multithread.SetMultithreadProtected(true) };
+    // The copy of the screen and the NV12 conversion run on the 3D engine. With a game past ~85%
+    // of it (Fortnite uncapped), that work got no turn for up to 30 s even with the process at
+    // HIGH/REALTIME, and the encoder starved behind it. The device's own priority orders its work
+    // against the other processes' in the GPU queue.
+    let dxgi: IDXGIDevice = device.cast()?;
+    match unsafe { dxgi.SetGPUThreadPriority(7) } {
+        Ok(()) => eprintln!("Prioridade do dispositivo na GPU: 7"),
+        Err(err) => eprintln!("Prioridade do dispositivo na GPU recusada: {err}"),
+    }
     Ok((device, adapter_desc.VendorId))
 }
 
@@ -145,7 +160,7 @@ impl Capture {
         })
     }
 
-    pub fn new(source: Source) -> Result<Self> {
+    pub fn new(source: Source, fps: u32) -> Result<Self> {
         if let Source::Device(link, fps) = &source {
             return Self::device(link, *fps);
         }
@@ -166,11 +181,11 @@ impl Capture {
                 };
                 let desc = unsafe { output.GetDesc()? };
                 if desc.AttachedToDesktop.as_bool() {
-                    monitors.push((adapter.clone(), output, desc));
+                    monitors.push((adapter.clone(), output, desc, output_index as usize));
                 }
             }
         }
-        monitors.sort_by_key(|(_, _, desc)| desc.Monitor != primary);
+        monitors.sort_by_key(|(_, _, desc, _)| desc.Monitor != primary);
         let window = match source {
             Source::Window(handle) => {
                 let hwnd = HWND(handle as *mut _);
@@ -181,25 +196,37 @@ impl Capture {
         };
         let selected = match source {
             Source::Index(index) => monitors.get(index),
-            Source::Origin(x, y) => monitors.iter().find(|(_, _, d)| {
+            Source::Origin(x, y) => monitors.iter().find(|(_, _, d, _)| {
                 d.DesktopCoordinates.left == x && d.DesktopCoordinates.top == y
             }),
             Source::Window(_) => {
                 let target =
                     unsafe { MonitorFromWindow(window.unwrap(), MONITOR_DEFAULTTONEAREST) };
-                monitors.iter().find(|(_, _, d)| d.Monitor == target)
+                monitors.iter().find(|(_, _, d, _)| d.Monitor == target)
             }
             Source::Device(..) => unreachable!(),
         };
-        let Some((adapter, output, desc)) = selected else {
+        let Some((adapter, output, desc, output_index)) = selected else {
             bail!("monitor não encontrado no DXGI")
         };
         let (device, vendor_id) = create_device(adapter)?;
 
         if window.is_none() && std::env::var_os("KSCREEN_CAPTURE_WGC").is_none() {
-            match Duplication::new(&device, output, desc) {
+            // AMD: the driver's own capture, which a game holding the GPU doesn't delay.
+            let display = (vendor_id == 0x1002
+                && std::env::var_os("KSCREEN_CAPTURE_DD").is_none())
+            .then(|| crate::amf::DisplayCapture::new(&device, *output_index, fps.clamp(30, 120)))
+            .and_then(|result| {
+                result
+                    .inspect_err(|err| eprintln!("Captura AMD indisponível: {err:#}"))
+                    .ok()
+            });
+            match Duplication::new(&device, output, desc, display) {
                 Ok(duplication) => {
-                    eprintln!("Captura: Desktop Duplication");
+                    eprintln!(
+                        "Captura: {}",
+                        if duplication.display.is_some() { "AMD" } else { "Desktop Duplication" }
+                    );
                     return Ok(Self {
                         size: duplication.size,
                         backend: Backend::Duplication(Box::new(duplication)),
@@ -223,8 +250,9 @@ impl Capture {
     }
 
     pub fn name(&self) -> &'static str {
-        match self.backend {
+        match &self.backend {
             Backend::Wgc(_) => "WGC",
+            Backend::Duplication(duplication) if duplication.display.is_some() => "Captura AMD",
             Backend::Duplication(_) => "Desktop Duplication",
             Backend::Device(_) => "Dispositivo",
         }
@@ -408,6 +436,10 @@ impl Drop for Wgc {
 const ACCESS_GRACE: Duration = Duration::from_secs(15);
 
 struct Duplication {
+    // AMD's driver capture; Desktop Duplication when absent or when it fails.
+    display: Option<crate::amf::DisplayCapture>,
+    // Since when the AMD capture has given nothing.
+    display_since: Option<Instant>,
     output: IDXGIOutput1,
     context: ID3D11DeviceContext,
     duplication: Option<IDXGIOutputDuplication>,
@@ -417,8 +449,8 @@ struct Duplication {
     // The desktop as duplicated, and the picture handed out (desktop + cursor).
     desktop: Option<ID3D11Texture2D>,
     frame: Option<ID3D11Texture2D>,
-    // Small GDI-compatible texture where the cursor is drawn over the desktop under it.
-    patch: Option<(ID3D11Texture2D, (u32, u32))>,
+    // Draws the cursor over the frame; made with the first cursor.
+    painter: Option<CursorPainter>,
     shape: Option<CursorShape>,
     last_cursor: Option<(isize, i32, i32)>,
 }
@@ -431,7 +463,12 @@ struct CursorShape {
 }
 
 impl Duplication {
-    fn new(device: &ID3D11Device, output: &IDXGIOutput, desc: &DXGI_OUTPUT_DESC) -> Result<Self> {
+    fn new(
+        device: &ID3D11Device,
+        output: &IDXGIOutput,
+        desc: &DXGI_OUTPUT_DESC,
+        display: Option<crate::amf::DisplayCapture>,
+    ) -> Result<Self> {
         // The duplicated image is not rotated; WGC handles rotated monitors.
         ensure!(
             desc.Rotation == DXGI_MODE_ROTATION_IDENTITY
@@ -439,12 +476,19 @@ impl Duplication {
             "monitor girado"
         );
         let output: IDXGIOutput1 = output.cast()?;
-        let duplication = unsafe { output.DuplicateOutput(device) }.context("DuplicateOutput")?;
+        // With the AMD capture there's no duplication: it would make the DWM copy every frame.
+        let duplication = if display.is_some() {
+            None
+        } else {
+            Some(unsafe { output.DuplicateOutput(device) }.context("DuplicateOutput")?)
+        };
         let rect = desc.DesktopCoordinates;
         Ok(Self {
+            display,
+            display_since: None,
             output,
             context: unsafe { device.GetImmediateContext()? },
-            duplication: Some(duplication),
+            duplication,
             lost_since: None,
             origin: (rect.left, rect.top),
             size: (
@@ -453,7 +497,7 @@ impl Duplication {
             ),
             desktop: None,
             frame: None,
-            patch: None,
+            painter: None,
             shape: None,
             last_cursor: None,
         })
@@ -485,6 +529,9 @@ impl Duplication {
     }
 
     fn latest(&mut self, device: &ID3D11Device, current: &mut Option<Frame>) -> Result<()> {
+        if self.display.is_some() {
+            return self.latest_display(device, current);
+        }
         if self.duplication.is_none() && !self.reopen(device)? {
             return Ok(());
         }
@@ -492,6 +539,7 @@ impl Duplication {
         let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
         let mut resource = None;
         let mut changed = false;
+        crate::diag::stage(crate::diag::Stage::Acquire);
         match unsafe { duplication.AcquireNextFrame(0, &mut info, &mut resource) } {
             Ok(()) => {
                 let copied = (|| -> Result<bool> {
@@ -501,11 +549,16 @@ impl Duplication {
                     let source: ID3D11Texture2D =
                         resource.context("quadro sem textura")?.cast()?;
                     self.ensure_textures(device, &source)?;
+                    crate::diag::stage(crate::diag::Stage::CopyDesktop);
                     unsafe { self.context.CopyResource(self.desktop.as_ref().unwrap(), &source) };
                     Ok(true)
                 })();
+                crate::diag::stage(crate::diag::Stage::Release);
                 let _ = unsafe { duplication.ReleaseFrame() };
                 changed = copied?;
+                if changed {
+                    crate::diag::new_frame();
+                }
             }
             Err(err) if err.code() == DXGI_ERROR_WAIT_TIMEOUT => {}
             Err(err) if err.code() == DXGI_ERROR_ACCESS_LOST => {
@@ -517,9 +570,65 @@ impl Duplication {
             }
             Err(err) => return Err(err).context("AcquireNextFrame"),
         }
+        self.compose(device, changed, current)
+    }
+
+    fn latest_display(&mut self, device: &ID3D11Device, current: &mut Option<Frame>) -> Result<()> {
+        crate::diag::stage(crate::diag::Stage::Acquire);
+        let captured = self.display.as_mut().unwrap().latest().and_then(|texture| {
+            let Some(texture) = texture else {
+                let since = *self.display_since.get_or_insert_with(Instant::now);
+                ensure!(since.elapsed() < ACCESS_GRACE, "sem quadros");
+                return Ok(false);
+            };
+            self.display_since = None;
+            let mut desc = D3D11_TEXTURE2D_DESC::default();
+            unsafe { texture.GetDesc(&mut desc) };
+            // The monitor index is the DXGI output's; a different size means another monitor.
+            ensure!(
+                (desc.Width, desc.Height) == self.size,
+                "captura AMD de {}×{}, monitor de {}×{}",
+                desc.Width,
+                desc.Height,
+                self.size.0,
+                self.size.1
+            );
+            self.ensure_textures(device, &texture)?;
+            crate::diag::stage(crate::diag::Stage::CopyDesktop);
+            // The driver gets the surface back only after the copy reaches the GPU: without the
+            // Flush it sits in the context's buffer, the driver waits for it and everything stops.
+            unsafe {
+                self.context.CopyResource(self.desktop.as_ref().unwrap(), &texture);
+                self.context.Flush();
+            }
+            self.display.as_mut().unwrap().release();
+            Ok(true)
+        });
+        let changed = match captured {
+            Ok(changed) => changed,
+            Err(err) => {
+                eprintln!("Captura AMD falhou, usando Desktop Duplication: {err:#}");
+                self.display = None;
+                return Ok(());
+            }
+        };
+        if changed {
+            crate::diag::new_frame();
+        }
+        self.compose(device, changed, current)
+    }
+
+    // The picture handed out: the desktop plus the cursor, redone when either changed.
+    fn compose(
+        &mut self,
+        device: &ID3D11Device,
+        changed: bool,
+        current: &mut Option<Frame>,
+    ) -> Result<()> {
         let Some(desktop) = self.desktop.clone() else {
             return Ok(());
         };
+        crate::diag::stage(crate::diag::Stage::CursorInfo);
         let cursor = self.cursor();
         let key = cursor.map(|(shape, x, y)| (shape.handle, x, y));
         if !changed && key == self.last_cursor && current.is_some() {
@@ -527,6 +636,7 @@ impl Duplication {
         }
         self.last_cursor = key;
         let frame = self.frame.clone().unwrap();
+        crate::diag::stage(crate::diag::Stage::CopyFrame);
         unsafe { self.context.CopyResource(&frame, &desktop) };
         if let Some((shape, x, y)) = cursor
             && let Err(err) = self.draw_cursor(device, &frame, shape, x, y)
@@ -611,78 +721,14 @@ impl Duplication {
         x: i32,
         y: i32,
     ) -> Result<()> {
-        let (w, h) = shape.size;
-        if self.patch.as_ref().is_none_or(|(_, size)| *size != (w, h)) {
-            let desc = D3D11_TEXTURE2D_DESC {
-                Width: w,
-                Height: h,
-                MipLevels: 1,
-                ArraySize: 1,
-                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                SampleDesc: DXGI_SAMPLE_DESC {
-                    Count: 1,
-                    Quality: 0,
-                },
-                Usage: D3D11_USAGE_DEFAULT,
-                BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
-                MiscFlags: D3D11_RESOURCE_MISC_GDI_COMPATIBLE.0 as u32,
-                ..Default::default()
-            };
-            let mut texture = None;
-            unsafe { device.CreateTexture2D(&desc, None, Some(&mut texture))? };
-            self.patch = Some((texture.unwrap(), (w, h)));
+        if self.painter.is_none() {
+            self.painter = Some(CursorPainter::new(device)?);
         }
-        let patch = &self.patch.as_ref().unwrap().0;
-        // The part of the cursor inside the monitor, in frame and in patch coordinates.
-        let left = x.max(0);
-        let top = y.max(0);
-        let right = (x + w as i32).min(self.size.0 as i32);
-        let bottom = (y + h as i32).min(self.size.1 as i32);
-        let region = D3D11_BOX {
-            left: left as u32,
-            top: top as u32,
-            front: 0,
-            right: right as u32,
-            bottom: bottom as u32,
-            back: 1,
-        };
-        let inside = D3D11_BOX {
-            left: (left - x) as u32,
-            top: (top - y) as u32,
-            front: 0,
-            right: (right - x) as u32,
-            bottom: (bottom - y) as u32,
-            back: 1,
-        };
-        unsafe {
-            self.context.CopySubresourceRegion(
-                patch,
-                0,
-                inside.left,
-                inside.top,
-                0,
-                frame,
-                0,
-                Some(&region),
-            );
-            // GDI draws every cursor kind, including the inverting (XOR) ones.
-            let surface: IDXGISurface1 = patch.cast()?;
-            let dc = surface.GetDC(false)?;
-            let drawn = DrawIconEx(dc, 0, 0, HICON(shape.handle as *mut _), 0, 0, 0, None, DI_NORMAL);
-            surface.ReleaseDC(None)?;
-            drawn?;
-            self.context.CopySubresourceRegion(
-                frame,
-                0,
-                region.left,
-                region.top,
-                0,
-                patch,
-                0,
-                Some(&inside),
-            );
-        }
-        Ok(())
+        crate::diag::stage(crate::diag::Stage::CursorDraw);
+        self.painter
+            .as_mut()
+            .unwrap()
+            .draw(device, &self.context, frame, shape, x, y)
     }
 }
 
@@ -719,6 +765,264 @@ fn cursor_shape(icon: HICON, handle: isize) -> Option<CursorShape> {
         handle,
         hotspot: (info.xHotspot as i32, info.yHotspot as i32),
         size,
+    })
+}
+
+// The cursor drawn on the GPU. It used to be drawn by GDI on a GDI-compatible texture, but
+// GetDC waits for the GPU with the device locked: with a game at full GPU that held the AMD
+// capture thread back to ~7 fps. Now GDI draws each cursor shape once, in memory, and every
+// frame only blends two small textures with a draw.
+const CURSOR_SHADER: &str = r#"
+Texture2D picture : register(t0);
+SamplerState point_clamp : register(s0);
+struct Vertex { float4 position : SV_Position; float2 uv : TEXCOORD; };
+Vertex vs(uint id : SV_VertexID) {
+    Vertex v;
+    v.uv = float2((id << 1) & 2, id & 2);
+    v.position = float4(v.uv * float2(2, -2) + float2(-1, 1), 0, 1);
+    return v;
+}
+float4 ps(Vertex v) : SV_Target { return picture.Sample(point_clamp, v.uv); }
+"#;
+
+fn compile(entry: PCSTR, target: PCSTR) -> Result<ID3DBlob> {
+    let mut code = None;
+    let mut errors = None;
+    let result = unsafe {
+        D3DCompile(
+            CURSOR_SHADER.as_ptr().cast(),
+            CURSOR_SHADER.len(),
+            None,
+            None,
+            None,
+            entry,
+            target,
+            D3DCOMPILE_OPTIMIZATION_LEVEL3,
+            0,
+            &mut code,
+            Some(&mut errors),
+        )
+    };
+    if let Err(err) = result {
+        let message = errors
+            .map(|blob| unsafe { String::from_utf8_lossy(blob_bytes(&blob)).into_owned() })
+            .unwrap_or_default();
+        bail!("shader do cursor: {err} {message}");
+    }
+    code.context("shader do cursor vazio")
+}
+
+unsafe fn blob_bytes(blob: &ID3DBlob) -> &[u8] {
+    unsafe { std::slice::from_raw_parts(blob.GetBufferPointer().cast(), blob.GetBufferSize()) }
+}
+
+// One cursor shape: its colours premultiplied by alpha, and where it inverts the screen
+// (I-beam and other monochrome cursors).
+struct CursorImage {
+    handle: isize,
+    size: (u32, u32),
+    color: ID3D11ShaderResourceView,
+    invert: Option<ID3D11ShaderResourceView>,
+}
+
+struct CursorPainter {
+    vertex: ID3D11VertexShader,
+    pixel: ID3D11PixelShader,
+    sampler: ID3D11SamplerState,
+    // out = cursor + screen × (1 − alpha); out = mask × (1 − screen) + screen × (1 − mask).
+    blend: ID3D11BlendState,
+    invert: ID3D11BlendState,
+    image: Option<CursorImage>,
+    target: Option<(usize, ID3D11RenderTargetView)>,
+}
+
+impl CursorPainter {
+    fn new(device: &ID3D11Device) -> Result<Self> {
+        let vs = compile(s!("vs"), s!("vs_4_0"))?;
+        let ps = compile(s!("ps"), s!("ps_4_0"))?;
+        let blend_state = |src, dest| -> Result<ID3D11BlendState> {
+            let mut desc = D3D11_BLEND_DESC::default();
+            desc.RenderTarget[0] = D3D11_RENDER_TARGET_BLEND_DESC {
+                BlendEnable: true.into(),
+                SrcBlend: src,
+                DestBlend: dest,
+                BlendOp: D3D11_BLEND_OP_ADD,
+                SrcBlendAlpha: D3D11_BLEND_ZERO,
+                DestBlendAlpha: D3D11_BLEND_ONE,
+                BlendOpAlpha: D3D11_BLEND_OP_ADD,
+                RenderTargetWriteMask: D3D11_COLOR_WRITE_ENABLE_ALL.0 as u8,
+            };
+            let mut state = None;
+            unsafe { device.CreateBlendState(&desc, Some(&mut state))? };
+            Ok(state.unwrap())
+        };
+        unsafe {
+            let (mut vertex, mut pixel, mut sampler) = (None, None, None);
+            device.CreateVertexShader(blob_bytes(&vs), None, Some(&mut vertex))?;
+            device.CreatePixelShader(blob_bytes(&ps), None, Some(&mut pixel))?;
+            device.CreateSamplerState(
+                &D3D11_SAMPLER_DESC {
+                    Filter: D3D11_FILTER_MIN_MAG_MIP_POINT,
+                    AddressU: D3D11_TEXTURE_ADDRESS_CLAMP,
+                    AddressV: D3D11_TEXTURE_ADDRESS_CLAMP,
+                    AddressW: D3D11_TEXTURE_ADDRESS_CLAMP,
+                    MaxLOD: f32::MAX,
+                    ..Default::default()
+                },
+                Some(&mut sampler),
+            )?;
+            Ok(Self {
+                vertex: vertex.unwrap(),
+                pixel: pixel.unwrap(),
+                sampler: sampler.unwrap(),
+                blend: blend_state(D3D11_BLEND_ONE, D3D11_BLEND_INV_SRC_ALPHA)?,
+                invert: blend_state(D3D11_BLEND_INV_DEST_COLOR, D3D11_BLEND_INV_SRC_COLOR)?,
+                image: None,
+                target: None,
+            })
+        }
+    }
+
+    fn draw(
+        &mut self,
+        device: &ID3D11Device,
+        context: &ID3D11DeviceContext,
+        frame: &ID3D11Texture2D,
+        shape: CursorShape,
+        x: i32,
+        y: i32,
+    ) -> Result<()> {
+        if self.image.as_ref().is_none_or(|image| image.handle != shape.handle) {
+            self.image = Some(cursor_image(device, shape)?);
+        }
+        let key = frame.as_raw() as usize;
+        if self.target.as_ref().is_none_or(|(cached, _)| *cached != key) {
+            let mut view = None;
+            unsafe { device.CreateRenderTargetView(frame, None, Some(&mut view))? };
+            self.target = Some((key, view.unwrap()));
+        }
+        let image = self.image.as_ref().unwrap();
+        let target = &self.target.as_ref().unwrap().1;
+        unsafe {
+            context.IASetInputLayout(None);
+            context.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            context.VSSetShader(&self.vertex, None);
+            context.PSSetShader(&self.pixel, None);
+            context.PSSetSamplers(0, Some(&[Some(self.sampler.clone())]));
+            context.RSSetState(None);
+            context.OMSetDepthStencilState(None, 0);
+            context.OMSetRenderTargets(Some(&[Some(target.clone())]), None);
+            context.RSSetViewports(Some(&[D3D11_VIEWPORT {
+                TopLeftX: x as f32,
+                TopLeftY: y as f32,
+                Width: image.size.0 as f32,
+                Height: image.size.1 as f32,
+                MinDepth: 0.0,
+                MaxDepth: 1.0,
+            }]));
+            for (view, blend) in [(Some(&image.color), &self.blend), (image.invert.as_ref(), &self.invert)] {
+                let Some(view) = view else { continue };
+                context.OMSetBlendState(blend, None, u32::MAX);
+                context.PSSetShaderResources(0, Some(&[Some(view.clone())]));
+                context.Draw(3, 0);
+            }
+            // Leave nothing bound: the frame goes on to the converter.
+            context.OMSetRenderTargets(None, None);
+            context.PSSetShaderResources(0, Some(&[None]));
+            context.OMSetBlendState(None, None, u32::MAX);
+        }
+        Ok(())
+    }
+}
+
+// GDI draws the cursor in memory over black and over white; the two results give each pixel's
+// colour and alpha, and the pixels that came out lighter over black are the inverting ones.
+fn cursor_image(device: &ID3D11Device, shape: CursorShape) -> Result<CursorImage> {
+    let (w, h) = shape.size;
+    let render = |background: u8| -> Result<Vec<u8>> {
+        unsafe {
+            let dc = CreateCompatibleDC(None);
+            ensure!(!dc.is_invalid(), "CreateCompatibleDC");
+            let info = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: w as i32,
+                    biHeight: -(h as i32),
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut bits = std::ptr::null_mut();
+            let bitmap = CreateDIBSection(Some(dc), &info, DIB_RGB_COLORS, &mut bits, None, 0);
+            let result = (|| -> Result<Vec<u8>> {
+                let bitmap = bitmap?;
+                let old = SelectObject(dc, bitmap.into());
+                let pixels = std::slice::from_raw_parts_mut(bits.cast::<u8>(), (w * h * 4) as usize);
+                pixels.fill(background);
+                let drawn = DrawIconEx(dc, 0, 0, HICON(shape.handle as *mut _), 0, 0, 0, None, DI_NORMAL);
+                let _ = GdiFlush();
+                let copy = pixels.to_vec();
+                SelectObject(dc, old);
+                let _ = DeleteObject(bitmap.into());
+                drawn?;
+                Ok(copy)
+            })();
+            let _ = DeleteDC(dc);
+            result
+        }
+    };
+    let black = render(0)?;
+    let white = render(255)?;
+    let mut color = vec![0u8; black.len()];
+    let mut invert = vec![0u8; black.len()];
+    let mut inverts = false;
+    for i in (0..black.len()).step_by(4) {
+        let (b, wh) = (&black[i..i + 3], &white[i..i + 3]);
+        if b.iter().zip(wh).any(|(b, w)| b > w) {
+            invert[i..i + 4].copy_from_slice(&[255, 255, 255, 255]);
+            inverts = true;
+            continue;
+        }
+        let spread = b.iter().zip(wh).map(|(b, w)| w - b).max().unwrap_or(0);
+        color[i..i + 3].copy_from_slice(b);
+        color[i + 3] = 255 - spread;
+    }
+    let upload = |data: &[u8]| -> Result<ID3D11ShaderResourceView> {
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: w,
+            Height: h,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Usage: D3D11_USAGE_IMMUTABLE,
+            BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+            ..Default::default()
+        };
+        let mut texture = None;
+        let mut view = None;
+        unsafe {
+            device.CreateTexture2D(
+                &desc,
+                Some(&D3D11_SUBRESOURCE_DATA {
+                    pSysMem: data.as_ptr().cast(),
+                    SysMemPitch: w * 4,
+                    SysMemSlicePitch: 0,
+                }),
+                Some(&mut texture),
+            )?;
+            device.CreateShaderResourceView(&texture.unwrap(), None, Some(&mut view))?;
+        }
+        Ok(view.unwrap())
+    };
+    Ok(CursorImage {
+        handle: shape.handle,
+        size: shape.size,
+        color: upload(&color)?,
+        invert: if inverts { Some(upload(&invert)?) } else { None },
     })
 }
 
