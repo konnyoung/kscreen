@@ -393,7 +393,8 @@ impl Drop for Encoder<'_> {
 // it runs on a thread of its own; the capture loop takes the newest surface without waiting.
 pub struct DisplayCapture {
     shared: Arc<Shared>,
-    // The surface last handed out, until the caller has queued and flushed its copy.
+    // The surface last handed out, kept until the next one: the driver refills a surface it
+    // gets back even while a copy from it still runs (torn pictures).
     held: Option<Object>,
     thread: Option<thread::JoinHandle<()>>,
 }
@@ -494,6 +495,8 @@ impl DisplayCapture {
         let Some(Sendable(surface)) = self.shared.newest.lock().unwrap().take() else {
             return Ok(None);
         };
+        // The copy from the previous one was flushed a frame ago.
+        self.held = None;
         let texture = unsafe {
             let v = vtable::<Surface>(surface.0);
             ensure!(
@@ -515,13 +518,6 @@ impl DisplayCapture {
         };
         self.held = Some(surface);
         Ok(Some(texture))
-    }
-}
-
-impl DisplayCapture {
-    // Gives the last surface back once the copy from it is queued and flushed.
-    pub fn release(&mut self) {
-        self.held = None;
     }
 }
 

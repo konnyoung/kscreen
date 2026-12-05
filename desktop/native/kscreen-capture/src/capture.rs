@@ -215,7 +215,18 @@ impl Capture {
             // AMD: the driver's own capture, which a game holding the GPU doesn't delay.
             let display = (vendor_id == 0x1002
                 && std::env::var_os("KSCREEN_CAPTURE_DD").is_none())
-            .then(|| crate::amf::DisplayCapture::new(&device, *output_index, fps.clamp(30, 120)))
+            .then(|| {
+                // One capture per monitor: when the source changes, the previous helper is
+                // still closing it for a moment.
+                let start = Instant::now();
+                loop {
+                    let result = crate::amf::DisplayCapture::new(&device, *output_index, fps.clamp(30, 120));
+                    if result.is_ok() || start.elapsed() > Duration::from_secs(3) {
+                        break result;
+                    }
+                    std::thread::sleep(Duration::from_millis(200));
+                }
+            })
             .and_then(|result| {
                 result
                     .inspect_err(|err| eprintln!("Captura AMD indisponível: {err:#}"))
@@ -595,13 +606,12 @@ impl Duplication {
             );
             self.ensure_textures(device, &texture)?;
             crate::diag::stage(crate::diag::Stage::CopyDesktop);
-            // The driver gets the surface back only after the copy reaches the GPU: without the
-            // Flush it sits in the context's buffer, the driver waits for it and everything stops.
+            // Without the Flush the copy sits in the context's buffer, the driver waits for the
+            // surface and everything stops.
             unsafe {
                 self.context.CopyResource(self.desktop.as_ref().unwrap(), &texture);
                 self.context.Flush();
             }
-            self.display.as_mut().unwrap().release();
             Ok(true)
         });
         let changed = match captured {
