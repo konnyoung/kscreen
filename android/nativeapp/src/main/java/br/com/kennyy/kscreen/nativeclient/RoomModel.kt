@@ -517,10 +517,19 @@ internal class RoomModel(private val app: Application) : AndroidViewModel(app) {
         guarded {
             mesh?.quality(next)
             val track = liveKit?.localParticipant?.getTrackPublication(Track.Source.SCREEN_SHARE)?.track as? LocalVideoTrack
-            val source = track?.dimensions
-            if (source != null && next.resolution > 0) {
-                val ratio = (next.resolution.toFloat() / minOf(source.width, source.height)).coerceAtMost(1f)
-                track.capturer.changeCaptureFormat((source.width * ratio).toInt(), (source.height * ratio).toInt(), next.fps)
+            // The screen's real size: right after the share starts LiveKit may still report 0x0, and a
+            // 0-wide capture throws "Texture width must be positive, but was 0" (SFU rooms).
+            val screen = android.util.DisplayMetrics().also {
+                @Suppress("DEPRECATION")
+                app.getSystemService(android.view.WindowManager::class.java).defaultDisplay.getRealMetrics(it)
+            }
+            val (width, height) = track?.dimensions?.takeIf { it.width > 0 && it.height > 0 }?.let { it.width to it.height }
+                ?: (screen.widthPixels to screen.heightPixels)
+            if (track != null && next.resolution > 0 && width > 0 && height > 0) {
+                val ratio = (next.resolution.toFloat() / minOf(width, height)).coerceAtMost(1f)
+                // Even sizes: the hardware encoders round odd ones down.
+                fun even(value: Float) = ((value.toInt() / 2) * 2).coerceAtLeast(2)
+                track.capturer.changeCaptureFormat(even(width * ratio), even(height * ratio), next.fps)
             }
         }
     }
