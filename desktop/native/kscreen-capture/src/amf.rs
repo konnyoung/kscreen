@@ -7,14 +7,17 @@ use std::{
         mpsc,
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Result, bail, ensure};
 use windows::{
     Win32::{
         Foundation::{FreeLibrary, HMODULE},
-        Graphics::Direct3D11::{ID3D11Device, ID3D11Texture2D},
+        Graphics::Direct3D11::{
+            D3D11_BIND_SHADER_RESOURCE, D3D11_QUERY_DESC, D3D11_QUERY_EVENT, D3D11_TEXTURE2D_DESC,
+            D3D11_USAGE_DEFAULT, ID3D11Device, ID3D11DeviceContext, ID3D11Query, ID3D11Texture2D,
+        },
         System::LibraryLoader::{GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW},
     },
     core::{GUID, Interface, s, w},
@@ -391,17 +394,17 @@ impl Drop for Encoder<'_> {
 //
 // QueryOutput waits for the next presented frame and, on a still screen, fails after ~1 s, so
 // it runs on a thread of its own; the capture loop takes the newest surface without waiting.
+// It reads the surface on screen: on the desktop the DWM draws the next frame into it right
+// after and ~40% of the pictures came out torn (CaptureMode and DuplicateOutput didn't help),
+// so it is used only while a fullscreen game is in front (capture.rs).
 pub struct DisplayCapture {
     shared: Arc<Shared>,
-    // The surface last handed out, kept until the next one: the driver refills a surface it
-    // gets back even while a copy from it still runs (torn pictures).
-    held: Option<Object>,
     thread: Option<thread::JoinHandle<()>>,
 }
 
 #[derive(Default)]
 struct Shared {
-    newest: Mutex<Option<Sendable<Object>>>,
+    newest: Mutex<Option<ID3D11Texture2D>>,
     error: Mutex<Option<String>>,
     stop: AtomicBool,
 }
@@ -455,14 +458,27 @@ impl DisplayCapture {
                     }
                 };
                 let query = unsafe { vtable::<Component>(component.0).output };
+                let mut copy = match SurfaceCopy::new(&device.0) {
+                    Ok(copy) => copy,
+                    Err(err) => {
+                        *shared.error.lock().unwrap() = Some(format!("{err:#}"));
+                        return;
+                    }
+                };
                 while !shared.stop.load(Ordering::Relaxed) {
                     let mut data = ptr::null_mut();
                     match unsafe { query(component.0, &mut data) } {
                         AMF_OK if !data.is_null() => {
-                            if let Ok(surface) = Object::new(data) {
-                                // Replaces (and gives back) a surface nobody took.
-                                *shared.newest.lock().unwrap() = Some(Sendable(surface));
+                            let Ok(surface) = Object::new(data) else { continue };
+                            match copy.take(&surface) {
+                                // Replaces a picture nobody took.
+                                Ok(texture) => *shared.newest.lock().unwrap() = Some(texture),
+                                Err(err) => {
+                                    *shared.error.lock().unwrap() = Some(format!("{err:#}"));
+                                    break;
+                                }
                             }
+                            // The surface goes back to the driver only here, with the copy done.
                         }
                         AMF_EOF => {
                             *shared.error.lock().unwrap() = Some("captura AMD encerrada".into());
@@ -482,22 +498,57 @@ impl DisplayCapture {
             .map_err(|_| anyhow::anyhow!("thread da captura AMD encerrou"))??;
         Ok(Self {
             shared,
-            held: None,
             thread: Some(thread),
         })
     }
 
-    // The newest captured picture since the last call, if any.
+    // The newest captured picture since the last call, if any: a texture of our own, already
+    // written on the GPU.
     pub fn latest(&mut self) -> Result<Option<ID3D11Texture2D>> {
         if let Some(error) = self.shared.error.lock().unwrap().clone() {
             bail!(error);
         }
-        let Some(Sendable(surface)) = self.shared.newest.lock().unwrap().take() else {
-            return Ok(None);
-        };
-        // The copy from the previous one was flushed a frame ago.
-        self.held = None;
-        let texture = unsafe {
+        Ok(self.shared.newest.lock().unwrap().take())
+    }
+}
+
+// Copies each driver surface into a texture of our own and waits for the copy on the GPU before
+// the surface goes back. The driver writes the next picture into a surface as soon as it gets it
+// back, without waiting for copies from it (torn pictures); and it stops delivering while a
+// surface is kept (the screen froze, only the cursor moved).
+struct SurfaceCopy {
+    device: ID3D11Device,
+    context: ID3D11DeviceContext,
+    query: ID3D11Query,
+    // A few textures in turn: the capture loop may still be reading the previous one. Its reads
+    // and these writes go through the same immediate context, in order.
+    ring: Vec<ID3D11Texture2D>,
+    next: usize,
+}
+
+impl SurfaceCopy {
+    fn new(device: &ID3D11Device) -> Result<Self> {
+        let mut query = None;
+        unsafe {
+            device.CreateQuery(
+                &D3D11_QUERY_DESC {
+                    Query: D3D11_QUERY_EVENT,
+                    MiscFlags: 0,
+                },
+                Some(&mut query),
+            )?;
+            Ok(Self {
+                device: device.clone(),
+                context: device.GetImmediateContext()?,
+                query: query.unwrap(),
+                ring: Vec::new(),
+                next: 0,
+            })
+        }
+    }
+
+    fn take(&mut self, surface: &Object) -> Result<ID3D11Texture2D> {
+        let source = unsafe {
             let v = vtable::<Surface>(surface.0);
             ensure!(
                 (v._data.memory_type)(surface.0) == AMF_MEMORY_DX11,
@@ -516,14 +567,49 @@ impl DisplayCapture {
                 .cloned()
                 .ok_or_else(|| anyhow::anyhow!("captura AMD sem textura"))?
         };
-        self.held = Some(surface);
-        Ok(Some(texture))
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        unsafe { source.GetDesc(&mut desc) };
+        let mut current = D3D11_TEXTURE2D_DESC::default();
+        if let Some(texture) = self.ring.first() {
+            unsafe { texture.GetDesc(&mut current) };
+        }
+        if self.ring.is_empty() || (current.Width, current.Height, current.Format) != (desc.Width, desc.Height, desc.Format) {
+            let desc = D3D11_TEXTURE2D_DESC {
+                MipLevels: 1,
+                ArraySize: 1,
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+                CPUAccessFlags: 0,
+                MiscFlags: 0,
+                ..desc
+            };
+            self.ring = (0..3)
+                .map(|_| {
+                    let mut texture = None;
+                    unsafe { self.device.CreateTexture2D(&desc, None, Some(&mut texture))? };
+                    Ok(texture.unwrap())
+                })
+                .collect::<Result<_>>()?;
+        }
+        self.next = (self.next + 1) % self.ring.len();
+        let target = self.ring[self.next].clone();
+        unsafe {
+            self.context.CopyResource(&target, &source);
+            self.context.End(&self.query);
+            self.context.Flush();
+            let start = Instant::now();
+            let mut done = 0i32;
+            while self.context.GetData(&self.query, Some((&mut done as *mut i32).cast()), 4, 0) != Ok(()) || done == 0 {
+                ensure!(start.elapsed() < Duration::from_secs(2), "cópia da captura AMD não terminou em 2 s");
+                thread::sleep(Duration::from_micros(500));
+            }
+        }
+        Ok(target)
     }
 }
 
 impl Drop for DisplayCapture {
     fn drop(&mut self) {
-        self.held = None;
         self.shared.stop.store(true, Ordering::Relaxed);
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();

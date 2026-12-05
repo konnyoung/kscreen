@@ -47,8 +47,9 @@ use windows::{
             Graphics::Capture::IGraphicsCaptureItemInterop,
         },
         UI::WindowsAndMessaging::{
-            CURSOR_SHOWING, CURSORINFO, DI_NORMAL, DrawIconEx, GetCursorInfo, GetIconInfo, HICON,
-            ICONINFO, IsIconic, IsWindow,
+            CURSOR_SHOWING, CURSORINFO, DI_NORMAL, DrawIconEx, GetClassNameW, GetCursorInfo,
+            GetForegroundWindow, GetIconInfo, GetShellWindow, GetWindowRect, HICON, ICONINFO,
+            IsIconic, IsWindow,
         },
     },
     core::{Interface, PCSTR, factory, s},
@@ -449,8 +450,8 @@ const ACCESS_GRACE: Duration = Duration::from_secs(15);
 struct Duplication {
     // AMD's driver capture; Desktop Duplication when absent or when it fails.
     display: Option<crate::amf::DisplayCapture>,
-    // Since when the AMD capture has given nothing.
-    display_since: Option<Instant>,
+    // A fullscreen window (a game) in front: then the picture comes from the AMD capture.
+    gaming: bool,
     output: IDXGIOutput1,
     context: ID3D11DeviceContext,
     duplication: Option<IDXGIOutputDuplication>,
@@ -487,19 +488,14 @@ impl Duplication {
             "monitor girado"
         );
         let output: IDXGIOutput1 = output.cast()?;
-        // With the AMD capture there's no duplication: it would make the DWM copy every frame.
-        let duplication = if display.is_some() {
-            None
-        } else {
-            Some(unsafe { output.DuplicateOutput(device) }.context("DuplicateOutput")?)
-        };
+        let duplication = unsafe { output.DuplicateOutput(device) }.context("DuplicateOutput")?;
         let rect = desc.DesktopCoordinates;
         Ok(Self {
             display,
-            display_since: None,
             output,
             context: unsafe { device.GetImmediateContext()? },
-            duplication,
+            duplication: Some(duplication),
+            gaming: false,
             lost_since: None,
             origin: (rect.left, rect.top),
             size: (
@@ -540,8 +536,24 @@ impl Duplication {
     }
 
     fn latest(&mut self, device: &ID3D11Device, current: &mut Option<Frame>) -> Result<()> {
+        // Desktop Duplication hands out a copy the DWM makes from the game's frame, seconds late
+        // when a game holds the GPU; the AMD capture keeps up there but tears on the desktop.
         if self.display.is_some() {
-            return self.latest_display(device, current);
+            let gaming = self.fullscreen_in_front();
+            if gaming != self.gaming {
+                self.gaming = gaming;
+                eprintln!(
+                    "{}",
+                    if gaming {
+                        "Tela cheia na frente: captura AMD"
+                    } else {
+                        "Sem tela cheia na frente: Desktop Duplication"
+                    }
+                );
+            }
+            if gaming {
+                return self.latest_display(device, current);
+            }
         }
         if self.duplication.is_none() && !self.reopen(device)? {
             return Ok(());
@@ -585,14 +597,19 @@ impl Duplication {
     }
 
     fn latest_display(&mut self, device: &ID3D11Device, current: &mut Option<Frame>) -> Result<()> {
+        // Keep the duplication drained (nothing copied) so it is current when the game leaves.
+        if let Some(duplication) = &self.duplication {
+            let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
+            let mut resource = None;
+            if unsafe { duplication.AcquireNextFrame(0, &mut info, &mut resource) }.is_ok() {
+                let _ = unsafe { duplication.ReleaseFrame() };
+            }
+        }
         crate::diag::stage(crate::diag::Stage::Acquire);
         let captured = self.display.as_mut().unwrap().latest().and_then(|texture| {
             let Some(texture) = texture else {
-                let since = *self.display_since.get_or_insert_with(Instant::now);
-                ensure!(since.elapsed() < ACCESS_GRACE, "sem quadros");
                 return Ok(false);
             };
-            self.display_since = None;
             let mut desc = D3D11_TEXTURE2D_DESC::default();
             unsafe { texture.GetDesc(&mut desc) };
             // The monitor index is the DXGI output's; a different size means another monitor.
@@ -606,12 +623,7 @@ impl Duplication {
             );
             self.ensure_textures(device, &texture)?;
             crate::diag::stage(crate::diag::Stage::CopyDesktop);
-            // Without the Flush the copy sits in the context's buffer, the driver waits for the
-            // surface and everything stops.
-            unsafe {
-                self.context.CopyResource(self.desktop.as_ref().unwrap(), &texture);
-                self.context.Flush();
-            }
+            unsafe { self.context.CopyResource(self.desktop.as_ref().unwrap(), &texture) };
             Ok(true)
         });
         let changed = match captured {
@@ -619,6 +631,7 @@ impl Duplication {
             Err(err) => {
                 eprintln!("Captura AMD falhou, usando Desktop Duplication: {err:#}");
                 self.display = None;
+                self.gaming = false;
                 return Ok(());
             }
         };
@@ -626,6 +639,31 @@ impl Duplication {
             crate::diag::new_frame();
         }
         self.compose(device, changed, current)
+    }
+
+    // A window other than the desktop covering this whole monitor is in front.
+    fn fullscreen_in_front(&self) -> bool {
+        unsafe {
+            let window = GetForegroundWindow();
+            if window.is_invalid() || window == GetShellWindow() {
+                return false;
+            }
+            let mut class = [0u16; 16];
+            let len = GetClassNameW(window, &mut class) as usize;
+            let class = String::from_utf16_lossy(&class[..len]);
+            if class == "WorkerW" || class == "Progman" {
+                return false;
+            }
+            let mut rect = RECT::default();
+            if GetWindowRect(window, &mut rect).is_err() {
+                return false;
+            }
+            let (left, top) = self.origin;
+            rect.left <= left
+                && rect.top <= top
+                && rect.right >= left + self.size.0 as i32
+                && rect.bottom >= top + self.size.1 as i32
+        }
     }
 
     // The picture handed out: the desktop plus the cursor, redone when either changed.
