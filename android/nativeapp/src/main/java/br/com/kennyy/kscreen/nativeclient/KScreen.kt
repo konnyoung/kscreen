@@ -1077,7 +1077,7 @@ private fun SharingPlaceholder(corner: androidx.compose.ui.unit.Dp, full: Boolea
             Column(Modifier.align(Alignment.Center).padding(horizontal = 24.dp),
                 horizontalAlignment = Alignment.CenterHorizontally) {
                 Image(painterResource(R.drawable.sharing_screen), null,
-                    Modifier.width(minOf(160.dp, across * .5f)).aspectRatio(160f / 112f))
+                    Modifier.width(minOf(160.dp, across * .5f, tall * .32f * (160f / 112f))).aspectRatio(160f / 112f))
                 Spacer(Modifier.height(if (tall > 300.dp) 18.dp else 10.dp))
                 Text(tr("Você está compartilhando sua tela!", "You’re sharing your screen!"), color = Color.White,
                     fontFamily = Inter, fontWeight = FontWeight.SemiBold, fontSize = 17.sp, textAlign = TextAlign.Center)
@@ -1093,7 +1093,8 @@ private fun SharingPlaceholder(corner: androidx.compose.ui.unit.Dp, full: Boolea
                     Label(tr("Parar de compartilhar", "Stop sharing"), color = Color.White, size = 14, weight = FontWeight.SemiBold, maxLines = 1)
                 }
             }
-            if (!full) Nametag(tr("Sua tela", "Your screen"), Color.White, false, false, phone, Modifier.align(Alignment.BottomStart), live = true)
+            // Only where it clears the button (cards up to ~300 dp tall have the button near the bottom).
+            if (!full && tall > 300.dp) Nametag(tr("Sua tela", "Your screen"), Color.White, false, false, phone, Modifier.align(Alignment.BottomStart), live = true)
         }
     }
 }
