@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Own illustration for "you're sharing your screen": a monitor with the live (share) mark. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="160dp"
+    android:height="112dp"
+    android:viewportWidth="160"
+    android:viewportHeight="112">
+    <!-- glow -->
+    <path android:fillColor="#1AE8365D"
+        android:pathData="M80,51m-46,0a46,46 0,1 1,92 0a46,46 0,1 1,-92 0" />
+    <!-- monitor -->
+    <path android:fillColor="#1E1F24" android:strokeColor="#3A3C43" android:strokeWidth="2"
+        android:pathData="M20,9h120a8,8 0,0 1,8 8v68a8,8 0,0 1,-8 8h-120a8,8 0,0 1,-8 -8v-68a8,8 0,0 1,8 -8z" />
+    <path android:fillColor="#3A3C43" android:pathData="M71,93h18v9h-18z" />
+    <path android:fillColor="#3A3C43" android:pathData="M56.5,101h47a2.5,2.5 0,0 1,0 5h-47a2.5,2.5 0,0 1,0 -5z" />
+    <!-- waves -->
+    <path android:strokeColor="#80E8365D" android:strokeWidth="3" android:strokeLineCap="round"
+        android:pathData="M47,36a32,32 0,0 0,0 30M113,36a32,32 0,0 1,0 30" />
+    <path android:strokeColor="#40E8365D" android:strokeWidth="3" android:strokeLineCap="round"
+        android:pathData="M36,29a44,44 0,0 0,0 44M124,29a44,44 0,0 1,0 44" />
+    <!-- live mark -->
+    <path android:fillColor="#E8365D"
+        android:pathData="M80,51m-22,0a22,22 0,1 1,44 0a22,22 0,1 1,-44 0" />
+    <path android:fillColor="#FFFFFF"
+        android:pathData="M80,39l10,10.5h-6.5v12h-7v-12h-6.5z" />
+</vector>

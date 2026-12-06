@@ -1,0 +1,86 @@
+plugins {
+    id 'com.android.application'
+    id 'org.jetbrains.kotlin.android' version '2.1.21'
+    id 'org.jetbrains.kotlin.plugin.compose' version '2.1.21'
+}
+
+android {
+    namespace 'br.com.kennyy.kscreen.nativeclient'
+    compileSdk 35
+    ndkVersion '28.2.13676358'
+
+    defaultConfig {
+        applicationId 'com.kennyy.screen'
+        minSdk 29
+        targetSdk 35
+        versionCode rootProject.ext.releaseVersionCode
+        versionName rootProject.ext.releaseVersionName
+        ndk { abiFilters 'arm64-v8a', 'x86_64' }
+        def server = providers.gradleProperty('kscreenUrl').getOrElse('https://screen.kennyy.com.br')
+        def uri = new URI(server)
+        // HTTP only for a dev server on this computer (adb reverse); debug builds allow it (src/debug).
+        def local = uri.scheme == 'http' && uri.host in ['localhost', '127.0.0.1']
+        if ((uri.scheme != 'https' && !local) || !uri.host || uri.userInfo || uri.fragment || uri.query || uri.path) {
+            throw new GradleException('kscreenUrl deve ser uma origem HTTPS sem barra final (ou http://localhost:PORTA)')
+        }
+        buildConfigField 'String', 'SERVER', '"' + server + '"'
+        manifestPlaceholders = [serverHost: uri.host]
+    }
+
+    buildFeatures {
+        buildConfig true
+        compose true
+    }
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+    kotlinOptions { jvmTarget = '17' }
+}
+
+def protocol = rootProject.file('protocol')
+def jni = layout.buildDirectory.dir('generated/rust')
+def cargoHome = new File(System.getenv('CARGO_HOME') ?: System.getProperty('user.home') + '/.cargo')
+def windows = System.getProperty('os.name').startsWith('Windows')
+def cargo = new File(cargoHome, windows ? 'bin/cargo.exe' : 'bin/cargo')
+def targets = ['arm64-v8a': 'aarch64-linux-android', 'x86_64': 'x86_64-linux-android']
+def rustBuild = tasks.register('buildProtocol') {
+    inputs.files(fileTree(protocol) { include 'Cargo.toml', 'Cargo.lock', 'src/**' })
+    outputs.dir(jni)
+    doLast {
+        def llvm = new File(android.ndkDirectory, 'toolchains/llvm/prebuilt')
+        def host = llvm.listFiles()?.find { it.isDirectory() }
+        def clang = new File(host, windows ? 'bin/clang.exe' : 'bin/clang')
+        def targetDir = layout.buildDirectory.dir('cargo').get().asFile
+        targets.each { abi, target ->
+            exec {
+                executable cargo.isFile() ? cargo : 'cargo'
+                workingDir protocol
+                args 'build', '--locked', '--release', '--target', target, '--target-dir', targetDir
+                def variable = 'CARGO_TARGET_' + target.toUpperCase(Locale.ROOT).replace('-', '_')
+                environment variable + '_LINKER', clang.absolutePath
+                environment variable + '_RUSTFLAGS', '-Clink-arg=--target=' + target + '29'
+            }
+            copy {
+                from new File(targetDir, target + '/release/libkscreen_protocol.so')
+                into jni.get().dir(abi)
+            }
+        }
+    }
+}
+android.sourceSets.main.jniLibs.srcDir(jni)
+tasks.named('preBuild').configure { dependsOn(rustBuild) }
+
+dependencies {
+    implementation platform('androidx.compose:compose-bom:2025.06.01')
+    implementation 'androidx.activity:activity-compose:1.10.1'
+    implementation 'androidx.compose.foundation:foundation'
+    implementation 'androidx.compose.material3:material3'
+    implementation 'androidx.compose.material:material-icons-extended'
+    implementation 'androidx.compose.ui:ui-tooling-preview'
+    implementation 'io.livekit:livekit-android:2.31.0'
+    implementation 'com.squareup.okhttp3:okhttp:4.12.0'
+    implementation 'io.coil-kt:coil-compose:2.7.0'
+    implementation 'io.coil-kt:coil-gif:2.7.0'
+    testImplementation 'junit:junit:4.13.2'
+}

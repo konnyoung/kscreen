@@ -1,9 +1,10 @@
 // Separate the local preview from the carrier track used by WebRTC.
 export class NativePreview {
-  constructor(onError, keyframe) {
+  constructor(onError, keyframe, onFrame) {
     this.onError = onError;
     this.lastPaint = -Infinity;
     this.keyframe = keyframe;
+    this.onFrame = onFrame;
     // Linux builds may have no hardware decoder (VA-API decode is off): then the CPU decodes.
     this.acceleration = 'prefer-hardware';
     // The decoded frames go straight into a track: full size and every frame. The canvas it
@@ -68,6 +69,7 @@ export class NativePreview {
             try {
               this.paint(frame);
               this.ready = true;
+              this.onFrame?.();
             } catch (err) {
               this.fail(err);
             }
@@ -99,6 +101,7 @@ export class NativePreview {
   reset() {
     if (this.decoder && this.decoder.state !== 'closed') this.decoder.close();
     this.decoder = null;
+    this.ready = false;
     this.disabled = false;
     this.lastPaint = -Infinity;
   }

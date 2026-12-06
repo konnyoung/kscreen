@@ -1,0 +1,52 @@
+plugins {
+    id 'com.android.application'
+}
+
+android {
+    namespace 'br.com.kennyy.kscreen'
+    compileSdk 35
+
+    defaultConfig {
+        applicationId 'br.com.kennyy.kscreen'
+        minSdk 29
+        targetSdk 35
+        versionCode rootProject.ext.releaseVersionCode
+        versionName rootProject.ext.releaseVersionName
+        def server = providers.gradleProperty('kscreenUrl').getOrElse('https://screen.kennyy.com.br')
+        def uri = new URI(server)
+        // http://localhost is accepted for the native app's dev builds (same property, see nativeapp).
+        def local = uri.scheme == 'http' && uri.host in ['localhost', '127.0.0.1']
+        if ((uri.scheme != 'https' && !local) || !uri.host || uri.userInfo || uri.fragment || uri.query || uri.path) {
+            throw new GradleException('kscreenUrl deve ser uma origem HTTPS sem barra final (ou http://localhost:PORTA)')
+        }
+        buildConfigField 'String', 'SERVER', '"' + server + '"'
+        manifestPlaceholders = [serverHost: uri.host]
+    }
+
+    buildFeatures {
+        buildConfig true
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+}
+
+def webRoot = rootProject.projectDir.parentFile
+def webAssets = layout.buildDirectory.dir('generated/web')
+def buildWeb = tasks.register('buildWeb', Exec) {
+    workingDir webRoot
+    inputs.files(fileTree(webRoot) {
+        include 'src/**', 'public/**', 'server/**', 'index.html', 'vite.config.js', 'package*.json'
+    })
+    outputs.dir(webAssets.map { it.dir('kscreen') })
+    def npm = System.getProperty('os.name').startsWith('Windows') ? ['cmd', '/c', 'npm.cmd'] : ['npm']
+    commandLine npm + ['run', 'build', '--', '--outDir', webAssets.get().dir('kscreen').asFile.absolutePath, '--emptyOutDir']
+}
+android.sourceSets.main.assets.srcDir(webAssets)
+tasks.named('preBuild').configure { dependsOn(buildWeb) }
+
+dependencies {
+    implementation 'androidx.webkit:webkit:1.12.1'
+}

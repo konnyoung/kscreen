@@ -12,6 +12,8 @@
 import noiseWorkletUrl from './noise-worklet.js?url';
 import rnnoiseWasmUrl from './vendor/rnnoise/rnnoise-0.2.wasm?url';
 import { NativeCapture, prepareNativeSender } from './native-capture.js';
+import { AndroidCapture, isAndroidApp } from './android-capture.js';
+import { tr } from './i18n.js';
 
 let rnnoiseBytes = null;
 function loadRnnoise() {
@@ -337,6 +339,7 @@ const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms));
 // 'desktop' (the Windows/Linux app), 'mobile' (phones and tablets) or 'browser'.
 export function detectDevice() {
   if (typeof window === 'undefined') return 'browser';
+  if (isAndroidApp) return 'mobile';
   if (window.kscreenDesktop?.isDesktop) return 'desktop';
   const ua = navigator.userAgent || '';
   const mobile = navigator.userAgentData?.mobile
@@ -418,6 +421,8 @@ export class P2PEngine {
     this.roster = new Map();
     // Candidates that arrive before their offer: `${peerId}:${connId}` -> candidates
     this.orphanedCandidates = new Map();
+    // Sound of a phone's screen share, one receive-only link per phone (screenAudioSignal).
+    this.screenAudioLinks = new Map();
     // Per-target promise chain so signals to one peer leave in order
     this.outbox = new Map();
     // peerId -> timestamp until which a departed peer is not dialed back
@@ -685,7 +690,8 @@ export class P2PEngine {
       m: this.isMicMuted,
       d: this.isDeafened,
       c: !!this.cameraStream,
-      w: [...this.watching].slice(0, 32)
+      w: [...this.watching].slice(0, 32),
+      sa: 1 // takes a phone's screen sound on its own link (lane "sa", screenAudioSignal)
     };
   }
 
@@ -796,9 +802,10 @@ export class P2PEngine {
         peer.name = info.name || peer.name;
         peer.avatarUrl = info.avatarUrl || peer.avatarUrl;
         peer.device = info.device || peer.device;
-        // No control channel with them (yet, or ever): the server's copy of their state is all
-        // we have. With the channel open, its messages are newer and win.
-        if (info.state && peer.dc?.readyState !== 'open') this.applyServerState(peer, info.state);
+        // The SFU data channel is marked open locally even for Android peers that report
+        // their streaming, voice and watching state only through the server roster.
+        const hasControlState = peer.dc?.readyState === 'open' && (!peer.virtual || peer.receivedScreenStatus);
+        if (info.state && !hasControlState) this.applyServerState(peer, info.state);
       } else if (this.myPeerId < info.id && !this.linkFails.get(info.id)?.waiting) {
         this.connectTo(info);
       }
@@ -860,6 +867,7 @@ export class P2PEngine {
     // Older pages may still open their chat-media TURN link (same connId, lane "files"): its
     // offer/answer/candidates must never reach the main connection (an offer there would replace
     // the main session description). We don't answer it; they keep media on the main connection.
+    if (payload.lane === 'sa') return this.screenAudioSignal(msg);
     if (payload.lane) return;
 
     if (type === 'redial') {
@@ -900,6 +908,72 @@ export class P2PEngine {
       this.markDeparted(fromPeerId);
       this.removePeer(fromPeerId);
     }
+  }
+
+  // --- PHONE SCREEN SOUND (lane "sa") ---
+  // The Android app records with one audio input per WebRTC factory (its microphone), so the
+  // sound of its screen share can't ride the main connection. It opens, to each viewer that
+  // announced support (caps screenAudio / poll state sa), this receive-only link from a second
+  // factory fed by the phone's playback capture. Its track is the person's screen sound: stream
+  // volume, heard only while watching (main.js getParticipantList). STUN only (no TURN, see
+  // docs/webrtc-regras.md); in SFU rooms it is a direct link just for the sound.
+  async screenAudioSignal({ fromPeerId: id, type, payload }) {
+    if (!id || id === this.myPeerId || !payload?.connId) return;
+    const connId = payload.connId;
+    if (type === 'offer') {
+      if (!payload.description?.sdp) return;
+      this.closeScreenAudio(id);
+      const pc = new RTCPeerConnection({ iceServers: ICE_SERVERS });
+      const link = { pc, connId, track: null };
+      this.screenAudioLinks.set(id, link);
+      const live = () => this.screenAudioLinks.get(id) === link;
+      pc.onicecandidate = (event) => {
+        if (event.candidate && live()) this.sendSignal(id, 'candidate', { connId, lane: 'sa', candidate: event.candidate.toJSON() });
+      };
+      pc.ontrack = (event) => {
+        if (!live() || event.track.kind !== 'audio') return;
+        link.track = event.track;
+        event.track.onended = () => this.notifyPeersUpdate();
+        this.notifyPeersUpdate();
+      };
+      pc.onconnectionstatechange = () => {
+        if (live() && (pc.connectionState === 'failed' || pc.connectionState === 'closed')) this.closeScreenAudio(id);
+      };
+      try {
+        await pc.setRemoteDescription(payload.description);
+        const answer = await pc.createAnswer();
+        await pc.setLocalDescription(answer);
+        if (live()) this.sendSignal(id, 'answer', { connId, lane: 'sa', description: pc.localDescription });
+      } catch (error) {
+        if (!live()) return;
+        this.log(`Som da tela de "${this.peerName(id)}" falhou: ${error?.message || error}`);
+        this.closeScreenAudio(id);
+      }
+      return;
+    }
+    const link = this.screenAudioLinks.get(id);
+    if (!link || link.connId !== connId) return;
+    if (type === 'candidate' && payload.candidate) {
+      await link.pc.addIceCandidate(payload.candidate).catch(() => {});
+    } else if (type === 'bye') {
+      this.closeScreenAudio(id);
+    }
+  }
+
+  closeScreenAudio(id) {
+    const link = this.screenAudioLinks.get(id);
+    if (!link) return;
+    this.screenAudioLinks.delete(id);
+    if (link.track) link.track.onended = null;
+    link.pc.ontrack = link.pc.onicecandidate = link.pc.onconnectionstatechange = null;
+    try { link.pc.close(); } catch { /* already closed */ }
+    this.notifyPeersUpdate();
+  }
+
+  // The phone's screen sound from its "sa" link, while it plays.
+  laneScreenAudio(id) {
+    const track = this.screenAudioLinks.get(id)?.track;
+    return track?.readyState === 'live' ? track : null;
   }
 
   // The server roster can still list a peer that just said goodbye (until its
@@ -1331,7 +1405,8 @@ export class P2PEngine {
     }
     try {
       // Constraints are replaced wholesale, so "Original" drops the size limits.
-      await track.applyConstraints(this.videoConstraints());
+      if (this.androidCapture) this.androidCapture.configure(next);
+      else await track.applyConstraints(this.videoConstraints());
     } catch (err) {
       this.log(`O navegador não aceitou ${SHARE_RESOLUTIONS[next.resolution].label} a ${next.fps} FPS: ${err.message}`, 'warn');
     }
@@ -1571,6 +1646,7 @@ export class P2PEngine {
       if (key.startsWith(`${peerId}:`)) this.orphanedCandidates.delete(key);
     }
     if (!keepStream) {
+      this.closeScreenAudio(peerId);
       this.watching.delete(peerId);
       this.onPeerStreamEnded(peerId, 'all');
       const f = this.linkFails.get(peerId);
@@ -1592,7 +1668,8 @@ export class P2PEngine {
       // other through the media server (see sfu-engine.js, sfuHandoffCheck).
       // videoFix: understands video_fix (black-screen recovery asked by a viewer, see healVideo).
       // codecNotice: shows codec_missing (our browser has no H.264 for a native stream).
-      this.sendTo(peer, { type: 'caps', handoff: true, videoFix: 1, codecNotice: 1 });
+      // screenAudio: takes a phone's screen sound on its own link (lane "sa", screenAudioSignal).
+      this.sendTo(peer, { type: 'caps', handoff: true, videoFix: 1, codecNotice: 1, screenAudio: 1 });
       this.sendTo(peer, this.screenStatus());
       this.sendTo(peer, this.voiceState());
       this.sendTo(peer, { type: 'watching', ids: [...this.watching] });
@@ -1626,6 +1703,7 @@ export class P2PEngine {
       } else if (msg.type === 'voice_state') {
         this.applyVoiceState(to, msg);
       } else if (msg.type === 'screen_status') {
+        if (peer.virtual) peer.receivedScreenStatus = true;
         this.applyScreenStatus(to, !!msg.streaming, msg.native);
       } else if (msg.type === 'watching') {
         this.applyWatching(to, msg.ids);
@@ -1926,6 +2004,7 @@ export class P2PEngine {
 
   async startScreenShare() {
     if (this.localStream) return this.localStream;
+    if (isAndroidApp) return this.shareAndroidScreen();
     const bridge = window.kscreenDesktop?.nativeVideo;
     const room = this.activeRoomId;
     let stream;
@@ -1940,6 +2019,40 @@ export class P2PEngine {
     }
     stream ??= await this.captureDisplay();
     // A new share always starts with its audio on.
+    this.shareAudioEnabled = true;
+    this.goLive(stream);
+    this.log('Compartilhamento de tela iniciado.', 'success');
+    return stream;
+  }
+
+  async shareAndroidScreen() {
+    if (this.androidPending) throw new DOMException('Seleção em andamento.', 'AbortError');
+    const room = this.activeRoomId;
+    if (!room) throw new DOMException('A sala mudou.', 'AbortError');
+    const previous = this.androidCapture;
+    const capture = new AndroidCapture(tr);
+    this.androidPending = capture;
+    capture.onEnded = (err) => {
+      if (this.androidCapture !== capture || this.androidPending) return;
+      this.stopScreenShare();
+      if (err.name !== 'AbortError') this.log(err.message, 'warn');
+    };
+    let stream;
+    try {
+      stream = await capture.start(this.shareSettings, previous ? this.shareAudioEnabled : true);
+      if (room !== this.activeRoomId || capture.closed) throw new DOMException('A sala mudou.', 'AbortError');
+    } catch (err) {
+      capture.end(err, true);
+      if (this.androidPending === capture) {
+        this.androidPending = null;
+        if (previous?.closed && this.androidCapture === previous) this.stopScreenShare();
+      }
+      throw err;
+    }
+    this.androidPending = null;
+    this.androidCapture = capture;
+    previous?.end(undefined, true);
+    this.captureHidden = false;
     this.shareAudioEnabled = true;
     this.goLive(stream);
     this.log('Compartilhamento de tela iniciado.', 'success');
@@ -2152,6 +2265,7 @@ export class P2PEngine {
   // "Alterar a transmissão": pick another window/screen without ending the live.
   async switchScreenShare() {
     if (!this.localStream) return this.startScreenShare();
+    if (isAndroidApp) return this.shareAndroidScreen();
     const old = this.localStream;
     const native = this.nativeCapture;
     if (native && !native.closed) return this.switchNativeSource(native);
@@ -2288,6 +2402,11 @@ export class P2PEngine {
   }
 
   stopScreenShare() {
+    const android = this.androidCapture;
+    const pending = this.androidPending;
+    this.androidCapture = this.androidPending = null;
+    pending?.end(undefined, true);
+    android?.end(undefined, true);
     const stream = this.localStream;
     if (!stream) return;
     this.localStream = null;
@@ -3255,6 +3374,7 @@ export class P2PEngine {
     }
 
     for (const id of [...this.peers.keys()]) this.removePeer(id);
+    for (const id of [...this.screenAudioLinks.keys()]) this.closeScreenAudio(id);
     this.watching.clear();
     this.roster.clear();
     this.orphanedCandidates.clear();

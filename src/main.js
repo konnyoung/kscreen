@@ -14,6 +14,7 @@ import { P2PFiles } from './p2p-files.js';
 import { openColorPicker, closeColorPicker } from './color-picker.js';
 import { initP2PAvatars, resolveP2PAvatar, saveLocalAvatar, parseP2PAvatar, isSpinnerAvatar } from './p2p-avatars.js';
 import { spinnerHtml } from './spinner.js';
+import { androidReplayBridge, copyAndroidText, isAndroidApp, shareAndroidInvite } from './android-capture.js';
 
 // Swaps a button's label for the spinner (same width) and back.
 function setButtonBusy(button, busy) {
@@ -428,9 +429,10 @@ function replayChanged() {
   replayShown = shown;
   try { settings.refresh('share'); } catch { /* settings not built yet */ }
 }
-if (window.kscreenDesktop?.replay) {
+if (window.kscreenDesktop?.replay || androidReplayBridge) {
   import('./replay.js')
     .then(m => m.initReplay(engine, {
+      bridge: androidReplayBridge || window.kscreenDesktop?.replay,
       onChange: replayChanged,
       toast: (message, duration, options) => showToast(message, duration, options),
       // Like other clip tools: a short sound when a clip is saved (Sons → Clipes).
@@ -1210,6 +1212,13 @@ function getParticipantList() {
   }];
 
   for (const p of engine.peers.values()) {
+    // A phone sends its screen sound on its own link (engine.screenAudioSignal): it takes the place
+    // of the main connection's screen-audio track, which stays silent.
+    const laneAudio = engine.laneScreenAudio?.(p.id) || null;
+    const mainScreenAudio = p.transceivers?.screenAudio?.receiver.track || null;
+    const audioStream = laneAudio
+      ? new MediaStream([...(p.remoteStream?.getAudioTracks() || []).filter(t => t !== mainScreenAudio && t !== p.screenAudioTrack), laneAudio])
+      : p.remoteStream;
     if (p.preview) lastPreviews.set(p.id, p.preview);
     else if (!p.isStreaming) lastPreviews.delete(p.id);
     list.push({
@@ -1222,9 +1231,9 @@ function getParticipantList() {
       isStreaming: !!p.isStreaming,
       // Screen video only; camera has its own stream and audio is played from remoteStream
       stream: p.screenStream || p.remoteStream,
-      audioStream: p.remoteStream,
+      audioStream,
       // Media-server (SFU) peers have no transceivers: their engine keeps the tracks directly.
-      screenAudioTrack: p.screenAudioTrack || p.transceivers?.screenAudio?.receiver.track || null,
+      screenAudioTrack: laneAudio || p.screenAudioTrack || mainScreenAudio,
       micTrack: p.micTrack || p.transceivers?.mic?.receiver.track || null,
       watching: engine.watching.has(p.id),
       // A new connection to them (SFU <-> P2P) has no preview yet: keep the last one meanwhile.
@@ -1365,7 +1374,7 @@ const SOUND_CUES = [
   { keys: ['cameraOn', 'cameraOff'], label: 'Câmera', hint: 'Você liga ou desliga a câmera.' },
   { keys: ['mention'], label: 'Menções no chat', hint: 'Alguém menciona você.' },
   // Instant Replay exists only in the desktop app.
-  ...(window.kscreenDesktop?.replay ? [{ keys: ['clip'], label: 'Clipes', hint: 'Você salva um clipe do Instant Replay.' }] : [])
+  ...((window.kscreenDesktop?.replay || androidReplayBridge) ? [{ keys: ['clip'], label: 'Clipes', hint: 'Você salva um clipe do Instant Replay.' }] : [])
 ];
 
 const SOUNDS = {
@@ -2819,9 +2828,10 @@ function syncAudio(participants) {
       .filter(t => t.readyState === 'live' && (p.watching || t !== p.screenAudioTrack)) || [];
     if (!tracks.length) continue;
     active.add(p.id);
-    const key = tracks.map(t => t.id).join(',');
     let pipeline = audioPipelines.get(p.id);
-    if (!pipeline || pipeline.key !== key) {
+    // A replacement connection can deliver a new track with the same "screen-audio" id.
+    if (!pipeline || pipeline.screenTrack !== p.screenAudioTrack ||
+        pipeline.tracks.length !== tracks.length || tracks.some((track, i) => track !== pipeline.tracks[i])) {
       removeAudioPipeline(p.id);
       const ctx = getAudioContext();
       if (!ctx) continue;
@@ -2841,7 +2851,7 @@ function syncAudio(participants) {
         source.connect(track === p.screenAudioTrack ? gains.stream : gains.voice);
         return { element, source };
       });
-      pipeline = { key, gains, sources };
+      pipeline = { tracks, screenTrack: p.screenAudioTrack, gains, sources };
       audioPipelines.set(p.id, pipeline);
     }
     setPipelineGains(p.id, pipeline);
@@ -3475,6 +3485,8 @@ function handleLocalStream(stream) {
     // Same share, its audio just arrived (desktop app): nothing new to announce.
   } else if (stream.getAudioTracks().length) {
     showToast(`Ao vivo em ${SHARE_RESOLUTIONS[resolution].label} a ${fps} FPS, com áudio.`);
+  } else if (isAndroidApp) {
+    showToast('Ao vivo sem áudio dos apps.', 6000);
   } else if (window.kscreenDesktop) {
     showToast('Ao vivo sem som. O som do PC fica na engrenagem do seletor.', 6000);
   } else {
@@ -4147,7 +4159,7 @@ async function startShare() {
     if (err.code === 'share-unsupported') return explainShareUnsupported(err.message);
     if (err.name === 'NotAllowedError' || err.name === 'AbortError') return; // user cancelled the picker
     console.error('Falha ao compartilhar tela:', err);
-    showToast(err.message?.includes('navegador') || err.message?.includes('HTTPS')
+    showToast(isAndroidApp || err.message?.includes('navegador') || err.message?.includes('HTTPS')
       ? err.message
       : 'Não foi possível iniciar a captura de tela.', 5000);
   }
@@ -4315,7 +4327,9 @@ if (shareMenu) {
 }
 
 function copyText(text, success) {
-  if (navigator.clipboard?.writeText) {
+  if (copyAndroidText(text)) {
+    showToast(success);
+  } else if (navigator.clipboard?.writeText) {
     navigator.clipboard.writeText(text).then(() => showToast(success)).catch(() => prompt(tr('Copie:'), text));
   } else {
     prompt(tr('Copie:'), text);
@@ -4326,6 +4340,7 @@ function copyRoomInvite() {
   const code = engine.activeRoomId;
   if (!code) return;
   const url = `${location.origin}${location.pathname}?room=${code}`;
+  if (shareAndroidInvite(url)) return;
   if (navigator.share && matchMedia('(pointer: coarse)').matches) {
     navigator.share({ title: 'Kennyy ScreenShare', text: tr(`Entre na minha sala: ${code}`), url }).catch(() => {});
     return;
