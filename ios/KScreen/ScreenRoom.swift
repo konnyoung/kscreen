@@ -14,7 +14,8 @@ final class ScreenRoom: ObservableObject {
     @Published private(set) var changingShare = false
     @Published private(set) var sharing = false
     @Published private(set) var message: String?
-    @Published private(set) var viewers = 0
+    @Published private(set) var connectionIssue: String?
+    @Published private(set) var otherParticipants = 0
 
     private let api = RoomAPI()
     private var peer: RoomPeer?
@@ -35,7 +36,8 @@ final class ScreenRoom: ObservableObject {
         defer { busy = false }
         message = nil
 
-        let peerId = UUID().uuidString.lowercased()
+        let randomId = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
+        let peerId = "p_" + randomId.prefix(16)
         var attemptedRoom: RoomPeer?
         do {
             try await api.signIn(name: name.trimmingCharacters(in: .whitespacesAndNewlines))
@@ -94,7 +96,8 @@ final class ScreenRoom: ObservableObject {
         await disconnectMedia()
         await api.leave(leaving)
         roomCode = nil
-        viewers = 0
+        otherParticipants = 0
+        connectionIssue = nil
         media = .waiting
     }
 
@@ -105,15 +108,16 @@ final class ScreenRoom: ObservableObject {
             do {
                 let status = try await api.poll(joined, sharing: sharing, meshPeers: meshPeers)
                 guard isCurrent(joined) else { return }
-                viewers = status.peers.filter { $0.id != joined.peerId }.count
+                otherParticipants = status.peers.filter { $0.id != joined.peerId }.count
                 meshPeers = status.mode == "mesh" ?
                     status.peers.filter { $0.id != joined.peerId }.map(\.id) : []
                 do {
                     try await updateMedia(status, for: joined)
+                    connectionIssue = nil
                 } catch {
                     guard isCurrent(joined) else { return }
                     media = .waiting
-                    message = "Servidor de mídia indisponível. Tentando novamente. \(error.localizedDescription)"
+                    connectionIssue = "Servidor de mídia indisponível. Tentando novamente. \(error.localizedDescription)"
                 }
             } catch let error as RoomAPI.Failure where error.sessionEnded {
                 guard isCurrent(joined) else { return }
@@ -124,7 +128,7 @@ final class ScreenRoom: ObservableObject {
                 return
             } catch {
                 guard isCurrent(joined) else { return }
-                message = "Tentando retomar a conexão com a sala. \(error.localizedDescription)"
+                connectionIssue = "Tentando retomar a conexão com a sala. \(error.localizedDescription)"
             }
             try? await Task.sleep(for: .seconds(2))
         }
@@ -178,7 +182,6 @@ final class ScreenRoom: ObservableObject {
                 await room.disconnect()
                 return
             }
-            message = nil
             media = .ready
         } catch {
             if liveKitRoom === room { await disconnectMedia() }

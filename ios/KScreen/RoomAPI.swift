@@ -43,10 +43,6 @@ final class RoomAPI {
     }
 
     private struct JoinRoom: Encodable {
-        struct Network: Encodable {
-            let nat = "relay"
-        }
-
         let roomId: String
         let peerId: String
         let password: String
@@ -54,7 +50,7 @@ final class RoomAPI {
         let device = "mobile"
         let sfu = true
         let hybrid = true
-        let net = Network()
+        let net = "relay.0"
     }
 
     private struct LeaveRoom: Encodable {

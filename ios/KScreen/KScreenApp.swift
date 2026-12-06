@@ -28,7 +28,7 @@ private struct RoomView: View {
                 Section("Sala") {
                     LabeledContent("Código", value: roomCode)
                         .textSelection(.enabled)
-                    LabeledContent("Outras pessoas", value: session.viewers.formatted())
+                    LabeledContent("Outras pessoas", value: session.otherParticipants.formatted())
                     if let inviteURL = session.inviteURL {
                         ShareLink(item: inviteURL) {
                             Label("Compartilhar convite", systemImage: "square.and.arrow.up")
@@ -94,7 +94,7 @@ private struct RoomView: View {
                 }
             }
 
-            if let message = session.message {
+            if let message = session.connectionIssue ?? session.message {
                 Section {
                     Text(message)
                         .foregroundStyle(.secondary)
