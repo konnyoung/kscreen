@@ -23,3 +23,7 @@ Abra a execução concluída, baixe o artefato **kscreen-ios-unsigned** e extrai
 4. No iOS 27 ou posterior, abra outro app e confirme no navegador que a imagem continua mudando. Volte ao kScreen e toque em **Parar transmissão**.
 
 A transmissão depende de um SFU disponível. Em salas existentes, o cliente usa o mecanismo de migração do kScreen para conectar ao SFU com os demais participantes. Se a sala permanecer em P2P, use **Criar sala de transmissão**.
+
+## Conferir a fluidez
+
+O envio de tela tem limite de 30 FPS e 2,5 Mb/s. O encoder prioriza a fluidez durante a adaptação de qualidade. Durante a transmissão, os indicadores **Captura** e **Envio** mostram os FPS medidos na entrada do WebRTC e no vídeo enviado. Para comparar, mantenha o navegador assistindo e movimente a tela do iPhone. A taxa real depende do conteúdo capturado, do aparelho e da conexão.

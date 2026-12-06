@@ -22,6 +22,11 @@ private struct RoomView: View {
         name.trimmingCharacters(in: .whitespacesAndNewlines).count >= 2
     }
 
+    private func formatFPS(_ value: Double?) -> String {
+        guard let value else { return "—" }
+        return "\(value.formatted(.number.precision(.fractionLength(0)))) FPS"
+    }
+
     var body: some View {
         Form {
             if let roomCode = session.roomCode {
@@ -49,6 +54,10 @@ private struct RoomView: View {
                             Text("Seu iOS transmite apenas a tela do kScreen enquanto o app está aberto.")
                                 .foregroundStyle(.secondary)
                         }
+                    }
+                    if session.sharing, let stats = session.videoStats {
+                        LabeledContent("Captura", value: formatFPS(stats.captureFPS))
+                        LabeledContent("Envio", value: formatFPS(stats.sendFPS))
                     }
                     if session.changingShare {
                         ProgressView("Aguarde")

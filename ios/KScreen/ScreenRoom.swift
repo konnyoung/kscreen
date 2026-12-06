@@ -8,11 +8,17 @@ final class ScreenRoom: ObservableObject {
         case waiting, connecting, ready, reconnecting
     }
 
+    struct VideoStats: Equatable {
+        let captureFPS: Double?
+        let sendFPS: Double?
+    }
+
     @Published private(set) var roomCode: String?
     @Published private(set) var media = Media.waiting
     @Published private(set) var busy = false
     @Published private(set) var changingShare = false
     @Published private(set) var sharing = false
+    @Published private(set) var videoStats: VideoStats?
     @Published private(set) var message: String?
     @Published private(set) var connectionIssue: String?
     @Published private(set) var otherParticipants = 0
@@ -73,6 +79,11 @@ final class ScreenRoom: ObservableObject {
             let publication = try await room.localParticipant.setScreenShare(enabled: enabling)
             guard liveKitRoom === room else { return }
             sharing = enabling && publication != nil
+            if sharing {
+                await publication?.track?.set(reportStatistics: true)
+            } else {
+                videoStats = nil
+            }
         } catch {
             guard liveKitRoom === room else { return }
             refreshPublication()
@@ -174,7 +185,13 @@ final class ScreenRoom: ObservableObject {
                 connectOptions: ConnectOptions(autoSubscribe: false),
                 roomOptions: RoomOptions(
                     defaultScreenShareCaptureOptions: ScreenShareCaptureOptions(dimensions: .h720_169),
-                    defaultVideoPublishOptions: VideoPublishOptions(simulcast: false, preferredCodec: .h264),
+                    defaultVideoPublishOptions: VideoPublishOptions(
+                        // The SDK's automatic screen-share presets can cap this resolution at 5 FPS.
+                        screenShareEncoding: VideoEncoding(maxBitrate: 2_500_000, maxFps: 30),
+                        simulcast: false,
+                        preferredCodec: .h264,
+                        degradationPreference: .maintainFramerate
+                    ),
                     suspendLocalVideoTracksInBackground: false
                 )
             )
@@ -191,9 +208,17 @@ final class ScreenRoom: ObservableObject {
 
     private func refreshPublication() {
         guard !changingShare else { return }
-        sharing = liveKitRoom?.localParticipant.videoTracks.contains {
+        let publication = liveKitRoom?.localParticipant.videoTracks.first {
             $0.source == .screenShareVideo && !$0.isMuted
-        } ?? false
+        }
+        sharing = publication != nil
+        let measuredStats = publication?.track?.statistics.map { stats in
+            VideoStats(
+                captureFPS: stats.videoSource.first?.framesPerSecond,
+                sendFPS: stats.outboundRtpStream.first?.framesPerSecond
+            )
+        }
+        if videoStats != measuredStats { videoStats = measuredStats }
     }
 
     private func disconnectMedia() async {
@@ -201,6 +226,7 @@ final class ScreenRoom: ObservableObject {
         liveKitRoom = nil
         mediaKey = nil
         sharing = false
+        videoStats = nil
         // This also releases a system picker if the media server switched while it was open.
         _ = try? await room?.localParticipant.setScreenShare(enabled: false)
         await room?.disconnect()
