@@ -71,7 +71,6 @@ private final class ScreenCaptureCheck: NSObject, ObservableObject,
         frames.reset()
 
         let configuration = SCStreamConfiguration()
-        configuration.minimumFrameInterval = CMTime(value: 1, timescale: 10)
         let newStream = SCStream(filter: filter, configuration: configuration, delegate: self)
         stream = newStream
         do {
