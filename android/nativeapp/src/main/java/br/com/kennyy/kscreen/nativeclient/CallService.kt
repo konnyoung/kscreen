@@ -67,10 +67,7 @@ internal class CallService : Service() {
             }
         }
 
-        /** The notification LiveKit shows for its own screen-capture service (SFU rooms). */
-        fun notice(context: Context): Notification = build(context, wanted.copy(projection = true), withActions = false)
-
-        private fun build(context: Context, want: Want, withActions: Boolean): Notification {
+        private fun build(context: Context, want: Want): Notification {
             context.getSystemService(NotificationManager::class.java)
                 .createNotificationChannel(NotificationChannel(CHANNEL, "Chamada", NotificationManager.IMPORTANCE_LOW))
             val open = PendingIntent.getActivity(context, 0, Intent(context, NativeActivity::class.java),
@@ -85,10 +82,8 @@ internal class CallService : Service() {
                 .setOngoing(true)
                 .setCategory(Notification.CATEGORY_CALL)
                 .apply {
-                    if (withActions) {
-                        if (want.projection) addAction(Notification.Action.Builder(null, "Parar de compartilhar", action(STOP_SHARE)).build())
-                        addAction(Notification.Action.Builder(null, "Sair da sala", action(LEAVE)).build())
-                    }
+                    if (want.projection) addAction(Notification.Action.Builder(null, "Parar de compartilhar", action(STOP_SHARE)).build())
+                    addAction(Notification.Action.Builder(null, "Sair da sala", action(LEAVE)).build())
                 }
                 .build()
         }
@@ -133,7 +128,7 @@ internal class CallService : Service() {
         if (want.microphone) types = types or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
         if (want.camera) types = types or ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
         if (want.projection) types = types or ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
-        val notice = build(this, want, withActions = true)
+        val notice = build(this, want)
         try {
             startForeground(ID, notice, types)
         } catch (error: Exception) {

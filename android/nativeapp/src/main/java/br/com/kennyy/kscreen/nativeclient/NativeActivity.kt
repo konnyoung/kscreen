@@ -4,7 +4,6 @@ import android.Manifest
 import android.app.Activity
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.content.res.Configuration
 import android.media.projection.MediaProjectionManager
 import android.net.Uri
 import android.os.Bundle
@@ -30,6 +29,14 @@ internal class NativeActivity : ComponentActivity() {
         if (result.resultCode == Activity.RESULT_OK) result.data?.let(model::startScreen)
     }
 
+    // The screen's sound is captured with the microphone permission (Android asks it for any
+    // audio capture). Asked once before sharing; without it the screen goes without sound.
+    private val shareAudio = registerForActivityResult(ActivityResultContracts.RequestPermission()) { launchProjection() }
+
+    private fun launchProjection() {
+        projection.launch(getSystemService(MediaProjectionManager::class.java).createScreenCaptureIntent())
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         val bars = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
@@ -41,8 +48,8 @@ internal class NativeActivity : ComponentActivity() {
                 askMic = { withPermission(Manifest.permission.RECORD_AUDIO, model::mic) },
                 askCamera = { withPermission(Manifest.permission.CAMERA, model::cam) },
                 shareScreen = {
-                    val manager = getSystemService(MediaProjectionManager::class.java)
-                    projection.launch(manager.createScreenCaptureIntent())
+                    if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) launchProjection()
+                    else shareAudio.launch(Manifest.permission.RECORD_AUDIO)
                 },
                 invite = { room ->
                     val url = BuildConfig.SERVER + "/?room=" + room
@@ -59,9 +66,14 @@ internal class NativeActivity : ComponentActivity() {
         loadInvite(intent)
     }
 
-    override fun onConfigurationChanged(newConfig: Configuration) {
-        super.onConfigurationChanged(newConfig)
-        model.reframe()
+    override fun onStart() {
+        super.onStart()
+        model.setPlaybackForeground(true)
+    }
+
+    override fun onStop() {
+        model.setPlaybackForeground(false)
+        super.onStop()
     }
 
     private fun loadInvite(intent: Intent) {

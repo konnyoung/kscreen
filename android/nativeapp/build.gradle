@@ -10,16 +10,18 @@ android {
     ndkVersion '28.2.13676358'
 
     defaultConfig {
-        applicationId 'br.com.kennyy.kscreen.nativeclient'
+        applicationId 'com.kennyy.screen'
         minSdk 29
         targetSdk 35
-        versionCode 1
-        versionName '1.0.0'
+        versionCode rootProject.ext.releaseVersionCode
+        versionName rootProject.ext.releaseVersionName
         ndk { abiFilters 'arm64-v8a', 'x86_64' }
         def server = providers.gradleProperty('kscreenUrl').getOrElse('https://screen.kennyy.com.br')
         def uri = new URI(server)
-        if (uri.scheme != 'https' || !uri.host || uri.userInfo || uri.fragment || uri.query || uri.path) {
-            throw new GradleException('kscreenUrl deve ser uma origem HTTPS sem barra final')
+        // HTTP only for a dev server on this computer (adb reverse); debug builds allow it (src/debug).
+        def local = uri.scheme == 'http' && uri.host in ['localhost', '127.0.0.1']
+        if ((uri.scheme != 'https' && !local) || !uri.host || uri.userInfo || uri.fragment || uri.query || uri.path) {
+            throw new GradleException('kscreenUrl deve ser uma origem HTTPS sem barra final (ou http://localhost:PORTA)')
         }
         buildConfigField 'String', 'SERVER', '"' + server + '"'
         manifestPlaceholders = [serverHost: uri.host]
@@ -80,4 +82,5 @@ dependencies {
     implementation 'com.squareup.okhttp3:okhttp:4.12.0'
     implementation 'io.coil-kt:coil-compose:2.7.0'
     implementation 'io.coil-kt:coil-gif:2.7.0'
+    testImplementation 'junit:junit:4.13.2'
 }

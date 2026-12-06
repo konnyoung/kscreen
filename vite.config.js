@@ -180,7 +180,8 @@ function cleanPeerState(raw) {
     m: data.m !== false, // mic muted
     d: !!data.d, // deafened
     c: !!data.c, // camera on
-    w: ids // streamers this person watches
+    w: ids, // streamers this person watches
+    sa: !!data.sa // takes a phone's screen sound on its own link (lane "sa")
   };
 }
 

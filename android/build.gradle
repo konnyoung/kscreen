@@ -1,3 +1,13 @@
 plugins {
     id 'com.android.application' version '8.9.2' apply false
 }
+
+// Web and Electron use the same release version from this manifest.
+def desktopManifest = layout.projectDirectory.file('../desktop/package.json')
+ext.releaseVersionName = new groovy.json.JsonSlurper().parseText(providers.fileContents(desktopManifest).asText.get()).version
+def versionParts = releaseVersionName.tokenize('.').collect { it.toInteger() }
+if (versionParts.size() != 3 || versionParts[0] < 0 || versionParts[0] >= 2100 ||
+    versionParts.drop(1).any { it < 0 || it >= 1000 } || versionParts.every { it == 0 }) {
+    throw new GradleException('desktop/package.json deve definir uma versão Android válida (major.minor.patch)')
+}
+ext.releaseVersionCode = versionParts[0] * 1_000_000 + versionParts[1] * 1_000 + versionParts[2]

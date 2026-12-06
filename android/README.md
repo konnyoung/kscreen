@@ -4,7 +4,7 @@
 
 O módulo `nativeapp` usa Jetpack Compose para a interface, JNI para a biblioteca Rust de sinalização e WebRTC nativo para a chamada. As telas reutilizam a paleta, fontes e ícones do kScreen. O app entra nas salas do servidor existente, inclusive as protegidas por senha. Há chat com respostas, reações, imagens P2P e busca de GIFs quando o servidor a configura. A transmissão usa o seletor do Android. O Instant Replay grava o vídeo em MP4 na pasta `Movies/kScreen`.
 
-A captura nativa deste módulo transmite vídeo. O áudio do microfone faz parte da chamada. O áudio interno dos outros apps e as faixas de áudio do Instant Replay seguem pendentes neste cliente.
+A captura nativa transmite vídeo e o áudio de reprodução dos apps que permitem a captura. O som da tela usa uma conexão direta com cada espectador que tem suporte ao recurso, inclusive em salas com vídeo via SFU. O microfone faz parte da chamada e tem controle separado. As faixas de áudio do Instant Replay seguem pendentes neste cliente.
 
 Para compilar, instale o NDK 28.2.13676358 pelo SDK Manager e configure um compilador Rust para o seu sistema. Adicione os alvos Android com `rustup target add aarch64-linux-android x86_64-linux-android`. No Windows, use o Rust MSVC com Visual C++ Build Tools, ou selecione a ferramenta GNU com `RUSTUP_TOOLCHAIN=stable-x86_64-pc-windows-gnu` e instale os mesmos alvos nela.
 
@@ -14,7 +14,7 @@ No Windows, execute a partir da raiz do repositório.
 .\android\gradlew.bat -p android :nativeapp:assembleDebug
 ```
 
-No Linux ou macOS, execute `sh android/gradlew -p android :nativeapp:assembleDebug`. O APK sai em `android/nativeapp/build/outputs/apk/debug/nativeapp-debug.apk`. A opção `-PkscreenUrl=https://seu-dominio.example` define uma origem própria. O APK de teste tem identificador próprio para ser instalado ao lado do outro cliente Android.
+No Linux ou macOS, execute `sh android/gradlew -p android :nativeapp:assembleDebug`. O APK sai em `android/nativeapp/build/outputs/apk/debug/nativeapp-debug.apk`. A opção `-PkscreenUrl=https://seu-dominio.example` define uma origem própria. O cliente nativo usa o identificador `com.kennyy.screen` e lê a versão do Desktop em `desktop/package.json`.
 
 ## Cliente Android com interface web
 

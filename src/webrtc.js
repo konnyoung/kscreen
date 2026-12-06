@@ -421,6 +421,8 @@ export class P2PEngine {
     this.roster = new Map();
     // Candidates that arrive before their offer: `${peerId}:${connId}` -> candidates
     this.orphanedCandidates = new Map();
+    // Sound of a phone's screen share, one receive-only link per phone (screenAudioSignal).
+    this.screenAudioLinks = new Map();
     // Per-target promise chain so signals to one peer leave in order
     this.outbox = new Map();
     // peerId -> timestamp until which a departed peer is not dialed back
@@ -686,7 +688,8 @@ export class P2PEngine {
       m: this.isMicMuted,
       d: this.isDeafened,
       c: !!this.cameraStream,
-      w: [...this.watching].slice(0, 32)
+      w: [...this.watching].slice(0, 32),
+      sa: 1 // takes a phone's screen sound on its own link (lane "sa", screenAudioSignal)
     };
   }
 
@@ -797,9 +800,10 @@ export class P2PEngine {
         peer.name = info.name || peer.name;
         peer.avatarUrl = info.avatarUrl || peer.avatarUrl;
         peer.device = info.device || peer.device;
-        // No control channel with them (yet, or ever): the server's copy of their state is all
-        // we have. With the channel open, its messages are newer and win.
-        if (info.state && peer.dc?.readyState !== 'open') this.applyServerState(peer, info.state);
+        // The SFU data channel is marked open locally even for Android peers that report
+        // their streaming, voice and watching state only through the server roster.
+        const hasControlState = peer.dc?.readyState === 'open' && (!peer.virtual || peer.receivedScreenStatus);
+        if (info.state && !hasControlState) this.applyServerState(peer, info.state);
       } else if (this.myPeerId < info.id && !this.linkFails.get(info.id)?.waiting) {
         this.connectTo(info);
       }
@@ -861,6 +865,7 @@ export class P2PEngine {
     // Older pages may still open their chat-media TURN link (same connId, lane "files"): its
     // offer/answer/candidates must never reach the main connection (an offer there would replace
     // the main session description). We don't answer it; they keep media on the main connection.
+    if (payload.lane === 'sa') return this.screenAudioSignal(msg);
     if (payload.lane) return;
 
     if (type === 'redial') {
@@ -901,6 +906,72 @@ export class P2PEngine {
       this.markDeparted(fromPeerId);
       this.removePeer(fromPeerId);
     }
+  }
+
+  // --- PHONE SCREEN SOUND (lane "sa") ---
+  // The Android app records with one audio input per WebRTC factory (its microphone), so the
+  // sound of its screen share can't ride the main connection. It opens, to each viewer that
+  // announced support (caps screenAudio / poll state sa), this receive-only link from a second
+  // factory fed by the phone's playback capture. Its track is the person's screen sound: stream
+  // volume, heard only while watching (main.js getParticipantList). STUN only (no TURN, see
+  // docs/webrtc-regras.md); in SFU rooms it is a direct link just for the sound.
+  async screenAudioSignal({ fromPeerId: id, type, payload }) {
+    if (!id || id === this.myPeerId || !payload?.connId) return;
+    const connId = payload.connId;
+    if (type === 'offer') {
+      if (!payload.description?.sdp) return;
+      this.closeScreenAudio(id);
+      const pc = new RTCPeerConnection({ iceServers: ICE_SERVERS });
+      const link = { pc, connId, track: null };
+      this.screenAudioLinks.set(id, link);
+      const live = () => this.screenAudioLinks.get(id) === link;
+      pc.onicecandidate = (event) => {
+        if (event.candidate && live()) this.sendSignal(id, 'candidate', { connId, lane: 'sa', candidate: event.candidate.toJSON() });
+      };
+      pc.ontrack = (event) => {
+        if (!live() || event.track.kind !== 'audio') return;
+        link.track = event.track;
+        event.track.onended = () => this.notifyPeersUpdate();
+        this.notifyPeersUpdate();
+      };
+      pc.onconnectionstatechange = () => {
+        if (live() && (pc.connectionState === 'failed' || pc.connectionState === 'closed')) this.closeScreenAudio(id);
+      };
+      try {
+        await pc.setRemoteDescription(payload.description);
+        const answer = await pc.createAnswer();
+        await pc.setLocalDescription(answer);
+        if (live()) this.sendSignal(id, 'answer', { connId, lane: 'sa', description: pc.localDescription });
+      } catch (error) {
+        if (!live()) return;
+        this.log(`Som da tela de "${this.peerName(id)}" falhou: ${error?.message || error}`);
+        this.closeScreenAudio(id);
+      }
+      return;
+    }
+    const link = this.screenAudioLinks.get(id);
+    if (!link || link.connId !== connId) return;
+    if (type === 'candidate' && payload.candidate) {
+      await link.pc.addIceCandidate(payload.candidate).catch(() => {});
+    } else if (type === 'bye') {
+      this.closeScreenAudio(id);
+    }
+  }
+
+  closeScreenAudio(id) {
+    const link = this.screenAudioLinks.get(id);
+    if (!link) return;
+    this.screenAudioLinks.delete(id);
+    if (link.track) link.track.onended = null;
+    link.pc.ontrack = link.pc.onicecandidate = link.pc.onconnectionstatechange = null;
+    try { link.pc.close(); } catch { /* already closed */ }
+    this.notifyPeersUpdate();
+  }
+
+  // The phone's screen sound from its "sa" link, while it plays.
+  laneScreenAudio(id) {
+    const track = this.screenAudioLinks.get(id)?.track;
+    return track?.readyState === 'live' ? track : null;
   }
 
   // The server roster can still list a peer that just said goodbye (until its
@@ -1572,6 +1643,7 @@ export class P2PEngine {
       if (key.startsWith(`${peerId}:`)) this.orphanedCandidates.delete(key);
     }
     if (!keepStream) {
+      this.closeScreenAudio(peerId);
       this.watching.delete(peerId);
       this.onPeerStreamEnded(peerId, 'all');
       const f = this.linkFails.get(peerId);
@@ -1593,7 +1665,8 @@ export class P2PEngine {
       // other through the media server (see sfu-engine.js, sfuHandoffCheck).
       // videoFix: understands video_fix (black-screen recovery asked by a viewer, see healVideo).
       // codecNotice: shows codec_missing (our browser has no H.264 for a native stream).
-      this.sendTo(peer, { type: 'caps', handoff: true, videoFix: 1, codecNotice: 1 });
+      // screenAudio: takes a phone's screen sound on its own link (lane "sa", screenAudioSignal).
+      this.sendTo(peer, { type: 'caps', handoff: true, videoFix: 1, codecNotice: 1, screenAudio: 1 });
       this.sendTo(peer, { type: 'screen_status', streaming: !!this.localStream, hasAudio: !!this.localStream?.getAudioTracks().length });
       this.sendTo(peer, this.voiceState());
       this.sendTo(peer, { type: 'watching', ids: [...this.watching] });
@@ -1627,6 +1700,7 @@ export class P2PEngine {
       } else if (msg.type === 'voice_state') {
         this.applyVoiceState(to, msg);
       } else if (msg.type === 'screen_status') {
+        if (peer.virtual) peer.receivedScreenStatus = true;
         this.applyScreenStatus(to, !!msg.streaming);
       } else if (msg.type === 'watching') {
         this.applyWatching(to, msg.ids);
@@ -3186,6 +3260,7 @@ export class P2PEngine {
     }
 
     for (const id of [...this.peers.keys()]) this.removePeer(id);
+    for (const id of [...this.screenAudioLinks.keys()]) this.closeScreenAudio(id);
     this.watching.clear();
     this.roster.clear();
     this.orphanedCandidates.clear();

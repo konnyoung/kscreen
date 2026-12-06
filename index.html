@@ -430,6 +430,18 @@
         </div>
       </div>
 
+      <div class="modal-backdrop hidden" id="update-modal">
+        <div class="plm-modal plm-compact" role="dialog" aria-modal="true" aria-labelledby="update-modal-title" aria-describedby="update-modal-message">
+          <header class="plm-head"><h3 id="update-modal-title">Atualização disponível</h3></header>
+          <div class="plm-body"><p class="plm-copy" id="update-modal-message"></p></div>
+          <footer class="plm-foot">
+            <span class="plm-foot-spacer"></span>
+            <button type="button" class="plm-btn plm-btn-ghost" id="update-modal-later">Agora não</button>
+            <button type="button" class="plm-btn plm-btn-accent" id="update-modal-open">Ver no GitHub</button>
+          </footer>
+        </div>
+      </div>
+
       <!-- Password prompt for protected rooms (same card as the Kennyy web player modals) -->
       <div class="modal-backdrop hidden" id="room-password-modal">
         <form class="plm-modal plm-compact" id="room-password-form" role="dialog" aria-modal="true" aria-labelledby="room-password-title">

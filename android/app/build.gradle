@@ -10,12 +10,14 @@ android {
         applicationId 'br.com.kennyy.kscreen'
         minSdk 29
         targetSdk 35
-        versionCode 1
-        versionName '1.0.0'
+        versionCode rootProject.ext.releaseVersionCode
+        versionName rootProject.ext.releaseVersionName
         def server = providers.gradleProperty('kscreenUrl').getOrElse('https://screen.kennyy.com.br')
         def uri = new URI(server)
-        if (uri.scheme != 'https' || !uri.host || uri.userInfo || uri.fragment || uri.query || uri.path) {
-            throw new GradleException('kscreenUrl deve ser uma origem HTTPS sem barra final')
+        // http://localhost is accepted for the native app's dev builds (same property, see nativeapp).
+        def local = uri.scheme == 'http' && uri.host in ['localhost', '127.0.0.1']
+        if ((uri.scheme != 'https' && !local) || !uri.host || uri.userInfo || uri.fragment || uri.query || uri.path) {
+            throw new GradleException('kscreenUrl deve ser uma origem HTTPS sem barra final (ou http://localhost:PORTA)')
         }
         buildConfigField 'String', 'SERVER', '"' + server + '"'
         manifestPlaceholders = [serverHost: uri.host]

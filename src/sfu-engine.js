@@ -421,6 +421,8 @@ export class KScreenEngine extends P2PEngine {
   async handleIncomingSignal(msg) {
     // Test connections (lane "test") first: never the main connection's offer/answer/candidate.
     if (msg?.payload?.lane === 'test' && msg.fromPeerId && msg.payload.connId) return this.p2pTestSignal(msg);
+    // A phone's screen sound (lane "sa") comes on its own direct link in SFU rooms too.
+    if (msg?.payload?.lane === 'sa') return this.screenAudioSignal(msg);
     if (this.isSfu()) return;
     return super.handleIncomingSignal(msg);
   }
@@ -552,6 +554,7 @@ export class KScreenEngine extends P2PEngine {
     peer.dc?.close();
     peer.fileDc?.close();
     if (!options.keepStream) {
+      this.closeScreenAudio(peerId);
       this.watching.delete(peerId);
       this.onPeerStreamEnded(peerId, 'all');
     }

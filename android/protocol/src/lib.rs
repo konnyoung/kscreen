@@ -65,7 +65,10 @@ fn protocol(operation: &str, fields: Value) -> Value {
                     let sender = signal["fromPeerId"].as_str().unwrap_or_default();
                     let payload = &signal["payload"];
                     let kind = signal["type"].as_str().unwrap_or_default();
-                    if sender == peer || !sender.starts_with("p_") || payload["lane"].is_string()
+                    // Secondary connections: only the screen sound ("sa", ScreenAudio.kt) is ours;
+                    // other lanes (the old "files" TURN link) never reach the app.
+                    let foreign_lane = payload["lane"].is_string() && payload["lane"].as_str() != Some("sa");
+                    if sender == peer || !sender.starts_with("p_") || foreign_lane
                         || !matches!(kind, "offer" | "answer" | "candidate" | "bye" | "redial")
                         || payload["connId"].as_str().is_none()
                     {
@@ -118,5 +121,15 @@ mod tests {
         ]}));
         assert_eq!(result.as_array().unwrap().len(), 2);
         assert_eq!(result[1]["type"], "candidate");
+    }
+
+    #[test]
+    fn keep_screen_sound_lane() {
+        let result = protocol("order", json!({"peerId":"p_self", "signals":[
+            {"fromPeerId":"p_other","type":"answer","payload":{"connId":"sa_1","lane":"sa"}},
+            {"fromPeerId":"p_other","type":"candidate","payload":{"connId":"t","lane":"test"}}
+        ]}));
+        assert_eq!(result.as_array().unwrap().len(), 1);
+        assert_eq!(result[0]["payload"]["lane"], "sa");
     }
 }

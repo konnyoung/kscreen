@@ -1,16 +1,20 @@
 package br.com.kennyy.kscreen.nativeclient
 
 import android.content.Context
-import android.content.Intent
-import android.media.projection.MediaProjection
-import android.view.WindowManager
+import android.util.Log
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withTimeoutOrNull
 import livekit.org.webrtc.AudioSource
 import livekit.org.webrtc.AudioTrack
 import livekit.org.webrtc.Camera2Enumerator
+import livekit.org.webrtc.CameraVideoCapturer
 import livekit.org.webrtc.DataChannel
 import livekit.org.webrtc.EglBase
 import livekit.org.webrtc.IceCandidate
@@ -20,11 +24,12 @@ import livekit.org.webrtc.MediaStream
 import livekit.org.webrtc.MediaStreamTrack
 import livekit.org.webrtc.PeerConnection
 import livekit.org.webrtc.PeerConnectionFactory
+import livekit.org.webrtc.RTCStats
 import livekit.org.webrtc.RtpCapabilities
 import livekit.org.webrtc.RtpParameters
 import livekit.org.webrtc.RtpReceiver
+import livekit.org.webrtc.RtpSender
 import livekit.org.webrtc.RtpTransceiver
-import livekit.org.webrtc.ScreenCapturerAndroid
 import livekit.org.webrtc.SdpObserver
 import livekit.org.webrtc.SessionDescription
 import livekit.org.webrtc.SurfaceTextureHelper
@@ -38,7 +43,6 @@ import java.nio.ByteBuffer
 import java.util.UUID
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
-import kotlin.math.roundToInt
 
 internal data class Quality(val resolution: Int = 1080, val fps: Int = 60, val audio: Int = 510)
 
@@ -50,18 +54,20 @@ internal class RtcMesh(
     private val name: () -> String,
     private val send: (String, String, JSONObject) -> Unit,
     private val changed: () -> Unit,
-    private val onScreenEnded: () -> Unit,
-    /** Adds or removes the screen-capture type of the call service (CallService). */
-    private val projection: suspend (Boolean) -> Unit
+    sharedEgl: EglBase.Context,
 ) {
-    val egl = EglBase.create()
+    val egl = EglBase.create(sharedEgl)
     private val factory: PeerConnectionFactory
     private val peers = mutableMapOf<String, Link>()
     private val pendingIce = mutableMapOf<Pair<String, String>, MutableList<IceCandidate>>()
     private var micSource: AudioSource? = null
     private var micTrack: AudioTrack? = null
-    private var screen: Capture? = null
+    private var screen: ScreenShare? = null
+    private var screenQualityJob: Job? = null
     private var camera: Capture? = null
+    private var cameraSwitching = false
+    var cameraIsFront = false
+        private set
     private var watched = emptySet<String>()
     private var quality = Quality()
     private var closed = false
@@ -84,7 +90,6 @@ internal class RtcMesh(
     private val audio = mediaAudioModule(context)
 
     init {
-        PeerConnectionFactory.initialize(PeerConnectionFactory.InitializationOptions.builder(context).createInitializationOptions())
         factory = PeerConnectionFactory.builder()
             .setAudioDeviceModule(audio)
             .setVideoEncoderFactory(KScreenCodecs.encoders(egl.eglBaseContext))
@@ -102,7 +107,9 @@ internal class RtcMesh(
         config.iceServers = config.iceServers.take(1) + servers
     }
 
-    fun localScreen(): VideoTrack? = screen?.track
+    fun localScreen(): VideoTrack? = screen?.capture?.track
+    /** Who watches our screen and takes its sound on its own link (caps screenAudio). */
+    fun screenAudioViewers(): Set<String> = peers.values.filter { it.watching && it.screenAudio }.map { it.id }.toSet()
     fun localCamera(): VideoTrack? = camera?.track
     fun remoteVideo(id: String, camera: Boolean = false): VideoTrack? =
         peers[id]?.transceivers?.filter { it.mediaType == MediaStreamTrack.MediaType.MEDIA_TYPE_VIDEO }
@@ -148,6 +155,8 @@ internal class RtcMesh(
     suspend fun signal(message: JSONObject) {
         val from = message.text("fromPeerId")
         val payload = message.optJSONObject("payload") ?: return
+        // Secondary connections (lane) never touch the main one (docs/webrtc-regras.md).
+        if (payload.has("lane")) return
         val conn = payload.text("connId")
         when (message.text("type")) {
             "offer" -> {
@@ -282,6 +291,7 @@ internal class RtcMesh(
                         "ping" -> msg.optDouble("timestamp").takeIf(Double::isFinite)?.let {
                             message(link, json("type" to "pong", "timestamp" to it))
                         }
+                        "caps" -> link.screenAudio = msg.optInt("screenAudio") >= 1
                         "watching" -> {
                             val ids = msg.optJSONArray("ids") ?: return@launch
                             link.watching = (0 until ids.length()).any { ids.optString(it) == myId }
@@ -312,7 +322,7 @@ internal class RtcMesh(
         val videos = streams.filter { it.mediaType == MediaStreamTrack.MediaType.MEDIA_TYPE_VIDEO }
         val audios = streams.filter { it.mediaType == MediaStreamTrack.MediaType.MEDIA_TYPE_AUDIO }
         videos.getOrNull(0)?.sender?.let { sender ->
-            val track = screen?.track?.takeIf { peer.watching }
+            val track = screen?.capture?.track?.takeIf { peer.watching }
             sender.setTrack(track, false)
             if (track != null) encoding(sender)
         }
@@ -325,8 +335,8 @@ internal class RtcMesh(
     // The site's streamBitrate: ~0.12 bit per pixel per frame, 3 to 30 Mbps. Without a ceiling
     // WebRTC kept a phone screen near 2.5 Mbps. Frame rate first (the site's 'motion'): a
     // screencast source would rather drop frames to keep the resolution, which read as stutter.
-    private fun encoding(sender: livekit.org.webrtc.RtpSender) {
-        val (width, height) = screenSize()
+    private fun encoding(sender: RtpSender) {
+        val (width, height) = screen?.projection?.format ?: return
         val fps = quality.fps
         val bitrate = (width.toLong() * height * maxOf(fps, 40) * 0.12).toLong().coerceIn(3_000_000, 30_000_000).toInt()
         runCatching {
@@ -362,51 +372,82 @@ internal class RtcMesh(
         peers.values.forEach { attach(it); announce(it) }
     }
 
-    suspend fun startScreen(consent: Intent) {
-        stopScreen()
-        projection(true)
-        try {
-            val capturer = ScreenCapturerAndroid(consent, object : MediaProjection.Callback() {
-                override fun onStop() { scope.launch { onScreenEnded() } }
-            })
-            val (width, height) = screenSize()
-            screen = capture(capturer, width, height, quality.fps)
-            peers.values.forEach { attach(it); announce(it) }
-        } catch (error: Exception) {
-            projection(false)
-            throw error
+    fun publishScreen(sharedCapture: NativeScreenCapture) {
+        if (screen != null) return
+        sharedCapture.resize(quality)
+        val (width, height) = sharedCapture.format
+        val share = ScreenShare(capture(sharedCapture.videoCapturer(), width, height, quality.fps),
+            sharedCapture, MeshScreenResolution(quality.resolution, minOf(width, height)))
+        screen = share
+        screenQualityJob = scope.launch { adaptScreenResolution(share) }
+        peers.values.forEach { attach(it); announce(it) }
+        changed()
+    }
+
+    private suspend fun adaptScreenResolution(share: ScreenShare) {
+        while (screen === share) {
+            delay(2_000)
+            val controller = share.resolution
+            val viewers = peers.values.filter { it.watching && it.pc.connectionState() == PeerConnection.PeerConnectionState.CONNECTED }
+            val reports = coroutineScope { viewers.map { peer -> async { peer to screenPressure(peer) } }.awaitAll() }
+            if (screen !== share || share.resolution !== controller) continue
+            val signals = reports.filter { (peer, _) -> peers[peer.id] === peer && peer.watching }.map { it.second }
+            val next = controller.observe(signals) { resolution ->
+                runCatching { share.projection.resize(quality.copy(resolution = resolution)) }
+                    .onFailure { Log.w("MeshScreenResolution", "Falha ao ajustar a resolução", it) }
+                    .isSuccess
+            }
+            if (next != null) {
+                peers.values.forEach(::attach)
+                Log.i("MeshScreenResolution", "Resolução adaptativa: ${share.projection.format}")
+            }
         }
+    }
+
+    private suspend fun screenPressure(peer: Link): MeshScreenResolution.Signal {
+        val sender = peer.transceivers.firstOrNull { it.mediaType == MediaStreamTrack.MediaType.MEDIA_TYPE_VIDEO }?.sender
+            ?: return MeshScreenResolution.Signal.UNKNOWN
+        val report = withTimeoutOrNull(1_000) {
+            suspendCancellableCoroutine<Map<String, RTCStats>> { continuation ->
+                try {
+                    peer.pc.getStats(sender) { continuation.resume(it.statsMap) }
+                } catch (_: IllegalStateException) {
+                    continuation.resume(emptyMap())
+                }
+            }
+        } ?: return MeshScreenResolution.Signal.UNKNOWN
+        val outbound = report.values.filter { it.type == "outbound-rtp" }.maxByOrNull { (it.members["bytesSent"] as? Number)?.toLong() ?: 0 }
+            ?: return MeshScreenResolution.Signal.UNKNOWN
+        val frames = (outbound.members["framesEncoded"] as? Number)?.toLong() ?: return MeshScreenResolution.Signal.UNKNOWN
+        val previous = peer.screenFrames
+        peer.screenFrames = outbound.id to frames
+        if (previous == null || previous.first != outbound.id || frames <= previous.second) return MeshScreenResolution.Signal.UNKNOWN
+        val remote = report[outbound.members["remoteId"] as? String]
+        val transport = report[outbound.members["transportId"] as? String]
+        val pair = report[transport?.members?.get("selectedCandidatePairId") as? String]
+        val rtt = (remote?.members?.get("roundTripTime") as? Number) ?: (pair?.members?.get("currentRoundTripTime") as? Number)
+        return MeshScreenResolution.signal(outbound.members["qualityLimitationReason"] as? String, rtt?.toDouble())
     }
 
     fun stopScreen() {
         val old = screen ?: return
         screen = null
+        screenQualityJob?.cancel()
+        screenQualityJob = null
         peers.values.forEach { attach(it); announce(it) }
-        old.close()
-        scope.launch { runCatching { projection(false) } }
+        old.capture.close()
     }
 
     fun quality(value: Quality) {
+        val previous = quality
         quality = value
-        val (width, height) = screenSize()
-        screen?.capturer?.changeCaptureFormat(width, height, value.fps)
-        if (screen != null) peers.values.forEach(::attach)
-    }
-
-    private fun screenSize(): Pair<Int, Int> {
-        val manager = context.getSystemService(WindowManager::class.java)
-        val (width, height) = if (android.os.Build.VERSION.SDK_INT >= 30) {
-            val bounds = manager.maximumWindowMetrics.bounds
-            bounds.width() to bounds.height()
-        } else {
-            val metrics = android.util.DisplayMetrics()
-            @Suppress("DEPRECATION")
-            manager.defaultDisplay.getRealMetrics(metrics)
-            metrics.widthPixels to metrics.heightPixels
+        val share = screen ?: return
+        if (value.resolution != previous.resolution) {
+            share.projection.resize(value)
+            val (width, height) = share.projection.format
+            share.resolution = MeshScreenResolution(value.resolution, minOf(width, height))
         }
-        val short = minOf(width, height).coerceAtLeast(2)
-        val scale = if (quality.resolution == 0) 1f else (quality.resolution.toFloat() / short).coerceAtMost(1f)
-        return ((width * scale).roundToInt() and -2) to ((height * scale).roundToInt() and -2)
+        peers.values.forEach(::attach)
     }
 
     fun camera(on: Boolean) {
@@ -416,13 +457,44 @@ internal class RtcMesh(
             val device = cameras.deviceNames.firstOrNull(cameras::isFrontFacing) ?: cameras.deviceNames.firstOrNull()
             val capturer = device?.let { cameras.createCapturer(it, null) } ?: error("Câmera indisponível.")
             camera = capture(capturer, 640, 480, 30)
+            cameraIsFront = cameras.isFrontFacing(device)
         } else {
             val old = camera
             camera = null
+            cameraSwitching = false
             peers.values.forEach(::attach)
             old?.close()
         }
         peers.values.forEach { attach(it); announce(it) }
+    }
+
+    fun switchCamera(onError: () -> Unit) {
+        val capture = camera ?: return
+        val capturer = capture.capturer as? CameraVideoCapturer ?: return
+        if (cameraSwitching) return
+        val cameras = Camera2Enumerator(context)
+        val target = cameras.deviceNames.firstOrNull {
+            if (cameraIsFront) cameras.isBackFacing(it) else cameras.isFrontFacing(it)
+        } ?: return
+        cameraSwitching = true
+        capturer.switchCamera(object : CameraVideoCapturer.CameraSwitchHandler {
+            override fun onCameraSwitchDone(isFrontCamera: Boolean) {
+                scope.launch {
+                    if (camera !== capture) return@launch
+                    cameraSwitching = false
+                    cameraIsFront = isFrontCamera
+                    changed()
+                }
+            }
+
+            override fun onCameraSwitchError(errorDescription: String?) {
+                scope.launch {
+                    if (camera !== capture) return@launch
+                    cameraSwitching = false
+                    onError()
+                }
+            }
+        }, target)
     }
 
     private fun capture(capturer: VideoCapturer, width: Int, height: Int, fps: Int): Capture {
@@ -472,7 +544,11 @@ internal class RtcMesh(
 
     private data class Link(val id: String, val connectionId: String, val pc: PeerConnection,
         val control: DataChannel, val file: DataChannel, var watching: Boolean = false,
-        var transceivers: List<RtpTransceiver> = emptyList())
+        var transceivers: List<RtpTransceiver> = emptyList(), var screenAudio: Boolean = false,
+        var screenFrames: Pair<String, Long>? = null)
+
+    private data class ScreenShare(val capture: Capture, val projection: NativeScreenCapture,
+        var resolution: MeshScreenResolution)
 
     private data class Capture(val capturer: VideoCapturer, val source: VideoSource,
         val helper: SurfaceTextureHelper, val track: VideoTrack) {
@@ -488,7 +564,7 @@ internal class RtcMesh(
 
 internal fun randomId(length: Int) = UUID.randomUUID().toString().replace("-", "").take(length)
 
-private abstract class ConnectionObserver : PeerConnection.Observer {
+internal abstract class ConnectionObserver : PeerConnection.Observer {
     override fun onSignalingChange(state: PeerConnection.SignalingState) = Unit
     override fun onIceConnectionChange(state: PeerConnection.IceConnectionState) = Unit
     override fun onIceConnectionReceivingChange(receiving: Boolean) = Unit
@@ -501,7 +577,7 @@ private abstract class ConnectionObserver : PeerConnection.Observer {
     override fun onAddTrack(receiver: RtpReceiver, streams: Array<out MediaStream>) = Unit
 }
 
-private suspend fun PeerConnection.description(offer: Boolean): SessionDescription = suspendCancellableCoroutine { continuation ->
+internal suspend fun PeerConnection.description(offer: Boolean): SessionDescription = suspendCancellableCoroutine { continuation ->
     val observer = object : SdpObserver {
         override fun onCreateSuccess(sdp: SessionDescription) { continuation.resume(sdp) }
         override fun onCreateFailure(error: String) { continuation.resumeWithException(IllegalStateException(error)) }
@@ -511,7 +587,7 @@ private suspend fun PeerConnection.description(offer: Boolean): SessionDescripti
     if (offer) createOffer(observer, MediaConstraints()) else createAnswer(observer, MediaConstraints())
 }
 
-private suspend fun PeerConnection.setDescription(sdp: SessionDescription, local: Boolean): Unit =
+internal suspend fun PeerConnection.setDescription(sdp: SessionDescription, local: Boolean): Unit =
     suspendCancellableCoroutine { continuation ->
         val observer = object : SdpObserver {
             override fun onCreateSuccess(sdp: SessionDescription) = Unit

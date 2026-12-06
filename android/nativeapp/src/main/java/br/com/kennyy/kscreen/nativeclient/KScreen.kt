@@ -87,6 +87,9 @@ import coil.ImageLoader
 import coil.compose.SubcomposeAsyncImage
 import coil.decode.ImageDecoderDecoder
 import io.livekit.android.renderer.TextureViewRenderer
+import io.livekit.android.room.track.CameraPosition
+import io.livekit.android.room.track.LocalVideoTrack
+import io.livekit.android.util.flow
 import livekit.org.webrtc.RendererCommon
 import android.app.Activity
 import android.content.Context
@@ -112,6 +115,7 @@ import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.input.pointer.positionChanged
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.platform.LocalDensity
@@ -168,8 +172,6 @@ private val Brand = FontFamily(Font(R.font.k2d_bold, FontWeight.Bold))
 private val DefaultAvatar = R.drawable.avatar_1
 private val Avatars = intArrayOf(R.drawable.avatar_1, R.drawable.avatar_2, R.drawable.avatar_3, R.drawable.avatar_4,
     R.drawable.avatar_5, R.drawable.avatar_6, R.drawable.avatar_7, R.drawable.avatar_8)
-// Dominant colors of the bundled avatars, sampled by the web client.
-private val AvatarTileColors = listOf(0xff913032, 0xff91303d, 0xff91304b, 0xff913330, 0xff913045, 0xff91303c, 0xff913049, 0xff913130).map { Color(it) }
 private val profileColors = listOf("#F53F5F", "#5865F2", "#23A55A", "#F0B232", "#00A8FC", "#D58AFF")
 private val LocalFormField = staticCompositionLocalOf { false }
 private val LocalGifLoader = staticCompositionLocalOf<ImageLoader> { error("Imagem indisponível.") }
@@ -203,7 +205,7 @@ internal fun KScreen(
     ) {
         CompositionLocalProvider(LocalGifLoader provides imageLoader) {
             val backdrop by animateColorAsState(if (room == null) HomeBackground else Background, tween(300), label = "backdrop")
-            // A fullscreen card also covers the notch (cutout) area: only its own top bar stays clear of it.
+            // Fullscreen black can extend behind the cutout. The video and controls handle their own safe area.
             Box(Modifier.fillMaxSize().background(backdrop)
                 .then(if (cardFullscreen) Modifier else Modifier.safeDrawingPadding().imePadding())) {
 
@@ -252,6 +254,19 @@ internal fun KScreen(
                     model.editProfile(name, color)
                 }
                 model.passwordRoom?.let { PasswordDialog(it, model::dismissPassword) { password -> model.join(it, password) } }
+                if (room == null && !model.busy && panel == null && !guest && !create && !profile && model.passwordRoom == null) {
+                    model.releaseUpdate?.let { release ->
+                        Sheet(tr("Atualização disponível", "Update available"), model::dismissReleaseUpdate,
+                            tr("Ver no GitHub", "View on GitHub"), {
+                                model.dismissReleaseUpdate()
+                                open(Uri.parse(release.url))
+                            }, maxCardWidth = 440, cancelLabel = tr("Agora não", "Not now")) {
+                            Label(tr("A versão ${release.version} está disponível. Manter o aplicativo atualizado pode resolver bugs e melhorar a estabilidade :D",
+                                "Version ${release.version} is available. Keeping the app up to date can fix bugs and improve stability :D"),
+                                color = Muted, maxLines = Int.MAX_VALUE)
+                        }
+                    }
+                }
                 if (leave) Sheet(tr("Sair da chamada?", "Leave the call?"), { leave = false },
                     tr("Sair", "Leave"), { leave = false; model.leave() }, maxCardWidth = 440) {
                     Label(tr("Você será desconectado e voltará para a tela inicial.", "You’ll disconnect and return to the home screen."), color = Muted)
@@ -491,12 +506,13 @@ private fun RoomScreen(
     var spotlight by remember(room) { mutableStateOf(false) }
     var focusKey by remember(room) { mutableStateOf<String?>(null) }
     var pinned by remember(room) { mutableStateOf(false) }
-    var fullscreen by remember(room) { mutableStateOf(false) }
     val clipboard = LocalClipboardManager.current
     val self = user.copy(id = "local", screen = model.sharing, camera = model.camera, muted = !model.microphone)
     val people = listOf(self) + model.roster
     val screens = people.filter { it.screen }
-    val tiles = screens.map { StageTile(it, true) } + people.map { StageTile(it, false) }
+    val cardColors = people.associate { person -> key(person.id) { person.id to participantCardColor(person) } }
+    val tiles = screens.map { StageTile(it, true, cardColors.getValue(it.id)) } +
+        people.map { StageTile(it, false, cardColors.getValue(it.id)) }
     // Only a stream you watch (or your own) takes the focus by itself (renderStage on the web).
     val streamer = tiles.firstOrNull { it.screen && it.person.id != "local" && it.person.id in model.watched }
         ?: tiles.firstOrNull { it.screen && it.person.id == "local" }
@@ -526,8 +542,7 @@ private fun RoomScreen(
     var expanded by remember(room) { mutableStateOf<String?>(null) }
     val aspects = remember(room) { mutableStateMapOf<String, Float>() }
     SideEffect { if (expanded != null && tiles.none { it.key == expanded }) expanded = null }
-    fun goFullscreen() { if (spotlight) expanded = focus.key else fullscreen = true }
-    val immersive = expanded != null || fullscreen
+    val immersive = expanded != null
     val activity = LocalContext.current.findActivity()
     val view = LocalView.current
     DisposableEffect(immersive) {
@@ -568,12 +583,8 @@ private fun RoomScreen(
     chatState.targetState = showChat
     // On a phone the chat covers the call: the call leaves only once the chat finished sliding in.
     val chatCovers = chatState.currentState && chatState.isIdle
-    BackHandler(showChat || expanded != null || fullscreen) {
-        when {
-            showChat -> showChat = false
-            expanded != null -> expanded = null
-            else -> fullscreen = false
-        }
+    BackHandler(showChat || immersive) {
+        if (showChat) showChat = false else expanded = null
     }
 
     BoxWithConstraints(Modifier.fillMaxSize().background(Background)) {
@@ -584,8 +595,7 @@ private fun RoomScreen(
         val portraitStrip = !landscape && maxWidth <= 900.dp
         val smallRoom = maxWidth <= 600.dp
         val callWidth = maxWidth - (if (!compactChat && showChat) chatWidth else 0.dp)
-        // Settings / fullscreen sit in the bottom corners only when they clear the dock
-        // (dock 314 dp, 338 dp with the stream menu arrow, plus 64 dp per corner button).
+        // Leave room for settings to clear the centered dock.
         val bottomCorners = callWidth >= (if (model.sharing) 466.dp else 442.dp)
         val chatPadding by animateDpAsState(if (showChat && !compactChat) chatWidth else 0.dp, tween(300, easing = WebEase), label = "chat")
         if (!compactChat || !chatCovers) Box(Modifier.fillMaxSize().padding(end = chatPadding)) {
@@ -635,9 +645,12 @@ private fun RoomScreen(
                                 spotlight = !spotlight
                                 if (!spotlight) pinned = false
                             }, tint = TopbarIcon, size = 36)
+                        if (model.camera && model.canSwitchCamera) {
+                            IconAction(Icons.Outlined.Cameraswitch, tr("Alternar câmera", "Switch camera"), model::switchCamera,
+                                tint = TopbarIcon, size = 36)
+                        }
                         if (!bottomCorners) {
                             IconAction(R.drawable.original_settings, tr("Configurações", "Settings"), { settings("list") }, tint = TopbarIcon, size = 36, glyph = 20)
-                            IconAction(R.drawable.web_fullscreen, tr("Tela cheia", "Fullscreen"), ::goFullscreen, tint = TopbarIcon, size = 36, glyph = 20)
                         }
                         // The panel has its own close button, so the toggle hides while the chat is open (web).
                         if (!showChat) IconAction(R.drawable.web_chat, tr("Chat da sala", "Room chat"), { showChat = true },
@@ -701,11 +714,6 @@ private fun RoomScreen(
                 IconAction(R.drawable.original_settings, tr("Configurações", "Settings"), { settings("list") },
                     Modifier.align(Alignment.BottomStart).padding(bottom = 17.dp, start = 20.dp), tint = Muted, size = 36, glyph = 20)
             }
-            if (expanded == null && (bottomCorners || fullscreen)) {
-                IconAction(if (fullscreen) R.drawable.web_fullscreen_exit else R.drawable.web_fullscreen,
-                    tr("Tela cheia", "Fullscreen"), { if (fullscreen) fullscreen = false else goFullscreen() },
-                    Modifier.align(Alignment.BottomEnd).padding(bottom = 17.dp, end = 20.dp), tint = Muted, size = 36, glyph = 20)
-            }
         }
         // Web: the chat panel slides in from the right.
         AnimatedVisibility(chatState, if (compactChat) Modifier.fillMaxSize() else Modifier.align(Alignment.CenterEnd).width(chatWidth).fillMaxHeight(),
@@ -726,7 +734,7 @@ private data class Screen(val kind: String, val room: String? = null, val user: 
 private val WebEase = CubicBezierEasing(0.16f, 1f, 0.3f, 1f)
 
 /** One card of the call: someone's screen or the person (avatar or camera). */
-private data class StageTile(val person: Person, val screen: Boolean) {
+private data class StageTile(val person: Person, val screen: Boolean, val background: Color) {
     val key get() = person.id + if (screen) ":screen" else ":person"
 }
 
@@ -738,7 +746,19 @@ private enum class Role { Grid, Stage, Strip }
  * [shield] is the band over the stage that hides strip cards scrolled under it (portrait phone).
  */
 private class StagePlan(val rects: Map<String, Rect>, val roles: Map<String, Role>, val vertical: Boolean,
-    val extent: Float, val viewport: Float, val shield: Float)
+    val extent: Float, val viewport: Float, val shield: Float) {
+    fun isVisible(key: String, bounds: Rect, scroll: Float): Boolean {
+        val rect = rects[key] ?: return false
+        val role = roles[key]
+        val offset = when {
+            role == Role.Stage -> Offset.Zero
+            vertical -> Offset(0f, -scroll)
+            else -> Offset(-scroll, 0f)
+        }
+        val clip = if (role == Role.Strip) bounds.copy(top = shield) else bounds
+        return rect.width > 0f && rect.height > 0f && clip.height > 0f && rect.translate(offset).overlaps(clip)
+    }
+}
 
 /** The largest rect of [aspect] centered in [region]. */
 private fun fit(region: Rect, aspect: Float): Rect {
@@ -872,6 +892,28 @@ private fun CallStage(model: RoomModel, tiles: List<StageTile>, focus: StageTile
         val maxScroll = (plan.extent - plan.viewport).coerceAtLeast(0f)
         val limit by rememberUpdatedState(maxScroll)
         val scroll = remember(focus == null, plan.vertical) { mutableFloatStateOf(0f) }
+        val playbackPlan by rememberUpdatedState(plan)
+        val playbackBounds by rememberUpdatedState(Rect(0f, 0f, width, height))
+        val remoteScreens by rememberUpdatedState(tiles.filter { it.screen && it.person.id != "local" })
+        val focusedCard by rememberUpdatedState(focus?.key)
+        val expandedCard by rememberUpdatedState(expanded)
+        LaunchedEffect(model, scroll) {
+            snapshotFlow {
+                val fullscreenCard = expandedCard
+                val visibleCards = remoteScreens.filter { tile ->
+                    if (fullscreenCard != null) tile.key == fullscreenCard
+                    else playbackPlan.isVisible(tile.key, playbackBounds, scroll.floatValue.coerceIn(0f, limit))
+                }
+                val visible = visibleCards.mapTo(mutableSetOf()) { it.person.id }
+                val priority = fullscreenCard ?: focusedCard
+                val focused = if (priority != null) visibleCards.firstOrNull { it.key == priority }?.person?.id
+                    else visible.filter { it in model.watched }.singleOrNull()
+                visible to focused
+            }.collect { (visible, focused) -> model.setPlaybackViewport(visible, focused) }
+        }
+        DisposableEffect(model) {
+            onDispose { model.setPlaybackViewport(emptySet(), null) }
+        }
         val scrolling = rememberScrollableState { delta ->
             val before = scroll.floatValue.coerceIn(0f, limit)
             val after = (before - delta).coerceIn(0f, limit)
@@ -923,7 +965,11 @@ private fun StageCard(model: RoomModel, tile: StageTile, target: Rect, role: Rol
     var touched by remember { mutableIntStateOf(0) }
     LaunchedEffect(full) {
         overlay = true
-        if (!full && (zoom != 1f || pan != Offset.Zero || drop != 0f)) {
+        if (full) {
+            zoom = 1f
+            pan = Offset.Zero
+            drop = 0f
+        } else if (zoom != 1f || pan != Offset.Zero || drop != 0f) {
             val fromZoom = zoom
             val fromPan = pan
             val fromDrop = drop
@@ -1019,6 +1065,16 @@ private fun StageCard(model: RoomModel, tile: StageTile, target: Rect, role: Rol
             if (tile.screen && person.id != "local" && watching) model.video(person.id)
             else if (!tile.screen && person.camera) model.video(person.id, true) else null
         }
+        val selfCamera = !tile.screen && person.id == "local" && person.camera
+        val cameraTrack = if (selfCamera) feed?.key as? LocalVideoTrack else null
+        val mirror = when {
+            cameraTrack != null -> {
+                val options by remember(cameraTrack) { cameraTrack::options.flow }.collectAsState(cameraTrack.options)
+                options.position == CameraPosition.FRONT
+            }
+            selfCamera -> model.meshCameraIsFront
+            else -> false
+        }
         Box(Modifier.fillMaxSize().graphicsLayer {
             val pull = 1f - .25f * (drop / size.height.coerceAtLeast(1f)).coerceIn(0f, 1f)
             scaleX = zoom * pull; scaleY = zoom * pull
@@ -1027,11 +1083,11 @@ private fun StageCard(model: RoomModel, tile: StageTile, target: Rect, role: Rol
         }) {
             when {
                 // Like Discord: no preview of your own screen (it would mirror itself), a notice instead.
-                tile.screen && person.id == "local" -> SharingPlaceholder(corner, full, role == Role.Strip, model::stopScreen)
+                tile.screen && person.id == "local" -> SharingPlaceholder(corner, full, role == Role.Strip, tile.background, model::stopScreen)
                 tile.screen -> VideoCard(person, feed, role == Role.Stage || full, Modifier.fillMaxSize(), watching,
-                    aspectChanged = { aspects[tile.key] = it }, strip = role == Role.Strip, corner = corner, full = full) { tap(tile) }
-                else -> Participant(person, Modifier.fillMaxSize(), role == Role.Strip, feed, corner = corner, full = full,
-                    aspectChanged = { aspects[tile.key] = it })
+                    tile.background, aspectChanged = { aspects[tile.key] = it }, strip = role == Role.Strip, corner = corner, full = full) { tap(tile) }
+                else -> Participant(person, Modifier.fillMaxSize(), role == Role.Strip, feed, tile.background, corner = corner, full = full,
+                    aspectChanged = { aspects[tile.key] = it }, mirror = mirror)
             }
         }
         if (full) AnimatedVisibility(overlay && drop == 0f, Modifier.align(Alignment.TopStart).fillMaxWidth(),
@@ -1043,11 +1099,13 @@ private fun StageCard(model: RoomModel, tile: StageTile, target: Rect, role: Rol
                 else -> person.name
             }
             Row(Modifier.background(Brush.verticalGradient(listOf(Color.Black.copy(alpha = .65f), Color.Transparent)))
-                .windowInsetsPadding(WindowInsets.safeDrawing).padding(start = 6.dp, end = 16.dp, top = 6.dp, bottom = 24.dp),
+                .windowInsetsPadding(WindowInsets.safeDrawing).padding(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 24.dp),
                 verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                IconAction(R.drawable.web_fullscreen_exit, tr("Sair da tela cheia", "Exit fullscreen"), { expand(null) },
-                    tint = Color.White, size = 44, glyph = 22)
                 Label(title, Modifier.weight(1f, fill = false), Color.White, 16, FontWeight.SemiBold, maxLines = 1)
+                if (selfCamera && model.canSwitchCamera) {
+                    IconAction(Icons.Outlined.Cameraswitch, tr("Alternar câmera", "Switch camera"), model::switchCamera,
+                        tint = Color.White, size = 44)
+                }
                 if (tile.screen) Text(tr("AO VIVO", "LIVE"), color = Color.White, fontFamily = Inter,
                     fontWeight = FontWeight.Bold, fontSize = 11.sp, lineHeight = 11.sp, letterSpacing = 0.22.sp,
                     modifier = Modifier.clip(RoundedCornerShape(4.dp)).background(Accent).padding(horizontal = 6.dp, vertical = 4.dp))
@@ -1061,11 +1119,11 @@ private fun StageCard(model: RoomModel, tile: StageTile, target: Rect, role: Rol
  * inside itself, so the card says it is being shared and offers to stop. Small cards get a compact version.
  */
 @Composable
-private fun SharingPlaceholder(corner: androidx.compose.ui.unit.Dp, full: Boolean, strip: Boolean, stop: () -> Unit) {
+private fun SharingPlaceholder(corner: androidx.compose.ui.unit.Dp, full: Boolean, strip: Boolean, tileColor: Color, stop: () -> Unit) {
     val phone = LocalConfiguration.current.screenWidthDp <= 600
     val shape = RoundedCornerShape(corner)
     BoxWithConstraints(Modifier.fillMaxSize().clip(shape)
-        .background(Brush.verticalGradient(listOf(Color(0xff1a1b20), Color(0xff111215))))
+        .background(Brush.verticalGradient(listOf(tileColor, lerp(tileColor, Color.Black, .35f))))
         .then(if (full) Modifier else Modifier.border(1.dp, Accent.copy(alpha = .35f), shape))) {
         val compact = maxHeight < 190.dp || maxWidth < 240.dp
         val tall = maxHeight
@@ -1115,14 +1173,12 @@ private tailrec fun Context.findActivity(): Activity? = when (this) {
 
 /** Card of someone in the call (avatar or camera). [strip] is the smaller card under a focused screen. */
 @Composable
-private fun Participant(person: Person, modifier: Modifier, strip: Boolean, feed: VideoFeed?, action: (() -> Unit)? = null,
-    corner: androidx.compose.ui.unit.Dp = 12.dp, full: Boolean = false, aspectChanged: ((Float) -> Unit)? = null) {
-    val avatarNumber = person.avatar.substringAfterLast('/').substringBefore('.').toIntOrNull()
-    val tileColor = AvatarTileColors.getOrNull((avatarNumber ?: 0) - 1) ?: Card
+private fun Participant(person: Person, modifier: Modifier, strip: Boolean, feed: VideoFeed?, tileColor: Color, action: (() -> Unit)? = null,
+    corner: androidx.compose.ui.unit.Dp = 12.dp, full: Boolean = false, aspectChanged: ((Float) -> Unit)? = null, mirror: Boolean = false) {
     val phone = LocalConfiguration.current.screenWidthDp <= 600
-    BoxWithConstraints(modifier.clip(RoundedCornerShape(corner)).background(if (feed != null) Color.Black else tileColor)
+    BoxWithConstraints(modifier.clip(RoundedCornerShape(corner)).background(if (full && feed != null) Color.Black else tileColor)
         .then(if (action == null) Modifier else Modifier.clickable(onClick = action))) {
-        if (feed != null) NativeVideo(feed, Modifier.fillMaxSize(), mirror = person.id == "local", aspectChanged = aspectChanged)
+        if (feed != null) NativeVideo(feed, Modifier.fillMaxSize(), mirror = mirror, aspectChanged = aspectChanged, fitFullscreen = full)
         else Avatar(person, if (strip) (if (phone) 36 else 60) else (maxWidth.value * .24f).toInt().coerceIn(40, 96),
             Modifier.align(Alignment.Center), outline = null)
         val name = if (person.id == "local") person.name + tr(" (Você)", " (You)") else person.name
@@ -1144,19 +1200,19 @@ private fun Nametag(name: String, color: Color, muted: Boolean, strip: Boolean, 
 }
 
 @Composable
-private fun VideoCard(person: Person, feed: VideoFeed?, focused: Boolean, modifier: Modifier, watching: Boolean,
+private fun VideoCard(person: Person, feed: VideoFeed?, focused: Boolean, modifier: Modifier, watching: Boolean, tileColor: Color,
     aspectChanged: ((Float) -> Unit)? = null, strip: Boolean = false, corner: androidx.compose.ui.unit.Dp = 12.dp,
     full: Boolean = false, watch: () -> Unit) {
     val title = if (person.id == "local") tr("Sua tela", "Your screen") else tr("Tela de ${person.name}", "${person.name}’s screen")
     val phone = LocalConfiguration.current.screenWidthDp <= 600
     val shape = RoundedCornerShape(corner)
-    Box(modifier.clip(shape).background(Color.Black).then(when {
+    Box(modifier.clip(shape).background(if (full) Color.Black else tileColor).then(when {
         full -> Modifier
         focused -> Modifier.border(1.dp, Line, shape)
         strip -> Modifier
         else -> Modifier.border(1.dp, Accent.copy(alpha = .35f), shape)
     })) {
-        if (feed != null) NativeVideo(feed, Modifier.fillMaxSize(), aspectChanged = aspectChanged)
+        if (feed != null) NativeVideo(feed, Modifier.fillMaxSize(), aspectChanged = aspectChanged, fitFullscreen = full)
         else if (person.id != "local" && !watching) {
             val (height, padding, size) = when { focused -> Triple(36, 16, 14); strip -> Triple(30, 12, 12); else -> Triple(34, 14, 13) }
             Box(Modifier.align(Alignment.Center).height(height.dp).clip(RoundedCornerShape(8.dp))
@@ -1171,24 +1227,35 @@ private fun VideoCard(person: Person, feed: VideoFeed?, focused: Boolean, modifi
 }
 
 @Composable
-private fun NativeVideo(feed: VideoFeed, modifier: Modifier, mirror: Boolean = false, aspectChanged: ((Float) -> Unit)? = null) {
+private fun NativeVideo(feed: VideoFeed, modifier: Modifier, mirror: Boolean = false,
+    aspectChanged: ((Float) -> Unit)? = null, fitFullscreen: Boolean = false) {
     val reportAspect by rememberUpdatedState(aspectChanged)
     key(feed.key) {
+        var frameAspect by remember { mutableFloatStateOf(16f / 9f) }
+        val viewport = if (fitFullscreen) Modifier.windowInsetsPadding(WindowInsets.safeDrawing)
+            .layout { measurable, constraints ->
+                val width = constraints.maxWidth
+                val height = constraints.maxHeight
+                // Give EGL a render surface with the frame's aspect, even under tight AndroidView constraints.
+                val bounds = fit(Rect(0f, 0f, width.toFloat(), height.toFloat()), frameAspect)
+                val child = measurable.measure(Constraints.fixed(bounds.width.roundToInt(), bounds.height.roundToInt()))
+                layout(width, height) { child.place(bounds.left.roundToInt(), bounds.top.roundToInt()) }
+            } else Modifier
         AndroidView(factory = { context ->
             object : TextureViewRenderer(context) {
                 override fun onFrameResolutionChanged(videoWidth: Int, videoHeight: Int, rotation: Int) {
                     super.onFrameResolutionChanged(videoWidth, videoHeight, rotation)
                     if (videoWidth > 0 && videoHeight > 0) post {
-                        reportAspect?.invoke(if (rotation % 180 == 0) videoWidth.toFloat() / videoHeight else videoHeight.toFloat() / videoWidth)
+                        frameAspect = if (rotation % 180 == 0) videoWidth.toFloat() / videoHeight else videoHeight.toFloat() / videoWidth
+                        reportAspect?.invoke(frameAspect)
                     }
                 }
             }.apply {
                 feed.initialize(this)
                 setScalingType(RendererCommon.ScalingType.SCALE_ASPECT_FIT)
-                setMirror(mirror)
                 feed.add(this)
             }
-        }, modifier = modifier, onReset = null, onRelease = { view ->
+        }, modifier = modifier.then(viewport), onReset = null, update = { it.setMirror(mirror) }, onRelease = { view ->
             runCatching { feed.remove(view) }
             view.release()
         })
@@ -1800,7 +1867,8 @@ private fun FormGroup(label: String, hint: String? = null, content: @Composable 
 // Modal like the web .plm-modal: bottom sheet on phones, centered card on wider screens.
 @Composable
 private fun Sheet(title: String, close: () -> Unit, confirmLabel: String, confirm: () -> Unit,
-    enabled: Boolean = true, maxCardWidth: Int = 560, body: @Composable ColumnScope.() -> Unit) {
+    enabled: Boolean = true, maxCardWidth: Int = 560, cancelLabel: String = tr("Cancelar", "Cancel"),
+    body: @Composable ColumnScope.() -> Unit) {
     Dialog(onDismissRequest = close, properties = DialogProperties(usePlatformDefaultWidth = false)) {
         BoxWithConstraints(Modifier.fillMaxSize().safeDrawingPadding().imePadding()) {
             val small = maxWidth <= 600.dp
@@ -1824,7 +1892,7 @@ private fun Sheet(title: String, close: () -> Unit, confirmLabel: String, confir
                 Box(Modifier.fillMaxWidth().height(1.dp).background(Hairline))
                 Row(Modifier.fillMaxWidth().padding(start = inset, end = inset, top = 16.dp, bottom = 18.dp),
                     horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End)) {
-                    SheetButton(tr("Cancelar", "Cancel"), close)
+                    SheetButton(cancelLabel, close)
                     SheetButton(confirmLabel, confirm, accent = true, enabled = enabled)
                 }
             }
@@ -1948,13 +2016,8 @@ private fun Field(value: String, change: (String) -> Unit, hint: String, modifie
 
 @Composable
 private fun Avatar(person: Person, size: Int, modifier: Modifier = Modifier, background: Color = Input, outline: Color? = Line) {
-    val model = when {
-        person.avatar.startsWith("/") -> BuildConfig.SERVER + person.avatar
-        person.avatar.startsWith("https://") -> person.avatar
-        else -> null
-    }
-    val bundled = person.avatar.removePrefix("/avatars/").removeSuffix(".jpg").toIntOrNull()
-        ?.let { Avatars.getOrNull(it - 1) }
+    val model = avatarImageModel(person.avatar)
+    val bundled = bundledAvatarIndex(person.avatar)?.let(Avatars::get)
     val shape = modifier.size(size.dp).clip(CircleShape).background(background)
         .then(if (outline != null) Modifier.border(1.dp, outline, CircleShape) else Modifier)
     if (bundled != null || model == null) {

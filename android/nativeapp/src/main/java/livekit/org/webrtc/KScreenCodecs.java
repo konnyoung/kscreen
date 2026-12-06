@@ -31,13 +31,17 @@ public final class KScreenCodecs {
     private KScreenCodecs() {}
 
     public static VideoEncoderFactory encoders(EglBase.Context egl) {
+        return encoders(egl, false);
+    }
+
+    public static VideoEncoderFactory encoders(EglBase.Context egl, boolean diagnostics) {
         HardwareVideoEncoderFactory hardware = new HardwareVideoEncoderFactory(egl, true, true);
         return new DefaultVideoEncoderFactory(new VideoEncoderFactory() {
             @Override
             public VideoEncoder createEncoder(VideoCodecInfo info) {
                 VideoEncoder encoder = hardware.createEncoder(info);
                 if (encoder != null) lowLatency(encoder, true);
-                return encoder;
+                return diagnostics && encoder != null ? new KScreenEncoderDiagnostics(encoder) : encoder;
             }
 
             @Override

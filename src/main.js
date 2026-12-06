@@ -549,6 +549,7 @@ function setRoomInUrl(roomId) {
 
 function updateNavigation() {
   const isInRoom = !!engine.activeRoomId;
+  if (!isInRoom) showReleaseUpdate();
   roomChat.setRoom(isInRoom && currentUser ? engine.activeRoomId : null);
   // Desktop app: the title bar shows the room code (and a lock for rooms with a password).
   window.kscreenDesktop?.roomState?.({ room: isInRoom ? engine.activeRoomId : null, locked: isInRoom && !!engine.roomLocked });
@@ -827,6 +828,34 @@ function settleConfirm(result) {
 $('confirm-modal-ok')?.addEventListener('click', () => settleConfirm(true));
 $('confirm-modal-cancel')?.addEventListener('click', () => settleConfirm(false));
 confirmModal?.addEventListener('pointerdown', (e) => { if (e.target === confirmModal) settleConfirm(false); });
+
+const updateModal = $('update-modal');
+let releaseUpdate = null;
+function showReleaseUpdate() {
+  if (!releaseUpdate || engine.activeRoomId || !updateModal.classList.contains('hidden')) return;
+  $('update-modal-message').textContent = tr(`A versão ${releaseUpdate.version} está disponível. Manter o aplicativo atualizado pode resolver bugs e melhorar a estabilidade :D`);
+  openModal(updateModal, $('update-modal-open'));
+}
+
+function dismissReleaseUpdate() {
+  releaseUpdate = null;
+  closeModal(updateModal);
+}
+
+$('update-modal-later').addEventListener('click', dismissReleaseUpdate);
+$('update-modal-open').addEventListener('click', () => {
+  if (releaseUpdate) window.kscreenDesktop?.openExternal?.(releaseUpdate.url);
+  dismissReleaseUpdate();
+});
+updateModal.addEventListener('pointerdown', (event) => {
+  if (event.target === updateModal) dismissReleaseUpdate();
+});
+updateModal.addEventListener('keydown', (event) => {
+  if (event.key === 'Escape') {
+    event.stopPropagation();
+    dismissReleaseUpdate();
+  }
+});
 
 // Recent room settings (code, password, limit), per account and only in this browser:
 // one click in the "Nova sala" modal fills the form like last time. Pinned ones (up to 3)
@@ -1183,6 +1212,13 @@ function getParticipantList() {
   }];
 
   for (const p of engine.peers.values()) {
+    // A phone sends its screen sound on its own link (engine.screenAudioSignal): it takes the place
+    // of the main connection's screen-audio track, which stays silent.
+    const laneAudio = engine.laneScreenAudio?.(p.id) || null;
+    const mainScreenAudio = p.transceivers?.screenAudio?.receiver.track || null;
+    const audioStream = laneAudio
+      ? new MediaStream([...(p.remoteStream?.getAudioTracks() || []).filter(t => t !== mainScreenAudio && t !== p.screenAudioTrack), laneAudio])
+      : p.remoteStream;
     if (p.preview) lastPreviews.set(p.id, p.preview);
     else if (!p.isStreaming) lastPreviews.delete(p.id);
     list.push({
@@ -1195,9 +1231,9 @@ function getParticipantList() {
       isStreaming: !!p.isStreaming,
       // Screen video only; camera has its own stream and audio is played from remoteStream
       stream: p.screenStream || p.remoteStream,
-      audioStream: p.remoteStream,
+      audioStream,
       // Media-server (SFU) peers have no transceivers: their engine keeps the tracks directly.
-      screenAudioTrack: p.screenAudioTrack || p.transceivers?.screenAudio?.receiver.track || null,
+      screenAudioTrack: laneAudio || p.screenAudioTrack || mainScreenAudio,
       micTrack: p.micTrack || p.transceivers?.mic?.receiver.track || null,
       watching: engine.watching.has(p.id),
       // A new connection to them (SFU <-> P2P) has no preview yet: keep the last one meanwhile.
@@ -2792,9 +2828,10 @@ function syncAudio(participants) {
       .filter(t => t.readyState === 'live' && (p.watching || t !== p.screenAudioTrack)) || [];
     if (!tracks.length) continue;
     active.add(p.id);
-    const key = tracks.map(t => t.id).join(',');
     let pipeline = audioPipelines.get(p.id);
-    if (!pipeline || pipeline.key !== key) {
+    // A replacement connection can deliver a new track with the same "screen-audio" id.
+    if (!pipeline || pipeline.screenTrack !== p.screenAudioTrack ||
+        pipeline.tracks.length !== tracks.length || tracks.some((track, i) => track !== pipeline.tracks[i])) {
       removeAudioPipeline(p.id);
       const ctx = getAudioContext();
       if (!ctx) continue;
@@ -2814,7 +2851,7 @@ function syncAudio(participants) {
         source.connect(track === p.screenAudioTrack ? gains.stream : gains.voice);
         return { element, source };
       });
-      pipeline = { key, gains, sources };
+      pipeline = { tracks, screenTrack: p.screenAudioTrack, gains, sources };
       audioPipelines.set(p.id, pipeline);
     }
     setPipelineGains(p.id, pipeline);
@@ -5466,3 +5503,11 @@ fetchCurrentUser().then((user) => {
   updateNavigation();
   joinFromUrl();
 });
+if (window.kscreenDesktop?.info) {
+  window.kscreenDesktop.info().then(async (desktop) => {
+    if (!desktop?.version) return;
+    const { checkForRelease } = await import('./release-update.js');
+    releaseUpdate = await checkForRelease(desktop.version);
+    showReleaseUpdate();
+  }).catch(() => {});
+}

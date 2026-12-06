@@ -18,15 +18,23 @@ import io.livekit.android.events.RoomEvent
 import io.livekit.android.events.collect
 import io.livekit.android.renderer.TextureViewRenderer
 import io.livekit.android.room.Room
+import io.livekit.android.room.participant.ConnectionQuality
 import io.livekit.android.room.participant.Participant
+import io.livekit.android.room.participant.VideoTrackPublishOptions
+import io.livekit.android.room.track.CameraPosition
 import io.livekit.android.room.track.LocalVideoTrack
+import io.livekit.android.room.track.LocalVideoTrackOptions
 import io.livekit.android.room.track.RemoteTrackPublication
 import io.livekit.android.room.track.Track
+import io.livekit.android.room.track.VideoCaptureParameter
 import io.livekit.android.room.track.VideoEncoding
+import io.livekit.android.room.track.VideoQuality
 import io.livekit.android.room.track.VideoTrack
+import livekit.org.webrtc.Camera2Enumerator
 import livekit.org.webrtc.EglBase
 import livekit.org.webrtc.KScreenCodecs
-import io.livekit.android.room.track.screencapture.ScreenCaptureParams
+import livekit.org.webrtc.RTCStats
+import livekit.org.webrtc.RtpParameters
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -34,7 +42,10 @@ import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -62,6 +73,9 @@ internal data class VideoFeed(
 )
 
 internal class RoomModel(private val app: Application) : AndroidViewModel(app) {
+    private data class SfuScreenPublication(val track: LocalVideoTrack, val frameRate: SfuSendFrameRate,
+        val diagnostics: SfuSendDiagnostics?)
+
     private val api = RoomApi(app)
     private val files = FileStore(viewModelScope)
     private val sfuFilePeers = mutableSetOf<String>()
@@ -74,12 +88,25 @@ internal class RoomModel(private val app: Application) : AndroidViewModel(app) {
     private var signalsJob: Job? = null
     private var mediaJob: Job? = null
     private var mesh: RtcMesh? = null
+    private var screenCapture: NativeScreenCapture? = null
+    private val mediaLock = Mutex()
+    /** The sound of our screen share, to each viewer on its own link (P2P and SFU rooms). */
+    private var screenAudio: ScreenAudio? = null
+    /** The last poll's people, with their state. */
+    private var lastPeople = emptyList<JSONObject>()
     private var liveKit: Room? = null
+    private var sfuScreen: SfuScreenPublication? = null
+    private var playbackForeground = false
+    private var playbackVisible = emptySet<String>()
+    private var playbackFocus: String? = null
+    private var qualityTrack: VideoTrack? = null
+    private var playbackContended = false
+    private val playbackQuality = SfuPlaybackQuality()
     /** The audio module of each SFU room: LiveKit doesn't release one it was given. */
     private val sfuAudio = HashMap<Room, livekit.org.webrtc.audio.JavaAudioDeviceModule>()
-    /** One GL context for every SFU session: the codecs above render and encode on it. */
-    private val sfuEglLazy = lazy { EglBase.create() }
-    private val sfuEgl by sfuEglLazy
+    /** The screen texture and both transports' codecs share the same GL resources. */
+    private val sharedEglLazy = lazy { EglBase.create() }
+    private val sharedEgl by sharedEglLazy
     private var recorder: NativeReplay? = null
     private var mediaKey: String? = null
     private var invitedRoom: String? = null
@@ -117,6 +144,8 @@ internal class RoomModel(private val app: Application) : AndroidViewModel(app) {
         private set
     var error by mutableStateOf<String?>(null)
         private set
+    var releaseUpdate by mutableStateOf<ReleaseUpdate?>(null)
+        private set
     var passwordRoom by mutableStateOf<String?>(null)
         private set
     var locked by mutableStateOf(false)
@@ -125,6 +154,7 @@ internal class RoomModel(private val app: Application) : AndroidViewModel(app) {
     init {
         CallService.stopShare = ::stopScreen
         CallService.leave = { leave() }
+        viewModelScope.launch { releaseUpdate = ReleaseUpdates.check(BuildConfig.VERSION_NAME) }
         viewModelScope.launch {
             try {
                 val result = api.request("auth/me")
@@ -141,6 +171,7 @@ internal class RoomModel(private val app: Application) : AndroidViewModel(app) {
     }
 
     fun dismissError() { error = null }
+    fun dismissReleaseUpdate() { releaseUpdate = null }
     fun dismissPassword() { passwordRoom = null }
 
     private fun guarded(block: suspend () -> Unit) {
@@ -275,14 +306,19 @@ internal class RoomModel(private val app: Application) : AndroidViewModel(app) {
                     if (session !== current) return@launch
                     val people = data.optJSONArray("peers").objects().filter { it.text("id") != id }
                     roster = people.map { it.person() }
+                    lastPeople = people
                     media(current, data)
                     val rtc = mesh
-                    if (rtc != null) {
-                        Protocol.signals(id, data.optJSONArray("signals")).forEach { signal ->
-                            try { rtc.signal(signal) } catch (e: CancellationException) { throw e } catch (_: Exception) { }
-                        }
-                        rtc.roster(people)
+                    Protocol.signals(id, data.optJSONArray("signals")).forEach { signal ->
+                        // Secondary connections (lane) first, never the main one (docs/webrtc-regras.md).
+                        val lane = signal.optJSONObject("payload")?.optString("lane").orEmpty()
+                        try {
+                            if (lane == ScreenAudio.LANE) screenAudio?.signal(signal)
+                            else if (lane.isEmpty()) rtc?.signal(signal)
+                        } catch (e: CancellationException) { throw e } catch (_: Exception) { }
                     }
+                    rtc?.roster(people)
+                    screenAudio?.viewers(screenAudioViewers(people))
                     delay(750)
                 } catch (e: CancellationException) {
                     throw e
@@ -392,19 +428,21 @@ internal class RoomModel(private val app: Application) : AndroidViewModel(app) {
             if (!isGiphy(url)) null else GifEntry(it.text("title"), url, it.text("preview").takeIf(::isGiphy) ?: url)
         }
 
-    private suspend fun media(session: Session, data: JSONObject) {
+    private suspend fun media(session: Session, data: JSONObject) = mediaLock.withLock {
+        if (this.session !== session) return@withLock
         val key = if (data.text("mode") == "sfu") "sfu-${data.text("sfu")}" else "mesh"
-        if (mediaKey == key) return
-        val previous = mediaKey
-        dropMedia()
-        if (previous != null && sharing) {
-            sharing = false
-            error = "A rota da sala mudou. Selecione a tela novamente para continuar."
-        }
+        if (mediaKey != key || liveKit?.state == Room.State.DISCONNECTED) switchMedia(session, key)
+        if (this.session === session) publishScreen()
+    }
+
+    private suspend fun switchMedia(session: Session, key: String) {
+        // The custom codec factories call JNI before LiveKit.create can initialize WebRTC.
+        LiveKit.init(app)
         if (key == "mesh") {
+            dropMedia()
             val rtc = RtcMesh(app, viewModelScope, id, files, { user?.name.orEmpty() },
                 { peer, kind, payload -> session.outbound.trySend(Outbound(peer, kind, payload)) },
-                ::mediaChanged, ::stopScreen, { on -> projecting = on; CallService.sync(app, callWant()) })
+                ::mediaChanged, sharedEgl.eglBaseContext)
             mesh = rtc
             rtc.configureTurn(session.turn)
             rtc.quality(quality)
@@ -414,6 +452,7 @@ internal class RoomModel(private val app: Application) : AndroidViewModel(app) {
             rtc.camera(camera)
         } else {
             val grant = api.request("sfu/token", json("roomId" to session.code, "peerId" to id))
+            if (this.session !== session) return
             // Media audio here too, with the microphone closed while muted (see mediaAudioModule).
             val audio = mediaAudioModule(app).also { it.setAudioRecordEnabled(microphone) }
             val rtc = LiveKit.create(app, overrides = LiveKitOverrides(audioOptions = AudioOptions(
@@ -425,9 +464,10 @@ internal class RoomModel(private val app: Application) : AndroidViewModel(app) {
                 disableAudioPrewarming = true),
                 // The P2P hardware codecs in low latency (KScreenCodecs). LiveKit's default sent the
                 // phone screen as software VP8: 1 to 2 frames per second at 1080x2400.
-                videoEncoderFactory = KScreenCodecs.encoders(sfuEgl.eglBaseContext),
-                videoDecoderFactory = KScreenCodecs.decoders(sfuEgl.eglBaseContext),
-                eglBase = sfuEgl))
+                videoEncoderFactory = KScreenCodecs.encoders(sharedEgl.eglBaseContext, BuildConfig.DEBUG),
+                videoDecoderFactory = KScreenCodecs.decoders(sharedEgl.eglBaseContext),
+                eglBase = sharedEgl))
+            var adopted = false
             try {
                 rtc.connect(grant.getString("url"), grant.getString("token"), ConnectOptions(autoSubscribe = false))
                 if (this.session !== session) {
@@ -435,9 +475,14 @@ internal class RoomModel(private val app: Application) : AndroidViewModel(app) {
                     audio.release()
                     return
                 }
+                // Keep the previous connection while the new SFU connection is being established.
+                dropMedia()
                 liveKit = rtc
                 sfuAudio[rtc] = audio
+                adopted = true
                 mediaJob = viewModelScope.launch {
+                    launch { adaptSfuPlayback(rtc) }
+                    launch { adaptSfuSend(rtc) }
                     rtc.events.collect { event ->
                         if (liveKit === rtc) {
                             linkSfuFiles(rtc)
@@ -455,18 +500,22 @@ internal class RoomModel(private val app: Application) : AndroidViewModel(app) {
                 }
                 rtc.localParticipant.setMicrophoneEnabled(microphone)
                 rtc.localParticipant.setCameraEnabled(camera)
+                screenCapture?.resize(quality)
                 linkSfuFiles(rtc)
                 subscriptions(rtc)
             } catch (e: Exception) {
-                liveKit = null
-                rtc.release()
-                sfuAudio.remove(rtc)
-                audio.release()
+                if (liveKit === rtc) dropMedia()
+                else if (!adopted) {
+                    rtc.release()
+                    audio.release()
+                }
                 throw e
             }
         }
-        mediaKey = key
-        mediaChanged()
+        if (this.session === session) {
+            mediaKey = key
+            mediaChanged()
+        }
     }
 
     private fun linkSfuFiles(rtc: Room) {
@@ -484,17 +533,126 @@ internal class RoomModel(private val app: Application) : AndroidViewModel(app) {
     }
 
     private fun subscriptions(rtc: Room) {
+        val visible = if (playbackForeground) playbackVisible.intersect(watched) else emptySet()
+        val focused = playbackFocus?.takeIf { it in visible }
+        val focusedTrack = focused?.let { id ->
+            rtc.remoteParticipants.values.firstOrNull { it.identity?.value == id }
+                ?.getTrackPublication(Track.Source.SCREEN_SHARE)?.track as? VideoTrack
+        }
+        val contended = sharing || visible.size > 1
+        if (focusedTrack !== qualityTrack || (contended && !playbackContended)) {
+            playbackQuality.reset(conserve = contended)
+        }
+        qualityTrack = focusedTrack
+        playbackContended = contended
+
+        val focusQuality = when (playbackQuality.layer) {
+            SfuPlaybackQuality.Layer.LOW -> VideoQuality.LOW
+            SfuPlaybackQuality.Layer.MEDIUM -> VideoQuality.MEDIUM
+            SfuPlaybackQuality.Layer.HIGH -> VideoQuality.HIGH
+        }
         rtc.remoteParticipants.values.forEach { peer ->
-            val seeing = peer.identity?.value in watched
+            val peerId = peer.identity?.value
             peer.trackPublications.values.filterIsInstance<RemoteTrackPublication>().forEach { pub ->
                 val want = when (pub.source) {
-                    Track.Source.SCREEN_SHARE, Track.Source.SCREEN_SHARE_AUDIO -> seeing
+                    Track.Source.SCREEN_SHARE -> peerId in visible
+                    Track.Source.SCREEN_SHARE_AUDIO -> peerId in watched
                     Track.Source.MICROPHONE -> !deafened
                     else -> true
                 }
-                if (pub.subscribed != want) pub.setSubscribed(want)
+                if (pub.isDesired != want) pub.setSubscribed(want)
+                if (want && pub.source == Track.Source.SCREEN_SHARE && pub.subscribed) {
+                    pub.setVideoQuality(if (peerId == focused) focusQuality else VideoQuality.LOW)
+                }
             }
         }
+    }
+
+    fun setPlaybackViewport(visible: Set<String>, focused: String?) {
+        if (playbackVisible == visible && playbackFocus == focused) return
+        playbackVisible = visible
+        playbackFocus = focused
+        liveKit?.let(::subscriptions)
+    }
+
+    fun setPlaybackForeground(visible: Boolean) {
+        if (visible == playbackForeground) return
+        playbackForeground = visible
+        liveKit?.let(::subscriptions)
+    }
+
+    private suspend fun adaptSfuPlayback(rtc: Room) {
+        while (liveKit === rtc) {
+            delay(2000)
+            val track = qualityTrack ?: continue
+            if (rtc.state != Room.State.CONNECTED) {
+                playbackQuality.observe(null, poorConnection = false)
+                continue
+            }
+            val sample = screenPlaybackSample(track)
+            if (liveKit !== rtc || qualityTrack !== track || rtc.state != Room.State.CONNECTED) continue
+            val quality = rtc.localParticipant.connectionQuality
+            if (playbackQuality.observe(sample, quality == ConnectionQuality.POOR || quality == ConnectionQuality.LOST)) {
+                subscriptions(rtc)
+            }
+        }
+    }
+
+    private suspend fun adaptSfuSend(rtc: Room) {
+        while (liveKit === rtc) {
+            delay(2000)
+            val screen = sfuScreen ?: continue
+            if (rtc.state != Room.State.CONNECTED) {
+                screen.frameRate.observe(null)
+                screen.diagnostics?.observe(null, null, screen.frameRate.fps)
+                continue
+            }
+            val report = videoStatsReport(screen.track)
+            if (liveKit !== rtc || sfuScreen !== screen || rtc.state != Room.State.CONNECTED) continue
+            val stats = videoRtpStats(report, outbound = true)
+            val cap = screen.frameRate.fps
+            screen.diagnostics?.let { diagnostics ->
+                val remoteId = stats?.members?.get("remoteId") as? String
+                diagnostics.observe(stats, remoteId?.let { report?.get(it) }, cap)
+            }
+            val sample = stats?.let {
+                SfuSendFrameRate.Sample(it.id, (it.members.getValue("framesEncoded") as Number).toLong(),
+                    it.members["qualityLimitationReason"] as? String)
+            }
+            if (screen.frameRate.observe(sample)) {
+                android.util.Log.i("SfuSendFrameRate", "Teto adaptativo da tela: ${screen.frameRate.fps} FPS")
+            }
+        }
+    }
+
+    private suspend fun videoStatsReport(track: VideoTrack): Map<String, RTCStats>? = try {
+        withTimeoutOrNull(1000) {
+            track.getRTCStats()?.statsMap
+        }
+    } catch (e: CancellationException) {
+        throw e
+    } catch (_: IllegalStateException) {
+        // The track may have been released while its WebRTC stats were being collected.
+        null
+    }
+
+    private fun videoRtpStats(report: Map<String, RTCStats>?, outbound: Boolean): RTCStats? {
+        val type = if (outbound) "outbound-rtp" else "inbound-rtp"
+        val frameCounter = if (outbound) "framesEncoded" else "framesDecoded"
+        val byteCounter = if (outbound) "bytesSent" else "bytesReceived"
+        return report?.values?.filter {
+            it.type == type && it.members[frameCounter] is Number
+        }?.maxByOrNull { (it.members[byteCounter] as? Number)?.toLong() ?: 0L }
+    }
+
+    private suspend fun screenPlaybackSample(track: VideoTrack): SfuPlaybackQuality.Sample? {
+        val stats = videoRtpStats(videoStatsReport(track), outbound = false) ?: return null
+        val values = stats.members
+        fun count(name: String) = (values[name] as? Number)?.toLong() ?: 0L
+        fun seconds(name: String) = (values[name] as? Number)?.toDouble() ?: 0.0
+        return SfuPlaybackQuality.Sample(stats.id, stats.timestampUs / 1000.0,
+            count("packetsReceived"), count("packetsLost"), count("framesDecoded"), count("framesDropped"),
+            count("freezeCount"), seconds("jitter"), seconds("totalDecodeTime"))
     }
 
     fun watch(person: String) {
@@ -528,73 +686,145 @@ internal class RoomModel(private val app: Application) : AndroidViewModel(app) {
         syncCall()
     }
 
+    val canSwitchCamera: Boolean by lazy {
+        val cameras = Camera2Enumerator(app)
+        val devices = cameras.deviceNames
+        devices.any(cameras::isFrontFacing) && devices.any(cameras::isBackFacing)
+    }
+
+    val meshCameraIsFront: Boolean
+        get() = mesh?.cameraIsFront == true
+
+    fun switchCamera() = guarded {
+        if (!camera || !canSwitchCamera) return@guarded
+        val rtc = liveKit
+        if (rtc != null) {
+            val track = rtc.localParticipant.getTrackPublication(Track.Source.CAMERA)?.track as? LocalVideoTrack
+                ?: return@guarded
+            val target = if (track.options.position == CameraPosition.BACK) CameraPosition.FRONT else CameraPosition.BACK
+            track.switchCamera(position = target)
+        } else {
+            mesh?.switchCamera { error = "Não foi possível alternar a câmera." }
+        }
+    }
+
     fun chooseQuality(next: Quality) {
         quality = next
         preferences.edit().putInt("resolution", next.resolution).putInt("fps", next.fps).putInt("audio", next.audio).apply()
         guarded {
-            mesh?.quality(next)
-            val track = liveKit?.localParticipant?.getTrackPublication(Track.Source.SCREEN_SHARE)?.track as? LocalVideoTrack
-            // The screen's real size: right after the share starts LiveKit may still report 0x0, and a
-            // 0-wide capture throws "Texture width must be positive, but was 0" (SFU rooms).
-            val (width, height) = track?.dimensions?.takeIf { it.width > 0 && it.height > 0 }?.let { it.width to it.height }
-                ?: screenPixels()
-            if (track != null && next.resolution > 0 && width > 0 && height > 0) {
-                val ratio = (next.resolution.toFloat() / minOf(width, height)).coerceAtMost(1f)
-                // Even sizes: the hardware encoders round odd ones down.
-                fun even(value: Float) = ((value.toInt() / 2) * 2).coerceAtLeast(2)
-                track.capturer.changeCaptureFormat(even(width * ratio), even(height * ratio), next.fps)
+            val rtc = mesh
+            if (rtc != null) rtc.quality(next) else screenCapture?.resize(next)
+        }
+    }
+
+    fun startScreen(data: Intent) = guarded {
+        val current = session ?: return@guarded
+        if (capturePending || sharing) return@guarded
+        capturePending = true
+        try {
+            projecting = true
+            CallService.sync(app, callWant())
+            if (session !== current) return@guarded
+
+            val capture = NativeScreenCapture(app, data, sharedEgl.eglBaseContext) { ended ->
+                viewModelScope.launch { if (screenCapture === ended) stopScreen() }
+            }
+            try {
+                capture.start(quality)
+            } catch (error: Exception) {
+                capture.close()
+                throw error
+            }
+            screenCapture = capture
+            sharing = true
+            liveKit?.let(::subscriptions)
+            startScreenAudio(capture.projection)
+            mediaChanged()
+            mediaLock.withLock {
+                if (session === current && screenCapture === capture) publishScreen()
+            }
+        } finally {
+            capturePending = false
+            if (session === current && screenCapture == null) {
+                projecting = false
+                syncCall()
             }
         }
     }
 
-    /** The phone screen in pixels, as the screen share captures it. */
-    private fun screenPixels(): Pair<Int, Int> {
-        val metrics = android.util.DisplayMetrics()
-        @Suppress("DEPRECATION")
-        app.getSystemService(android.view.WindowManager::class.java).defaultDisplay.getRealMetrics(metrics)
-        return metrics.widthPixels to metrics.heightPixels
-    }
+    private suspend fun publishScreen() {
+        val capture = screenCapture ?: return
+        mesh?.let { it.publishScreen(capture); return }
+        val rtc = liveKit ?: return
+        if (rtc.state != Room.State.CONNECTED || sfuScreen != null) return
+        val participant = rtc.localParticipant
 
-    fun startScreen(data: Intent) = guarded {
-        if (capturePending || room == null) return@guarded
-        capturePending = true
+        val (width, height) = capture.format
+        val fps = quality.fps.coerceAtLeast(1)
+        val frameRate = SfuSendFrameRate(fps)
+        val diagnostics = if (BuildConfig.DEBUG) SfuSendDiagnostics() else null
+        val capturer = capture.videoCapturer { timestamp ->
+            val accepted = frameRate.accepts(timestamp)
+            diagnostics?.captureFrame(accepted)
+            accepted
+        }
+        // Android publishes one H.264 layer. The SFU forwards that full bitrate to each viewer.
+        // Bound motion spikes while letting lower resolutions and frame rates use less bandwidth.
+        val bitrate = (width.toLong() * height * fps * 0.065).toLong().coerceIn(750_000, 4_500_000).toInt()
+        val track = participant.createVideoTrack("screen", capturer, LocalVideoTrackOptions(
+            isScreencast = true,
+            captureParams = VideoCaptureParameter(width, height, fps, adaptOutputToDimensions = false),
+        ))
+        val options = VideoTrackPublishOptions(
+            source = Track.Source.SCREEN_SHARE,
+            videoEncoding = VideoEncoding(bitrate, fps),
+            simulcast = false,
+            videoCodec = "h264",
+            degradationPreference = RtpParameters.DegradationPreference.MAINTAIN_RESOLUTION,
+        )
+        var keep = false
         try {
-            val rtc = liveKit
-            val peerMesh = mesh
-            when {
-                rtc != null -> {
-                    // Like the site (sfu-engine publishOptions): H.264, one layer, its bitrate ceiling,
-                    // frame rate first. The hardware H.264 encoder keeps up with a phone screen.
-                    val (width, height) = screenPixels()
-                    val fps = quality.fps
-                    val bitrate = (width.toLong() * height * maxOf(fps, 40) * 0.12).toLong().coerceIn(3_000_000, 30_000_000).toInt()
-                    rtc.screenShareTrackPublishDefaults = rtc.screenShareTrackPublishDefaults.copy(
-                        videoEncoding = VideoEncoding(bitrate, fps), simulcast = false, videoCodec = "h264",
-                        degradationPreference = livekit.org.webrtc.RtpParameters.DegradationPreference.MAINTAIN_FRAMERATE)
-                    val params = ScreenCaptureParams(data, notification = CallService.notice(app), onStop = ::stopScreen)
-                    sharing = rtc.localParticipant.setScreenShareEnabled(true, params)
-                    chooseQuality(quality)
-                }
-                peerMesh != null -> {
-                    peerMesh.startScreen(data)
-                    sharing = true
-                }
-                else -> error("Aguarde a conexão com a sala.")
-            }
+            track.startCapture()
+            val published = participant.publishVideoTrack(track, options)
+            if (liveKit !== rtc || screenCapture !== capture) return
+            check(published) { "Não foi possível publicar a tela. Tentando novamente." }
+            sfuScreen = SfuScreenPublication(track, frameRate, diagnostics)
+            keep = true
             mediaChanged()
-        } finally { capturePending = false }
+        } finally {
+            if (!keep) {
+                if (liveKit === rtc && participant.getTrackPublication(Track.Source.SCREEN_SHARE)?.track === track) {
+                    participant.unpublishTrack(track)
+                }
+                // A room disconnected during publication may already have disposed its track.
+                runCatching { track.dispose() }
+            }
+        }
     }
 
     fun stopScreen() = guarded {
         if (!sharing) return@guarded
-        sharing = false
         closeReplay()
+        stopCapture()
+        liveKit?.let(::subscriptions)
         mesh?.stopScreen()
-        liveKit?.localParticipant?.setScreenShareEnabled(false)
+        syncCall()
+        sfuScreen?.let { screen ->
+            sfuScreen = null
+            liveKit?.localParticipant?.unpublishTrack(screen.track)
+            screen.track.dispose()
+        }
         mediaChanged()
     }
 
-    fun reframe() { if (sharing) mesh?.quality(quality) }
+    private fun stopCapture() {
+        sharing = false
+        projecting = false
+        screenAudio?.stop()
+        val capture = screenCapture
+        screenCapture = null
+        capture?.close()
+    }
 
     fun leave(notifyServer: Boolean = true) {
         val current = session ?: return
@@ -607,18 +837,45 @@ internal class RoomModel(private val app: Application) : AndroidViewModel(app) {
         roster = emptyList()
         chat = emptyList()
         watched = emptySet()
+        playbackVisible = emptySet()
+        playbackFocus = null
         microphone = false
         deafened = false
         camera = false
-        sharing = false
+        stopCapture()
         locked = false
         dropMedia()
+        screenAudio?.close()
+        screenAudio = null
+        lastPeople = emptyList()
         files.clear()
-        projecting = false
         syncCall()
         if (notifyServer) guarded {
             api.request("room/leave", json("roomId" to current.code, "peerId" to id, "final" to true))
         }
+    }
+
+    // The screen capture's own projection: Android's consent can't be used twice.
+    private fun startScreenAudio(projection: android.media.projection.MediaProjection?) {
+        val current = session ?: return
+        if (projection == null) return
+        val audio = screenAudio ?: ScreenAudio(app, viewModelScope) { peer, kind, payload ->
+            current.outbound.trySend(Outbound(peer, kind, payload))
+        }.also { screenAudio = it }
+        audio.start(projection)
+        audio.viewers(screenAudioViewers(lastPeople))
+    }
+
+    // Who watches our screen and said it takes its sound on its own link: in the poll state
+    // (`sa`, any room) or on the control channel (caps `screenAudio`, P2P). Never older pages.
+    private fun screenAudioViewers(people: List<JSONObject>): Set<String> {
+        if (!sharing) return emptySet()
+        val polled = people.filter { person ->
+            val state = person.optJSONObject("state") ?: return@filter false
+            val watching = state.optJSONArray("w")?.let { w -> (0 until w.length()).any { w.optString(it) == id } } == true
+            watching && state.optBoolean("sa")
+        }.map { it.text("id") }
+        return polled.toSet() + (mesh?.screenAudioViewers() ?: emptySet())
     }
 
     private fun dropMedia() {
@@ -626,11 +883,15 @@ internal class RoomModel(private val app: Application) : AndroidViewModel(app) {
         files.detachAll()
         sfuFilePeers.clear()
         mediaJob?.cancel()
+        qualityTrack = null
+        playbackContended = false
+        playbackQuality.reset(conserve = true)
         mesh?.let { old ->
             mesh = null
             old.close()
         }
-        liveKit?.let { old -> liveKit = null; old.disconnect(); old.release(); sfuAudio.remove(old)?.release() }
+        sfuScreen = null
+        liveKit?.let { old -> liveKit = null; old.release(); sfuAudio.remove(old)?.release() }
         mediaKey = null
     }
 
@@ -711,6 +972,7 @@ internal class RoomModel(private val app: Application) : AndroidViewModel(app) {
         leave(false)
         // viewModelScope is already cancelled here: stop the call service directly.
         app.stopService(android.content.Intent(app, CallService::class.java))
+        if (sharedEglLazy.isInitialized()) sharedEgl.release()
         super.onCleared()
     }
 

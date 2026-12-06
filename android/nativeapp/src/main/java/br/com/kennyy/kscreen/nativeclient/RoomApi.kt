@@ -53,14 +53,16 @@ internal class RoomApi(context: Context) {
     private val origin = BuildConfig.SERVER.toHttpUrl()
     private val prefs = context.getSharedPreferences("session", Context.MODE_PRIVATE)
     private val client = OkHttpClient.Builder()
+        // Only to the server's own origin and scheme: HTTPS, or a dev server over adb reverse
+        // (http://localhost, debug builds; build.gradle accepts no other plain-HTTP origin).
         .cookieJar(object : CookieJar {
             override fun loadForRequest(url: HttpUrl): List<Cookie> {
-                if (url.host != origin.host || !url.isHttps) return emptyList()
+                if (url.host != origin.host || url.scheme != origin.scheme) return emptyList()
                 val saved = prefs.getString("cookie", null)?.let { Cookie.parse(origin, it) }
                 return listOfNotNull(saved?.takeIf { it.matches(url) && it.expiresAt > System.currentTimeMillis() })
             }
             override fun saveFromResponse(url: HttpUrl, cookies: List<Cookie>) {
-                if (url.host != origin.host || !url.isHttps) return
+                if (url.host != origin.host || url.scheme != origin.scheme) return
                 cookies.firstOrNull { it.name == "kennyy_session" }?.let { cookie ->
                     prefs.edit().putString("cookie", cookie.toString()).apply()
                 }
