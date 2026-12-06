@@ -56,6 +56,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
@@ -390,15 +391,26 @@ private fun Home(user: Person, busy: Boolean, open: (Uri) -> Unit, create: () ->
                 IconAction(R.drawable.web_logout, tr("Sair da conta", "Sign out"), logout, tint = Color(0xff6e6e6e), size = 32, glyph = 20, radius = 6)
             }
         }
-        if (short) {
-            Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(vertical = 20.dp),
-                horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(24.dp)) {
-                Form(Modifier)
-                UserDock(Modifier)
+        // Keep the text field mounted when the keyboard shrinks the viewport.
+        val viewportHeight = maxHeight
+        Layout(
+            content = { Form(Modifier); UserDock(Modifier) },
+            modifier = Modifier.fillMaxWidth().verticalScroll(rememberScrollState())
+        ) { measurables, constraints ->
+            val available = viewportHeight.roundToPx()
+            val children = constraints.copy(minWidth = 0, minHeight = 0)
+            val form = measurables[0].measure(children)
+            val dock = measurables[1].measure(children)
+            val inset = 20.dp.roundToPx()
+            val gap = 24.dp.roundToPx()
+            val centeredForm = (available - form.height) / 2 - 15.dp.roundToPx()
+            val bottomDock = available - dock.height - 36.dp.roundToPx()
+            val compact = short || centeredForm < 0 || centeredForm + form.height + gap > bottomDock
+            val height = if (compact) maxOf(available, 2 * inset + form.height + gap + dock.height) else available
+            layout(constraints.maxWidth, height) {
+                form.placeRelative((constraints.maxWidth - form.width) / 2, if (compact) inset else centeredForm)
+                dock.placeRelative((constraints.maxWidth - dock.width) / 2, if (compact) inset + form.height + gap else bottomDock)
             }
-        } else {
-            Form(Modifier.align(Alignment.Center).offset(y = (-15).dp))
-            UserDock(Modifier.align(Alignment.BottomCenter).padding(bottom = 36.dp))
         }
     }
 }
