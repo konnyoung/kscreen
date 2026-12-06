@@ -37,22 +37,28 @@ use windows::{
             },
             Gdi::{
                 BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, CreateDIBSection,
-                DIB_RGB_COLORS, DeleteDC, DeleteObject, GdiFlush, GetObjectW, HGDIOBJ,
+                DIB_RGB_COLORS, DeleteDC, DeleteObject, GdiFlush, GetObjectW, HGDIOBJ, HMONITOR,
                 MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY, MonitorFromPoint,
                 MonitorFromWindow, SelectObject,
             },
         },
-        System::WinRT::{
-            Direct3D11::{CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess},
-            Graphics::Capture::IGraphicsCaptureItemInterop,
+        System::{
+            Threading::{
+                OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+                QueryFullProcessImageNameW,
+            },
+            WinRT::{
+                Direct3D11::{CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess},
+                Graphics::Capture::IGraphicsCaptureItemInterop,
+            },
         },
         UI::WindowsAndMessaging::{
             CURSOR_SHOWING, CURSORINFO, DI_NORMAL, DrawIconEx, GetClassNameW, GetCursorInfo,
-            GetForegroundWindow, GetIconInfo, GetShellWindow, GetWindowRect, HICON, ICONINFO,
-            IsIconic, IsWindow,
+            GetForegroundWindow, GetIconInfo, GetShellWindow, GetWindowRect,
+            GetWindowThreadProcessId, HICON, ICONINFO, IsIconic, IsWindow,
         },
     },
-    core::{Interface, PCSTR, factory, s},
+    core::{Interface, Owned, PCSTR, PWSTR, factory, s},
 };
 
 pub enum Source {
@@ -250,7 +256,7 @@ impl Capture {
                 Err(err) => eprintln!("Desktop Duplication indisponível, usando WGC: {err:#}"),
             }
         }
-        let wgc = Wgc::new(&device, window, desc)?;
+        let wgc = Wgc::new(&device, window, desc.Monitor)?;
         eprintln!("Captura: WGC");
         Ok(Self {
             size: wgc.size,
@@ -304,22 +310,45 @@ impl Capture {
         }
     }
 
-    pub fn latest(&mut self, current: &mut Option<Frame>) -> Result<()> {
-        match &mut self.backend {
-            Backend::Wgc(wgc) => wgc.latest(current)?,
-            Backend::Duplication(duplication) => duplication.latest(&self.device, current)?,
+    // A true result asks the existing encoders for a keyframe after a fallback.
+    pub fn latest(&mut self, current: &mut Option<Frame>) -> Result<bool> {
+        let mut switched = false;
+        let replacement = match &mut self.backend {
+            Backend::Wgc(wgc) => {
+                wgc.latest(current)?;
+                None
+            }
+            Backend::Duplication(duplication) => {
+                let had_amd_display = duplication.display.is_some();
+                let result = duplication.latest(&self.device, current);
+                if result.is_err() {
+                    duplication.lost_since.get_or_insert_with(Instant::now);
+                }
+                switched = had_amd_display && duplication.display.is_none();
+                if result.is_ok() && duplication.using_amd_display {
+                    duplication.wgc_fallback = WgcFallback::Untried;
+                    None
+                } else {
+                    duplication.recover_with_wgc(&self.device, current, result)?
+                }
+            }
             Backend::Device(device) => {
                 if let Some(texture) = device.latest()? {
                     *current = Some(Frame::Texture(texture));
                 }
+                None
             }
+        };
+        if let Some(wgc) = replacement {
+            self.backend = Backend::Wgc(wgc);
+            switched = true;
         }
         self.size = match &self.backend {
             Backend::Wgc(wgc) => wgc.size,
             Backend::Duplication(duplication) => duplication.size,
             Backend::Device(device) => device.size,
         };
-        Ok(())
+        Ok(switched)
     }
 
     pub fn size(&self) -> (u32, u32) {
@@ -341,7 +370,7 @@ struct Wgc {
 }
 
 impl Wgc {
-    fn new(device: &ID3D11Device, window: Option<HWND>, desc: &DXGI_OUTPUT_DESC) -> Result<Self> {
+    fn new(device: &ID3D11Device, window: Option<HWND>, monitor: HMONITOR) -> Result<Self> {
         ensure!(
             GraphicsCaptureSession::IsSupported()?,
             "WGC indisponível nesta sessão"
@@ -352,7 +381,7 @@ impl Wgc {
         let item: GraphicsCaptureItem = unsafe {
             match window {
                 Some(hwnd) => interop.CreateForWindow(hwnd)?,
-                None => interop.CreateForMonitor(desc.Monitor)?,
+                None => interop.CreateForMonitor(monitor)?,
             }
         };
         let closed = Arc::new(AtomicBool::new(false));
@@ -446,12 +475,26 @@ impl Drop for Wgc {
 
 // How long the desktop may stay out of reach (UAC, a mode change) before the capture fails.
 const ACCESS_GRACE: Duration = Duration::from_secs(15);
+const FALLBACK_GRACE: Duration = Duration::from_secs(1);
+const WGC_FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(2);
+const AMD_NO_FRAME_TIMEOUT: Duration = Duration::from_secs(2);
+
+enum WgcFallback {
+    Untried,
+    Waiting(Wgc, Instant),
+    Unavailable,
+}
 
 struct Duplication {
     // AMD's driver capture; Desktop Duplication when absent or when it fails.
     display: Option<crate::amf::DisplayCapture>,
-    // A fullscreen window (a game) in front: then the picture comes from the AMD capture.
-    gaming: bool,
+    using_amd_display: bool,
+    amd_behind_since: Option<Instant>,
+    monitor: HMONITOR,
+    wgc_fallback: WgcFallback,
+    // Cache the foreground executable classification so the capture loop doesn't open a process
+    // handle on every frame. Match both the window handle and PID.
+    fullscreen_app: Option<(HWND, u32, bool)>,
     output: IDXGIOutput1,
     context: ID3D11DeviceContext,
     duplication: Option<IDXGIOutputDuplication>,
@@ -465,6 +508,35 @@ struct Duplication {
     painter: Option<CursorPainter>,
     shape: Option<CursorShape>,
     last_cursor: Option<(isize, i32, i32)>,
+}
+
+fn process_image_name(pid: u32) -> Option<String> {
+    let process = unsafe {
+        Owned::new(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?)
+    };
+    let mut path = [0u16; 32_768];
+    let mut len = path.len() as u32;
+    unsafe {
+        QueryFullProcessImageNameW(
+            *process,
+            PROCESS_NAME_WIN32,
+            PWSTR(path.as_mut_ptr()),
+            &mut len,
+        )
+    }
+    .ok()?;
+    Some(String::from_utf16_lossy(&path[..len as usize]))
+}
+
+fn prefers_desktop_duplication(image: &str) -> bool {
+    let executable = image.rsplit('\\').next().unwrap_or(image);
+    matches!(
+        executable.to_ascii_lowercase().as_str(),
+        "chrome.exe" | "msedge.exe" | "firefox.exe" | "brave.exe" | "opera.exe"
+            | "vivaldi.exe" | "chromium.exe" | "librewolf.exe" | "waterfox.exe" | "zen.exe"
+            | "vlc.exe" | "mpv.exe" | "mpc-hc.exe" | "mpc-hc64.exe" | "mpc-be.exe"
+            | "mpc-be64.exe" | "wmplayer.exe" | "microsoft.media.player.exe"
+    )
 }
 
 #[derive(Clone, Copy)]
@@ -495,7 +567,11 @@ impl Duplication {
             output,
             context: unsafe { device.GetImmediateContext()? },
             duplication: Some(duplication),
-            gaming: false,
+            using_amd_display: false,
+            amd_behind_since: None,
+            monitor: desc.Monitor,
+            wgc_fallback: WgcFallback::Untried,
+            fullscreen_app: None,
             lost_since: None,
             origin: (rect.left, rect.top),
             size: (
@@ -519,9 +595,12 @@ impl Duplication {
                         || desc.Rotation == DXGI_MODE_ROTATION_UNSPECIFIED,
                     "o monitor foi girado durante a captura"
                 );
+                ensure!(
+                    desc.AttachedToDesktop.as_bool() && desc.Monitor == self.monitor,
+                    "monitor selecionado indisponível"
+                );
                 self.origin = (desc.DesktopCoordinates.left, desc.DesktopCoordinates.top);
                 self.duplication = Some(duplication);
-                self.lost_since = None;
                 self.last_cursor = None;
                 Ok(true)
             }
@@ -539,20 +618,21 @@ impl Duplication {
         // Desktop Duplication hands out a copy the DWM makes from the game's frame, seconds late
         // when a game holds the GPU; the AMD capture keeps up there but tears on the desktop.
         if self.display.is_some() {
-            let gaming = self.fullscreen_in_front();
-            if gaming != self.gaming {
-                self.gaming = gaming;
+            let use_amd_display = self.amd_fullscreen_in_front();
+            if use_amd_display != self.using_amd_display {
+                self.using_amd_display = use_amd_display;
+                self.amd_behind_since = None;
                 eprintln!(
                     "{}",
-                    if gaming {
+                    if use_amd_display {
                         "Tela cheia na frente: captura AMD"
                     } else {
-                        "Sem tela cheia na frente: Desktop Duplication"
+                        "Voltando para Desktop Duplication"
                     }
                 );
             }
-            if gaming {
-                return self.latest_display(device, current);
+            if use_amd_display && self.latest_display(device, current)? {
+                return Ok(());
             }
         }
         if self.duplication.is_none() && !self.reopen(device)? {
@@ -580,6 +660,7 @@ impl Duplication {
                 let _ = unsafe { duplication.ReleaseFrame() };
                 changed = copied?;
                 if changed {
+                    self.lost_since = None;
                     crate::diag::new_frame();
                 }
             }
@@ -588,7 +669,7 @@ impl Duplication {
                 // UAC, the lock screen or a mode change: keep the last picture until it returns.
                 eprintln!("Desktop Duplication perdeu o acesso; reabrindo");
                 self.duplication = None;
-                self.lost_since = Some(Instant::now());
+                self.lost_since.get_or_insert_with(Instant::now);
                 return Ok(());
             }
             Err(err) => return Err(err).context("AcquireNextFrame"),
@@ -596,13 +677,93 @@ impl Duplication {
         self.compose(device, changed, current)
     }
 
-    fn latest_display(&mut self, device: &ID3D11Device, current: &mut Option<Frame>) -> Result<()> {
-        // Keep the duplication drained (nothing copied) so it is current when the game leaves.
+    fn recover_with_wgc(
+        &mut self,
+        device: &ID3D11Device,
+        current: &mut Option<Frame>,
+        duplication_result: Result<()>,
+    ) -> Result<Option<Wgc>> {
+        if duplication_result.is_ok()
+            && self.lost_since.is_none_or(|since| {
+                since.elapsed() < FALLBACK_GRACE
+                    && matches!(self.wgc_fallback, WgcFallback::Untried)
+            })
+        {
+            self.wgc_fallback = WgcFallback::Untried;
+            return Ok(None);
+        }
+
+        // Keep the last frame and keep reopening DXGI while WGC starts. Commit the switch
+        // only after WGC yields a frame from the originally selected monitor.
+        if matches!(self.wgc_fallback, WgcFallback::Untried) {
+            let candidate = (|| -> Result<Wgc> {
+                let desc = unsafe { self.output.GetDesc()? };
+                ensure!(
+                    desc.AttachedToDesktop.as_bool() && desc.Monitor == self.monitor,
+                    "monitor selecionado indisponível"
+                );
+                Wgc::new(device, None, self.monitor)
+            })();
+            self.wgc_fallback = match candidate {
+                Ok(wgc) => WgcFallback::Waiting(wgc, Instant::now()),
+                Err(err) => {
+                    eprintln!("Fallback para WGC indisponível: {err:#}");
+                    WgcFallback::Unavailable
+                }
+            };
+        }
+
+        if let WgcFallback::Waiting(wgc, started) = &mut self.wgc_fallback {
+            let mut first = None;
+            let result = wgc.latest(&mut first);
+            if result.is_ok() && first.is_some() && !wgc.closed.load(Ordering::Relaxed) {
+                let WgcFallback::Waiting(wgc, _) =
+                    std::mem::replace(&mut self.wgc_fallback, WgcFallback::Unavailable)
+                else {
+                    unreachable!()
+                };
+                *current = first;
+                self.disable_amd_display();
+                eprintln!("Captura recuperada com WGC no mesmo monitor");
+                return Ok(Some(wgc));
+            }
+            if let Err(err) = result {
+                eprintln!("Fallback para WGC falhou: {err:#}");
+            } else if !wgc.closed.load(Ordering::Relaxed)
+                && started.elapsed() < WGC_FIRST_FRAME_TIMEOUT
+            {
+                return Ok(None);
+            } else {
+                eprintln!("Fallback para WGC não entregou nenhum quadro");
+            }
+            self.wgc_fallback = WgcFallback::Unavailable;
+        }
+        duplication_result?;
+        ensure!(
+            self.lost_since.is_none_or(|since| since.elapsed() < ACCESS_GRACE),
+            "Desktop Duplication não voltou a entregar quadros"
+        );
+        Ok(None)
+    }
+
+    fn disable_amd_display(&mut self) {
+        if let Some(mut display) = self.display.take() {
+            display.retire();
+        }
+        self.using_amd_display = false;
+    }
+
+    // False lets the same capture tick continue via Desktop Duplication.
+    fn latest_display(&mut self, device: &ID3D11Device, current: &mut Option<Frame>) -> Result<bool> {
+        // Keep the duplication drained so it is current when the game leaves. An advancing
+        // DXGI desktop while AMD has no picture distinguishes a stalled backend from an idle screen.
+        let mut desktop_changed = false;
         if let Some(duplication) = &self.duplication {
             let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
             let mut resource = None;
             if unsafe { duplication.AcquireNextFrame(0, &mut info, &mut resource) }.is_ok() {
                 let _ = unsafe { duplication.ReleaseFrame() };
+                desktop_changed = info.LastPresentTime != 0;
             }
         }
         crate::diag::stage(crate::diag::Stage::Acquire);
@@ -630,39 +791,78 @@ impl Duplication {
             Ok(changed) => changed,
             Err(err) => {
                 eprintln!("Captura AMD falhou, usando Desktop Duplication: {err:#}");
-                self.display = None;
-                self.gaming = false;
-                return Ok(());
+                self.disable_amd_display();
+                self.duplication = None;
+                return Ok(false);
             }
         };
         if changed {
+            self.amd_behind_since = None;
             crate::diag::new_frame();
+        } else if desktop_changed
+            && self
+                .amd_behind_since
+                .get_or_insert_with(Instant::now)
+                .elapsed()
+                >= AMD_NO_FRAME_TIMEOUT
+        {
+            eprintln!("Captura AMD sem novos quadros, usando Desktop Duplication");
+            self.disable_amd_display();
+            // The DXGI frame just drained may have been the last update. Reopen to get its
+            // current picture even if the desktop becomes still.
+            self.duplication = None;
+            return Ok(false);
         }
-        self.compose(device, changed, current)
+        self.compose(device, changed, current)?;
+        Ok(true)
+    }
+
+    fn amd_fullscreen_in_front(&mut self) -> bool {
+        let Some(window) = self.fullscreen_window() else {
+            self.fullscreen_app = None;
+            return false;
+        };
+        let mut pid = 0;
+        if unsafe { GetWindowThreadProcessId(window, Some(&mut pid)) } == 0 {
+            return false;
+        }
+        if let Some((cached_window, cached_pid, use_amd_display)) = self.fullscreen_app
+            && cached_window == window
+            && cached_pid == pid
+        {
+            return use_amd_display;
+        }
+
+        // Browsers and media players also cover the whole monitor during video playback.
+        // Match their executables since Chromium window classes are also used by other apps.
+        let use_amd_display = !process_image_name(pid)
+            .as_deref()
+            .is_some_and(prefers_desktop_duplication);
+        self.fullscreen_app = Some((window, pid, use_amd_display));
+        use_amd_display
     }
 
     // A window other than the desktop covering this whole monitor is in front.
-    fn fullscreen_in_front(&self) -> bool {
+    fn fullscreen_window(&self) -> Option<HWND> {
         unsafe {
             let window = GetForegroundWindow();
             if window.is_invalid() || window == GetShellWindow() {
-                return false;
+                return None;
             }
             let mut class = [0u16; 16];
             let len = GetClassNameW(window, &mut class) as usize;
             let class = String::from_utf16_lossy(&class[..len]);
             if class == "WorkerW" || class == "Progman" {
-                return false;
+                return None;
             }
             let mut rect = RECT::default();
-            if GetWindowRect(window, &mut rect).is_err() {
-                return false;
-            }
+            GetWindowRect(window, &mut rect).ok()?;
             let (left, top) = self.origin;
-            rect.left <= left
+            (rect.left <= left
                 && rect.top <= top
                 && rect.right >= left + self.size.0 as i32
-                && rect.bottom >= top + self.size.1 as i32
+                && rect.bottom >= top + self.size.1 as i32)
+                .then_some(window)
         }
     }
 
@@ -1247,5 +1447,85 @@ impl Converter {
             result.context("VideoProcessorBlt")?;
             Ok(texture)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{prefers_desktop_duplication, process_image_name};
+
+    #[test]
+    fn fullscreen_browser_or_player_prefers_desktop_duplication() {
+        for image in [
+            r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+            r"C:\Program Files\BraveSoftware\Brave-Browser\Application\BRAVE.EXE",
+            r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+            r"C:\Program Files\Mozilla Firefox\firefox.exe",
+            r"D:\Apps\VLC\vlc.exe",
+        ] {
+            assert!(prefers_desktop_duplication(image), "{image}");
+        }
+
+        for image in [
+            r"C:\Games\Fortnite\FortniteClient-Win64-Shipping.exe",
+            r"C:\Games\chrome.exe\Game.exe",
+        ] {
+            assert!(!prefers_desktop_duplication(image), "{image}");
+        }
+    }
+
+    #[test]
+    #[ignore = "requires an interactive Windows desktop with DXGI and WGC"]
+    fn failed_desktop_duplication_opens_wgc_on_the_same_device() -> anyhow::Result<()> {
+        use super::{Backend, Capture, Frame, Source};
+        use std::{
+            thread,
+            time::{Duration, Instant},
+        };
+        use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize};
+
+        unsafe { RoInitialize(RO_INIT_MULTITHREADED)? };
+        let result = (|| -> anyhow::Result<()> {
+            let mut capture = Capture::new(Source::Index(0), 30)?;
+            let size = capture.size();
+            let Backend::Duplication(duplication) = &mut capture.backend else {
+                anyhow::bail!("test requires Desktop Duplication to start");
+            };
+            let mut current = None;
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while current.is_none() && Instant::now() < deadline {
+                duplication.latest(&capture.device, &mut current)?;
+                thread::sleep(Duration::from_millis(15));
+            }
+            assert!(matches!(current, Some(Frame::Texture(_))));
+
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < deadline {
+                let simulated = Err(anyhow::anyhow!("simulated DXGI capture failure"));
+                if let Some(wgc) =
+                    duplication.recover_with_wgc(&capture.device, &mut current, simulated)?
+                {
+                    assert_eq!(wgc.size, size);
+                    assert!(matches!(current, Some(Frame::Wgc(_))));
+                    return Ok(());
+                }
+                assert!(matches!(current, Some(Frame::Texture(_))));
+                thread::sleep(Duration::from_millis(15));
+            }
+            anyhow::bail!("WGC fallback produced no frame")
+        })();
+        unsafe { RoUninitialize() };
+        result
+    }
+
+    #[test]
+    fn process_lookup_returns_the_windows_executable_path() {
+        let image = process_image_name(std::process::id()).unwrap();
+        let current = std::env::current_exe().unwrap();
+        assert!(
+            image.eq_ignore_ascii_case(&current.to_string_lossy()),
+            "{image} != {}",
+            current.display()
+        );
     }
 }

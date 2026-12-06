@@ -677,9 +677,11 @@ export class P2PEngine {
   // What everyone should know about us even without a connection to us: it goes to the server
   // with the poll and comes back to the others in the roster (see applyServerState).
   localState() {
+    const { streaming, hasAudio, native } = this.screenStatus();
     return {
-      s: !!this.localStream,
-      a: !!this.localStream?.getAudioTracks().length,
+      s: streaming,
+      a: hasAudio,
+      n: native,
       m: this.isMicMuted,
       d: this.isDeafened,
       c: !!this.cameraStream,
@@ -1008,6 +1010,7 @@ export class P2PEngine {
       screenStream: null,
       cameraStream: null,
       isStreaming: false,
+      screenNative: null,
       remoteHasAudio: false,
       // Voice state reported by the peer itself (Discord-style mute/deafen/speaking)
       micMuted: true,
@@ -1590,7 +1593,7 @@ export class P2PEngine {
       // videoFix: understands video_fix (black-screen recovery asked by a viewer, see healVideo).
       // codecNotice: shows codec_missing (our browser has no H.264 for a native stream).
       this.sendTo(peer, { type: 'caps', handoff: true, videoFix: 1, codecNotice: 1 });
-      this.sendTo(peer, { type: 'screen_status', streaming: !!this.localStream, hasAudio: !!this.localStream?.getAudioTracks().length });
+      this.sendTo(peer, this.screenStatus());
       this.sendTo(peer, this.voiceState());
       this.sendTo(peer, { type: 'watching', ids: [...this.watching] });
       if (this.localStream) setTimeout(() => this.sendPreview(peer), 800);
@@ -1623,7 +1626,7 @@ export class P2PEngine {
       } else if (msg.type === 'voice_state') {
         this.applyVoiceState(to, msg);
       } else if (msg.type === 'screen_status') {
-        this.applyScreenStatus(to, !!msg.streaming);
+        this.applyScreenStatus(to, !!msg.streaming, msg.native);
       } else if (msg.type === 'watching') {
         this.applyWatching(to, msg.ids);
       } else if (msg.type === 'preview') {
@@ -1667,10 +1670,21 @@ export class P2PEngine {
     this.onVoiceStateChange(peer.id);
   }
 
-  applyScreenStatus(peer, streaming) {
+  screenStatus() {
+    const stream = this.localStream;
+    return {
+      type: 'screen_status',
+      streaming: !!stream,
+      hasAudio: !!stream?.getAudioTracks().length,
+      native: !!stream && this.nativeCapture?.stream === stream
+    };
+  }
+
+  applyScreenStatus(peer, streaming, native) {
     const was = peer.isStreaming;
     peer.statusFromChannel = true;
     peer.isStreaming = streaming;
+    peer.screenNative = streaming && typeof native === 'boolean' ? native : null;
     if (!streaming) peer.codecMissing = false;
     if (peer.isStreaming && !was) {
       this.log(`"${peer.name}" começou a transmitir.`, 'success');
@@ -1760,6 +1774,7 @@ export class P2PEngine {
     if (!state) return;
     peer.statusFromChannel = true;
     peer.isStreaming = !!state.s;
+    peer.screenNative = peer.isStreaming ? state.n ?? null : null;
     peer.micMuted = !!state.m;
     peer.deafened = !!state.d;
     peer.cameraOn = !!state.c;
@@ -1773,7 +1788,11 @@ export class P2PEngine {
     if (peer.micMuted !== !!state.m || peer.deafened !== !!state.d) {
       this.applyVoiceState(peer, { micMuted: !!state.m, deafened: !!state.d, speaking: false, camera: !!state.c });
     }
-    if (peer.isStreaming !== !!state.s) this.applyScreenStatus(peer, !!state.s);
+    const streaming = !!state.s;
+    const native = streaming ? state.n ?? null : null;
+    if (peer.isStreaming !== streaming || peer.screenNative !== native) {
+      this.applyScreenStatus(peer, streaming, native);
+    }
     const ids = Array.isArray(state.w) ? state.w : [];
     if (ids.join(',') !== [...peer.watching].join(',')) this.applyWatching(peer, ids);
   }
@@ -2197,7 +2216,7 @@ export class P2PEngine {
       this.attachLocalTracks(peer);
       if (peer.status === 'connected') this.applyVideoEncoding(peer);
     }
-    this.broadcast({ type: 'screen_status', streaming: true, hasAudio: stream.getAudioTracks().length > 0 });
+    this.broadcast(this.screenStatus());
     this.startPreviews();
     this.onLocalStream(stream);
     this.notifyPeersUpdate();
@@ -2285,7 +2304,7 @@ export class P2PEngine {
       track.stop();
     }
     for (const peer of this.peers.values()) this.attachLocalTracks(peer);
-    this.broadcast({ type: 'screen_status', streaming: false });
+    this.broadcast(this.screenStatus());
     this.onScreenShareEnded();
     this.log('Compartilhamento de tela encerrado.');
     this.notifyPeersUpdate();
@@ -2947,6 +2966,7 @@ export class P2PEngine {
     }
 
     return {
+      native: peer.screenNative ?? null,
       video: v && {
         codec: codecOf(video, v),
         width: v.frameWidth || null,

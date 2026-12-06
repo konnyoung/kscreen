@@ -804,6 +804,7 @@ export class KScreenEngine extends P2PEngine {
       screenAudioTrack: null,
       micTrack: null,
       isStreaming: false,
+      screenNative: null,
       remoteHasAudio: false,
       micMuted: true,
       deafened: false,
@@ -951,7 +952,7 @@ export class KScreenEngine extends P2PEngine {
 
   // The new peer starts with what the P2P one knew and played.
   sfuAdoptMesh(peer, mesh) {
-    for (const key of ['isStreaming', 'statusFromChannel', 'remoteHasAudio', 'micMuted', 'deafened', 'speaking', 'cameraOn', 'preview']) peer[key] = mesh[key];
+    for (const key of ['isStreaming', 'screenNative', 'statusFromChannel', 'remoteHasAudio', 'micMuted', 'deafened', 'speaking', 'cameraOn', 'preview']) peer[key] = mesh[key];
     peer.watching = new Set(mesh.watching);
     const t = mesh.transceivers;
     const seeded = {

@@ -389,7 +389,12 @@ fn record(
                     awaiting_frame_since = now;
                 }
                 crate::diag::stage(crate::diag::Stage::Capture);
-                capture.latest(&mut current_frame)?;
+                if capture.latest(&mut current_frame)? {
+                    needs_idr = true;
+                    for layer in &mut layers[..layer_count] {
+                        layer.needs_idr = true;
+                    }
+                }
                 crate::diag::stage(crate::diag::Stage::Capture);
             }
             let source = capture.size();

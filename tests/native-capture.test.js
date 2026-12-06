@@ -303,3 +303,33 @@ test('SFU layers: the browser allocation goes to the original first', async () =
     { type: 'bitrate', layer: 2, bitrate: 1_200_000 }
   ]);
 });
+
+test('the viewer stats report native and standard capture through the control channel and room state', async () => {
+  const stream = { getAudioTracks: () => [] };
+  const sender = Object.assign(Object.create(KScreenEngine.prototype), {
+    localStream: stream,
+    nativeCapture: { stream },
+    watching: new Set()
+  });
+  const peer = { id: 'streamer', isStreaming: true, micMuted: false, deafened: false, watching: new Set() };
+  const viewer = Object.assign(Object.create(KScreenEngine.prototype), {
+    peers: new Map([[peer.id, peer]]),
+    notifyPeersUpdate() {},
+    nerdReports: async () => ({})
+  });
+
+  const channel = {};
+  viewer.setupDataChannel(peer, channel);
+  channel.onmessage({ data: JSON.stringify(sender.screenStatus()) });
+  assert.equal((await viewer.nerdStats(peer.id)).native, true);
+  assert.equal(sender.localState().n, true);
+
+  sender.localStream = { ...stream };
+  channel.onmessage({ data: JSON.stringify(sender.screenStatus()) });
+  assert.equal((await viewer.nerdStats(peer.id)).native, false);
+
+  viewer.applyServerState(peer, { ...sender.localState(), n: true });
+  assert.equal((await viewer.nerdStats(peer.id)).native, true);
+  viewer.applyServerState(peer, { ...sender.localState(), n: undefined });
+  assert.equal((await viewer.nerdStats(peer.id)).native, null);
+});

@@ -177,6 +177,7 @@ function cleanPeerState(raw) {
     v: Number.isFinite(data.v) ? data.v : 0,
     s: !!data.s, // streaming
     a: !!data.a, // stream has audio
+    n: data.s && typeof data.n === 'boolean' ? data.n : null, // native screen capture
     m: data.m !== false, // mic muted
     d: !!data.d, // deafened
     c: !!data.c, // camera on

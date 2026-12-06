@@ -502,6 +502,13 @@ impl DisplayCapture {
         })
     }
 
+    // The driver may be stuck in QueryOutput. Retiring this backend must not block the
+    // recording thread. The worker owns its own device and frees it when it exits.
+    pub fn retire(&mut self) {
+        self.shared.stop.store(true, Ordering::Relaxed);
+        self.thread.take();
+    }
+
     // The newest captured picture since the last call, if any: a texture of our own, already
     // written on the GPU.
     pub fn latest(&mut self) -> Result<Option<ID3D11Texture2D>> {

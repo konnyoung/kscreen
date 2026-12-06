@@ -547,6 +547,7 @@ function setRoomInUrl(roomId) {
 
 function updateNavigation() {
   const isInRoom = !!engine.activeRoomId;
+  if (!isInRoom) showReleaseUpdate();
   roomChat.setRoom(isInRoom && currentUser ? engine.activeRoomId : null);
   // Desktop app: the title bar shows the room code (and a lock for rooms with a password).
   window.kscreenDesktop?.roomState?.({ room: isInRoom ? engine.activeRoomId : null, locked: isInRoom && !!engine.roomLocked });
@@ -825,6 +826,34 @@ function settleConfirm(result) {
 $('confirm-modal-ok')?.addEventListener('click', () => settleConfirm(true));
 $('confirm-modal-cancel')?.addEventListener('click', () => settleConfirm(false));
 confirmModal?.addEventListener('pointerdown', (e) => { if (e.target === confirmModal) settleConfirm(false); });
+
+const updateModal = $('update-modal');
+let releaseUpdate = null;
+function showReleaseUpdate() {
+  if (!releaseUpdate || engine.activeRoomId || !updateModal.classList.contains('hidden')) return;
+  $('update-modal-message').textContent = tr(`A versão ${releaseUpdate.version} está disponível. Manter o aplicativo atualizado pode resolver bugs e melhorar a estabilidade :D`);
+  openModal(updateModal, $('update-modal-open'));
+}
+
+function dismissReleaseUpdate() {
+  releaseUpdate = null;
+  closeModal(updateModal);
+}
+
+$('update-modal-later').addEventListener('click', dismissReleaseUpdate);
+$('update-modal-open').addEventListener('click', () => {
+  if (releaseUpdate) window.kscreenDesktop?.openExternal?.(releaseUpdate.url);
+  dismissReleaseUpdate();
+});
+updateModal.addEventListener('pointerdown', (event) => {
+  if (event.target === updateModal) dismissReleaseUpdate();
+});
+updateModal.addEventListener('keydown', (event) => {
+  if (event.key === 'Escape') {
+    event.stopPropagation();
+    dismissReleaseUpdate();
+  }
+});
 
 // Recent room settings (code, password, limit), per account and only in this browser:
 // one click in the "Nova sala" modal fills the form like last time. Pinned ones (up to 3)
@@ -3229,9 +3258,13 @@ function placeNerdStats() {
   nerdPanel.style.top = `${top}px`;
 }
 
-// Thumbnail: what tells a good stream from a bad one, in two or three short lines.
+function nerdNativeValue(stats) {
+  return stats.native == null ? null : tr(stats.native ? 'Sim' : 'Não');
+}
+
+// Thumbnail: a few short lines with the stream's main stats.
 function renderNerdSummary(s) {
-  if (!s || (!s.video && !s.audio)) return `<div class="nerd-wait">${escapeHtml(tr('Sem dados ainda.'))}</div>`;
+  if (!s || (!s.video && !s.audio && s.native == null)) return `<div class="nerd-wait">${escapeHtml(tr('Sem dados ainda.'))}</div>`;
   const v = s.video || {};
   const c = s.connection || {};
   const has = (x) => x !== null && x !== undefined && x !== '';
@@ -3243,12 +3276,12 @@ function renderNerdSummary(s) {
   return [
     line(v.width ? `${v.width}×${v.height}` : null, has(v.fps) ? `${v.fps} FPS` : null, mbps(v.kbps)),
     line(v.codec?.split(' · ')[0], has(v.lossPct) ? `${tr('perda')} ${v.lossPct}%` : null, has(v.bufferMs) ? `buffer ${Math.round(v.bufferMs)} ms` : null),
-    line(c.route, c.layer ? `${tr('camada')} ${tr(c.layer)}` : null, has(c.rttMs) ? `RTT ${c.rttMs} ms` : null)
+    line(s.native == null ? null : `${tr('Nativo')}: ${nerdNativeValue(s)}`, c.route, c.layer ? `${tr('camada')} ${tr(c.layer)}` : null, has(c.rttMs) ? `RTT ${c.rttMs} ms` : null)
   ].join('');
 }
 
 function renderNerdStats(s) {
-  if (!s || (!s.video && !s.audio)) return `<div class="nerd-wait">${escapeHtml(tr('Sem dados da transmissão ainda.'))}</div>`;
+  if (!s || (!s.video && !s.audio && s.native == null)) return `<div class="nerd-wait">${escapeHtml(tr('Sem dados da transmissão ainda.'))}</div>`;
   const has = (v) => v !== null && v !== undefined && v !== '';
   const mbps = (kbps) => (!has(kbps) ? null : kbps >= 1000 ? `${(kbps / 1000).toFixed(1)} Mbps` : `${kbps} kbps`);
   const ms = (v) => (has(v) ? `${v} ms` : null);
@@ -3266,6 +3299,7 @@ function renderNerdStats(s) {
   const c = s.connection || {};
   return [
     section('Vídeo', [
+      ['Nativo', nerdNativeValue(s)],
       ['Resolução', v.width ? `${v.width}×${v.height}` : null],
       ['Quadros por segundo', v.fps],
       ['Bitrate', mbps(v.kbps)],
@@ -5459,3 +5493,11 @@ fetchCurrentUser().then((user) => {
   updateNavigation();
   joinFromUrl();
 });
+if (window.kscreenDesktop?.info) {
+  window.kscreenDesktop.info().then(async (desktop) => {
+    if (!desktop?.version) return;
+    const { checkForRelease } = await import('./release-update.js');
+    releaseUpdate = await checkForRelease(desktop.version);
+    showReleaseUpdate();
+  }).catch(() => {});
+}
