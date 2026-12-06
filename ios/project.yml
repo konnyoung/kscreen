@@ -1,0 +1,34 @@
+name: KScreen
+options:
+  deploymentTarget:
+    iOS: "16.0"
+targets:
+  KScreen:
+    type: application
+    platform: iOS
+    sources:
+      - KScreen
+    info:
+      path: build/KScreen-Info.plist
+      properties:
+        CFBundleDisplayName: kScreen
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        UILaunchScreen: {}
+        UIBackgroundModes:
+          - screen-capture
+        NSScreenCaptureUsageDescription: O kScreen usa a tela para verificar a captura de vídeo no iPhone.
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: br.com.kennyy.kscreen.ios
+        MARKETING_VERSION: "0.1.0"
+        CURRENT_PROJECT_VERSION: "1"
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        SWIFT_VERSION: "5.0"
+        OTHER_LDFLAGS: "$(inherited) -weak_framework ScreenCaptureKit"
+        TARGETED_DEVICE_FAMILY: "1,2"
+schemes:
+  KScreen:
+    build:
+      targets:
+        KScreen: all
