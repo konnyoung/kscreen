@@ -1134,12 +1134,16 @@ html, body {
   background: #e03251;
 }
 
-.home-link-source {
+.home-link-app {
   background: #23272F;
 }
 
-.home-link-source:hover {
+.home-link-app:hover {
   background: #2C313A;
+}
+
+.home-link-app.hidden {
+  display: none;
 }
 
 .room-lock-icon {

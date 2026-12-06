@@ -5481,6 +5481,23 @@ nativeVideoReady = (async () => {
   settings.refresh('share');
 })().catch(() => {});
 
+// Browser only: offer the app for this system (the latest GitHub release has Windows, Linux and
+// Android builds). Inside the desktop or Android app the button stays hidden.
+(() => {
+  const link = $('home-app-link');
+  if (!link || window.kscreenDesktop || isAndroidApp) return;
+  const ua = navigator.userAgent;
+  const platform = /android/i.test(ua) ? 'android'
+    : /windows/i.test(ua) ? 'windows'
+    : /linux/i.test(ua) && !/cros/i.test(ua) ? 'linux'
+    : null;
+  if (!platform) return;
+  const names = { windows: 'Windows', linux: 'Linux', android: 'Android' };
+  link.querySelectorAll('.home-app-icon').forEach((icon) => { icon.style.display = icon.dataset.platform === platform ? '' : 'none'; });
+  $('home-app-label').textContent = `App para ${names[platform]}`;
+  link.classList.remove('hidden');
+})();
+
 $('btn-home-settings')?.addEventListener('click', () => settings.open());
 $('btn-room-settings')?.addEventListener('click', () => settings.open());
 $('share-menu-settings')?.addEventListener('click', () => {
