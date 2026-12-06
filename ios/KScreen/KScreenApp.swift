@@ -45,21 +45,21 @@ private struct RoomView: View {
                     case .reconnecting:
                         ProgressView("Reconectando ao servidor de mídia")
                     case .ready:
-                        if session.changingShare {
-                            ProgressView("Aguarde")
-                        } else {
-                            Button {
-                                Task { await session.toggleShare() }
-                            } label: {
-                                Label(
-                                    session.sharing ? "Parar transmissão" : "Transmitir tela",
-                                    systemImage: session.sharing ? "stop.circle" : "rectangle.on.rectangle"
-                                )
-                            }
-                            if #unavailable(iOS 27.0) {
-                                Text("Seu iOS transmite apenas a tela do kScreen enquanto o app está aberto.")
-                                    .foregroundStyle(.secondary)
-                            }
+                        if #unavailable(iOS 27.0) {
+                            Text("Seu iOS transmite apenas a tela do kScreen enquanto o app está aberto.")
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    if session.changingShare {
+                        ProgressView("Aguarde")
+                    } else if session.sharing || session.media == .ready {
+                        Button {
+                            Task { await session.toggleShare() }
+                        } label: {
+                            Label(
+                                session.sharing ? "Parar transmissão" : "Transmitir tela",
+                                systemImage: session.sharing ? "stop.circle" : "rectangle.on.rectangle"
+                            )
                         }
                     }
                 }

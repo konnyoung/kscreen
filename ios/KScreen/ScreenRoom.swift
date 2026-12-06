@@ -63,7 +63,7 @@ final class ScreenRoom: ObservableObject {
     }
 
     func toggleShare() async {
-        guard media == .ready, let room = liveKitRoom, !changingShare else { return }
+        guard sharing || media == .ready, let room = liveKitRoom, !changingShare else { return }
         changingShare = true
         message = nil
         defer { changingShare = false }
@@ -191,7 +191,9 @@ final class ScreenRoom: ObservableObject {
 
     private func refreshPublication() {
         guard !changingShare else { return }
-        sharing = liveKitRoom?.localParticipant.getTrackPublication(source: .screenShareVideo) != nil
+        sharing = liveKitRoom?.localParticipant.videoTracks.contains {
+            $0.source == .screenShareVideo && !$0.isMuted
+        } ?? false
     }
 
     private func disconnectMedia() async {
