@@ -2,12 +2,18 @@ name: KScreen
 options:
   deploymentTarget:
     iOS: "16.0"
+packages:
+  LiveKit:
+    url: https://github.com/livekit/client-sdk-swift
+    exactVersion: 2.20.1
 targets:
   KScreen:
     type: application
     platform: iOS
     sources:
       - KScreen
+    dependencies:
+      - package: LiveKit
     info:
       path: build/KScreen-Info.plist
       properties:
@@ -17,12 +23,12 @@ targets:
         UILaunchScreen: {}
         UIBackgroundModes:
           - screen-capture
-        NSScreenCaptureUsageDescription: O kScreen usa a tela para verificar a captura de vídeo no iPhone.
+        NSScreenCaptureUsageDescription: O kScreen captura a tela para transmiti-la aos espectadores da sala quando você autoriza.
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: br.com.kennyy.kscreen.ios
-        MARKETING_VERSION: "0.1.0"
-        CURRENT_PROJECT_VERSION: "1"
+        MARKETING_VERSION: "0.2.0"
+        CURRENT_PROJECT_VERSION: "2"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         SWIFT_VERSION: "5.0"
         OTHER_LDFLAGS: "$(inherited) -weak_framework ScreenCaptureKit"
