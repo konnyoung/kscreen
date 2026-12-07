@@ -38,30 +38,46 @@ function createPortalShortcuts({ appId, connect = () => require('./dbus-lite').s
   const portalCall = (iface, member, signature, body) => bus.call({ destination: PORTAL, path: PORTAL_PATH, interface: iface, member, signature, body });
 
   // Portal calls answer through a Request object's Response signal, subscribed before the call.
+  // Holds its own reference to the connection: `bus` is shared and goes null when the connection
+  // closes, and a timer that ran later with it crashed the main process ("reading 'off'").
   async function request(call) {
+    const conn = bus;
     const token = `kscreen${process.pid}_${++seq}`;
-    const sender = bus.name.slice(1).replace(/\./g, '_');
+    const sender = conn.name.slice(1).replace(/\./g, '_');
     const path = `${PORTAL_PATH}/request/${sender}/${token}`;
-    await bus.addMatch(`type='signal',interface='${REQUEST}',member='Response',path='${path}'`);
+    await conn.addMatch(`type='signal',interface='${REQUEST}',member='Response',path='${path}'`);
+    let settle = () => {};
     const response = new Promise((resolve, reject) => {
-      const timer = setTimeout(() => { bus.off('signal', onSignal); reject(new Error('portal timeout')); }, 120_000);
-      function onSignal(msg) {
-        if (msg.path !== path || msg.member !== 'Response') return;
+      const done = (fn, value) => {
         clearTimeout(timer);
-        bus.off('signal', onSignal);
-        resolve(msg.body);
+        conn.off('signal', onSignal);
+        conn.off('close', onClose);
+        fn(value);
+      };
+      const timer = setTimeout(() => done(reject, new Error('portal timeout')), 120_000);
+      function onSignal(msg) {
+        if (msg.path === path && msg.member === 'Response') done(resolve, msg.body);
       }
-      bus.on('signal', onSignal);
+      function onClose() { done(reject, new Error('conexão com o portal fechada')); }
+      settle = (err) => done(reject, err);
+      conn.on('signal', onSignal);
+      conn.on('close', onClose);
     });
-    await call(token);
+    response.catch(() => {}); // a failed call below rejects for us; avoid an unhandled rejection
+    try { await call(token); } catch (err) { settle(err); throw err; }
     const [code, results] = await response;
     if (code !== 0) throw new Error(code === 1 ? 'cancelado' : 'recusado pelo portal');
     return results;
   }
 
   async function start() {
-    bus = await connect();
-    bus.on('close', () => { bus = null; session = null; starting = null; bound.clear(); });
+    const conn = await connect();
+    bus = conn;
+    // Only the current connection resets state: an old one closing late must not wipe a new one.
+    conn.on('close', () => {
+      if (bus !== conn) return;
+      bus = null; session = null; starting = null; bound.clear();
+    });
     // Host (non-Flatpak) apps tell the portal who they are first; inside Flatpak the sandbox
     // already says it and this fails harmlessly.
     try { await portalCall('org.freedesktop.host.portal.Registry', 'Register', 'sa{sv}', [appId, {}]); } catch { /* flatpak or old portal */ }
