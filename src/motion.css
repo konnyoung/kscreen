@@ -1,0 +1,156 @@
+/* ==========================================================================
+   MOTION (src/motion.js): Discord-mobile-like springs for screens, modals,
+   settings, chat, tiles and toasts. Exits are played by motion.js, which keeps
+   a closing element on screen (class .m-leave) until its animation ends.
+   `:root` in front of the selectors makes these win over style.css whatever
+   the order the bundler puts the files in.
+   ========================================================================== */
+
+:root {
+  /* Damped springs sampled into linear(): ~4% overshoot, and one without overshoot */
+  --m-spring: linear(0, 0.0562, 0.1868, 0.3479, 0.5102, 0.6565, 0.7783, 0.873, 0.942, 0.9887, 1.0174, 1.0325, 1.0381, 1.0374, 1.0332, 1.0272, 1.0209, 1.015, 1.01, 1.006, 1.003, 1.001, 0.9996, 0.9989, 0.9986, 0.9985, 0.9987, 0.9989, 0.9991, 0.9993, 1);
+  --m-smooth: linear(0, 0.0754, 0.2275, 0.3908, 0.5372, 0.6575, 0.7513, 0.8222, 0.8743, 0.912, 0.9389, 0.9579, 0.9711, 0.9803, 0.9866, 0.9909, 0.9939, 0.9959, 0.9972, 0.9982, 0.9988, 0.9992, 0.9995, 0.9996, 1);
+  --m-out: cubic-bezier(0.4, 0, 1, 1);
+  --m-enter: 0.48s;
+  --m-leave: 0.18s;
+}
+/* Browsers without linear(): a close cubic-bezier */
+@supports not (transition-timing-function: linear(0, 1)) {
+  :root {
+    --m-spring: cubic-bezier(0.34, 1.36, 0.64, 1);
+    --m-smooth: cubic-bezier(0.16, 1, 0.3, 1);
+  }
+}
+
+@keyframes m-fade-in { from { opacity: 0; } to { opacity: 1; } }
+@keyframes m-fade-out { from { opacity: 1; } to { opacity: 0; } }
+@keyframes m-rise-in { from { opacity: 0; transform: translateY(18px); } to { opacity: 1; transform: none; } }
+@keyframes m-zoom-in { from { opacity: 0; transform: scale(1.04); } to { opacity: 1; transform: none; } }
+@keyframes m-push-in { from { transform: translateX(100%); } to { transform: none; } }
+@keyframes m-push-out { from { transform: none; } to { transform: translateX(100%); } }
+@keyframes m-slide-in { from { opacity: 0; transform: translateX(28px); } to { opacity: 1; transform: none; } }
+@keyframes m-slide-out { from { opacity: 1; transform: none; } to { opacity: 0; transform: translateX(28px); } }
+@keyframes m-drop-in { from { opacity: 0; transform: translateY(-14px); } to { opacity: 1; transform: none; } }
+@keyframes m-msg-in { from { opacity: 0; } to { opacity: 1; } }
+@keyframes m-tile-in { from { opacity: 0; scale: 0.86; } to { opacity: 1; scale: 1; } }
+@keyframes m-badge-in { 0% { scale: 0.3; } 100% { scale: 1; } }
+
+/* ---- screens -------------------------------------------------------------------------------- */
+
+/* Room: the call zooms in from slightly larger (Discord joining a call), the header drops in
+   and the dock rises from the bottom. The dock is centered with translateX, so it moves with
+   `translate` instead of `transform`. */
+:root .kennyy-stage:not(.hidden) { animation: m-zoom-in 0.5s var(--m-smooth) both; }
+:root .kennyy-topbar:not(.hidden) { animation: m-drop-in 0.5s var(--m-smooth) 0.06s both; }
+@keyframes m-dock-in { from { opacity: 0; translate: 0 40px; } to { opacity: 1; translate: 0 0; } }
+:root .kennyy-dock-wrapper:not(.hidden) { animation: m-dock-in 0.6s var(--m-spring) 0.1s both; }
+
+/* Grid -> focus: the clicked card merges into the big one (motion.js) and the strip of the
+   others rises from the bottom */
+:root .stage-spotlight-view:not(.hidden) .participants-strip { animation: m-rise-in 0.5s var(--m-spring) 0.05s both; }
+
+/* ---- tiles ---------------------------------------------------------------------------------- */
+
+/* Someone joins: their tile pops in (motion.js adds .m-tile-new, staggered) */
+.m-tile-new { animation: m-tile-in 0.5s var(--m-spring) var(--m-delay, 0s) both; }
+
+/* While cards glide (motion.js) nothing clips them. min-size 0 keeps the boxes the size they
+   had with overflow hidden, so the layout doesn't move under the animation. */
+body.m-gliding .kennyy-stage,
+body.m-gliding .stage-spotlight-view,
+body.m-gliding .stage-grid-view:not(.m-scrolls),
+body.m-gliding .participants-strip:not(.m-scrolls) { overflow: visible !important; min-width: 0; min-height: 0; }
+/* The grid's scrollbar band (scrollbar-gutter: stable) goes away with its overflow: keep its
+   width as padding so the cards don't move (motion.js measures it) */
+body.m-gliding .stage-grid-view:not(.m-scrolls) { padding-inline-end: var(--m-gutter, 0px); }
+
+/* Speaking ring fades instead of blinking */
+:root .grid-participant-card,
+:root .strip-participant-card,
+:root .spotlight-main-card { transition-property: outline-color, border-color, background-color, box-shadow, opacity, transform, filter; transition-duration: 0.18s; }
+
+/* ---- modals --------------------------------------------------------------------------------- */
+
+/* They grow out of the center with a spring and shrink back into it */
+@keyframes m-modal-in { from { opacity: 0; transform: scale(0.86); } to { opacity: 1; transform: none; } }
+@keyframes m-modal-out { from { opacity: 1; transform: none; } to { opacity: 0; transform: scale(0.9); } }
+:root .modal-backdrop:not(.hidden) { animation: m-fade-in 0.22s ease-out both; }
+:root .modal-backdrop:not(.hidden) .plm-modal { animation: m-modal-in var(--m-enter) var(--m-spring) both; }
+:root .modal-backdrop.m-leave { animation: m-fade-out var(--m-leave) ease-in both; }
+:root .modal-backdrop.m-leave .plm-modal { animation: m-modal-out var(--m-leave) var(--m-out) both; }
+
+/* ---- settings ------------------------------------------------------------------------------- */
+
+:root .set-backdrop:not(.hidden) { animation: m-fade-in 0.22s ease-out both; }
+:root .set-backdrop:not(.hidden) .set-shell { animation: m-modal-in 0.5s var(--m-spring) both; }
+:root .set-backdrop.m-leave { animation: m-fade-out 0.2s ease-in both; }
+:root .set-backdrop.m-leave .set-shell { animation: m-modal-out 0.2s var(--m-out) both; }
+
+@media (max-width: 760px) {
+  /* Phones: the window pushes in from the right and leaves the same way */
+  :root .set-backdrop:not(.hidden) .set-shell { animation: m-push-in 0.46s var(--m-smooth) both; }
+  :root .set-backdrop.m-leave .set-shell { animation: m-push-out 0.24s var(--m-out) both; }
+  /* List -> page: the list slides only part of the way and dims (iOS / Discord parallax) */
+  :root .set-side,
+  :root .set-main { transition: transform 0.46s var(--m-smooth), filter 0.46s var(--m-smooth); }
+  :root .set-shell.show-page .set-side { transform: translateX(-30%); filter: brightness(0.55); }
+  :root .set-shell .set-main { position: relative; z-index: 1; background: var(--set-main); }
+  :root .set-shell.show-page .set-main { transform: translateX(-100%); box-shadow: -12px 0 32px rgba(0, 0, 0, 0.45); }
+}
+
+/* ---- chat ----------------------------------------------------------------------------------- */
+
+:root body.chat-open .chat-panel { animation: m-slide-in 0.42s var(--m-smooth) both; }
+:root body.m-chat-leave .chat-panel { display: flex; animation: m-slide-out var(--m-leave) var(--m-out) both; pointer-events: none; }
+@media (max-width: 760px) {
+  :root body.chat-open .chat-panel { animation: m-push-in 0.44s var(--m-smooth) both; }
+  :root body.m-chat-leave .chat-panel { animation: m-push-out 0.24s var(--m-out) both; }
+}
+
+/* iMessage: when a message arrives every message slides up together, by --m-shift (animated
+   by motion.js). The list clips them so the slide never changes the scroll area. */
+@property --m-shift { syntax: '<length>'; inherits: true; initial-value: 0px; }
+.chat-list.m-shifting { overflow: clip; }
+.chat-list.m-shifting > * { translate: 0 var(--m-shift); }
+
+/* A message that just arrived fades in while the list slides up (motion.js) */
+.chat-msg.m-msg-new { animation: m-msg-in 0.32s ease-out both; }
+
+/* Unread badge on the chat button pops when it appears */
+:root .chat-badge:not(.hidden) { animation: m-badge-in 0.45s var(--m-spring) both; }
+
+/* ---- image viewer --------------------------------------------------------------------------- */
+
+/* The backdrop darkens while the picture grows out of the chat (motion.js), and clears as it
+   shrinks back */
+@keyframes m-lb-in { from { background-color: rgba(0, 0, 0, 0); } }
+@keyframes m-lb-out { to { background-color: rgba(0, 0, 0, 0); } }
+:root .chat-lightbox:not(.hidden) { animation: m-lb-in 0.3s ease-out both; }
+:root .chat-lightbox:not(.hidden) .chat-lightbox-open { animation: m-fade-in 0.25s ease-out 0.15s both; }
+:root .chat-lightbox.m-leave { animation: m-lb-out 0.3s ease-in both; }
+:root .chat-lightbox.m-leave .chat-lightbox-open { animation: m-fade-out 0.12s ease-in both; }
+/* Springs back into the window when a zoomed drag went past the edge */
+:root .chat-lightbox img { transition: transform 0.35s var(--m-smooth); }
+
+/* ---- toasts --------------------------------------------------------------------------------- */
+
+@keyframes m-toast-in {
+  from { opacity: 0; transform: translateY(22px) scale(0.9); }
+  to { opacity: 1; transform: none; }
+}
+:root .toast { animation: m-toast-in 0.5s var(--m-spring) forwards; }
+:root .toast.leaving { transition: opacity 0.18s var(--m-out), transform 0.18s var(--m-out); }
+
+/* ---- press feedback ------------------------------------------------------------------------- */
+
+/* motion.js does the press with the `scale` property (springs back on release); the old
+   :active transforms would add up with it. */
+:root :is(.btn-discord, .btn-guest, .home-create-btn, .home-ok-btn, .home-link-btn, .watch-stream-btn):active { transform: none; }
+
+/* ---- leaving -------------------------------------------------------------------------------- */
+
+.m-leave { pointer-events: none !important; }
+
+@media (prefers-reduced-motion: reduce) {
+  .m-tile-new, .chat-msg.m-msg-new { animation: none; }
+}

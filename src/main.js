@@ -10,6 +10,7 @@ import { initSettings } from './settings.js';
 import { openProfile, closeProfile } from './profile.js';
 import { RoomChat, chatBadge } from './chat.js';
 import { initSliderTips } from './slider-tip.js';
+import { initMotion } from './motion.js';
 import { P2PFiles } from './p2p-files.js';
 import { openColorPicker, closeColorPicker } from './color-picker.js';
 import { initP2PAvatars, resolveP2PAvatar, saveLocalAvatar, parseP2PAvatar, isSpinnerAvatar } from './p2p-avatars.js';
@@ -41,6 +42,7 @@ function setButtonBusy(button, busy) {
 // System language: English unless the system is in Portuguese (see i18n.js).
 startTranslating();
 initSliderTips();
+initMotion();
 
 // Color Palette for Participant Cards
 const PARTICIPANT_COLORS = [
@@ -2277,8 +2279,15 @@ spotlightVideo?.addEventListener('loadedmetadata', onVideoResolutionChange);
 spotlightVideo?.addEventListener('playing', onVideoResolutionChange);
 window.addEventListener('resize', scheduleLayout);
 if ('ResizeObserver' in window && stageSpotlightView) {
-  // Observes the container, not the card, so resizing the card can't feed back into itself.
-  new ResizeObserver(scheduleLayout).observe(stageSpotlightView);
+  // Observes the containers, not the cards, so resizing a card can't feed back into itself.
+  // The stage also changes size without a window resize (the chat opening or closing): lay
+  // out right here, before that frame is painted, so the cards never show at the old size.
+  const stageObserver = new ResizeObserver(() => {
+    layoutGrid();
+    fitSpotlight();
+  });
+  stageObserver.observe(stageSpotlightView);
+  if (kennyyStage) stageObserver.observe(kennyyStage);
 }
 // Safety net: re-check once a second while a screen is focused.
 setInterval(() => {

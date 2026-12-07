@@ -512,6 +512,24 @@ export class RoomChat {
       el.lightbox.classList.toggle('zoomed', lb.scale > 1);
     };
     this.resetLightboxZoom = () => { Object.assign(lb, { scale: 1, x: 0, y: 0, drag: null }); paintLb(); };
+    // Where a zoomed image may go: a picture bigger than the window always covers it (no empty
+    // band at an edge), a smaller one stays whole inside it. Past that, a drag only stretches a
+    // little (rubber band) and springs back on release. offsetLeft/Top: the unzoomed place.
+    const lbBounds = () => {
+      const w = lbImg.offsetWidth * lb.scale;
+      const h = lbImg.offsetHeight * lb.scale;
+      const a = -lbImg.offsetLeft;
+      const b = innerWidth - lbImg.offsetLeft - w;
+      const c = -lbImg.offsetTop;
+      const d = innerHeight - lbImg.offsetTop - h;
+      return { minX: Math.min(a, b), maxX: Math.max(a, b), minY: Math.min(c, d), maxY: Math.max(c, d) };
+    };
+    const clampLb = () => {
+      const k = lbBounds();
+      lb.x = Math.min(k.maxX, Math.max(k.minX, lb.x));
+      lb.y = Math.min(k.maxY, Math.max(k.minY, lb.y));
+    };
+    const rubber = (v, min, max) => (v < min ? min - (min - v) * 0.3 : v > max ? max + (v - max) * 0.3 : v);
     lbImg.addEventListener('pointerdown', (e) => {
       if (e.button !== 0) return;
       e.preventDefault();
@@ -525,12 +543,17 @@ export class RoomChat {
       const dy = e.clientY - lb.drag.sy;
       if (Math.abs(dx) + Math.abs(dy) > 4) lb.moved = true;
       if (lb.scale > 1 && lb.moved) {
-        lb.x = lb.drag.x + dx;
-        lb.y = lb.drag.y + dy;
+        const k = lbBounds();
+        lb.x = rubber(lb.drag.x + dx, k.minX, k.maxX);
+        lb.y = rubber(lb.drag.y + dy, k.minY, k.maxY);
         paintLb();
       }
     });
-    const lbEnd = (e) => { if (lb.drag && e.pointerId === lb.drag.id) lb.drag = null; };
+    const lbEnd = (e) => {
+      if (!lb.drag || e.pointerId !== lb.drag.id) return;
+      lb.drag = null;
+      if (lb.scale > 1) { clampLb(); paintLb(); } // springs back (CSS transition) if stretched
+    };
     lbImg.addEventListener('pointerup', lbEnd);
     lbImg.addEventListener('pointercancel', lbEnd);
     lbImg.addEventListener('click', (e) => {
@@ -546,6 +569,7 @@ export class RoomChat {
       lb.scale = next;
       lb.x = px - px * next;
       lb.y = py - py * next;
+      clampLb(); // zooming near an edge must not open an empty band either
       paintLb();
     });
     el.lightbox.addEventListener('click', (e) => {
