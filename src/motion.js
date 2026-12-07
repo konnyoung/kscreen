@@ -191,7 +191,8 @@ function watchChatList() {
 
 const TILE = '.grid-participant-card, .strip-participant-card';
 const layouts = new WeakMap(); // card -> where layout puts it (viewport, without our animation)
-const flips = new WeakMap();   // card -> its running glide
+const flips = new WeakMap();   // card -> its running glide (the move)
+const scaleFlips = new WeakMap(); // card -> the scale half of that glide
 let gridView = null;
 let strip = null;
 let spotView = null;
@@ -200,23 +201,34 @@ let skipFlipUntil = 0;
 
 const shown = el => !!el && el.offsetParent !== null;
 
+// main.js centers an incomplete last row with an inline `translate` on those cards. Our glide
+// adds to it (composite: 'add') and every measure counts it, or the card would glide to the
+// left-aligned place and jump to the center when the glide ends.
+function baseTranslate(el) {
+  const t = el.style.translate;
+  return { x: px(t, 0), y: px(t, 1) };
+}
+
 function flipOffset(el) {
   const a = flips.get(el);
   if (!a || a.playState !== 'running') return null;
   const cs = getComputedStyle(el);
+  const base = baseTranslate(el);
   const sx = cs.scale === 'none' ? 1 : px(cs.scale, 0) || 1;
   const sy = cs.scale === 'none' ? 1 : (cs.scale.includes(' ') ? px(cs.scale, 1) : sx) || 1;
-  return { tx: px(cs.translate, 0), ty: px(cs.translate, 1), sx, sy };
+  return { tx: px(cs.translate, 0) - base.x, ty: px(cs.translate, 1) - base.y, sx, sy };
 }
 
 // Where layout puts the card, from offsets: unlike getBoundingClientRect this ignores every
-// transform (our glide, the join pop, the press, the stage zooming in).
+// transform (our glide, the join pop, the press, the stage zooming in), except main.js's own
+// centering translate, which is part of the layout.
 function layoutRect(el) {
   let left = 0;
   let top = 0;
   for (let n = el; n; n = n.offsetParent) { left += n.offsetLeft; top += n.offsetTop; }
   for (let p = el.parentElement; p && p !== document.body; p = p.parentElement) { left -= p.scrollLeft; top -= p.scrollTop; }
-  return { left, top, width: el.offsetWidth, height: el.offsetHeight };
+  const base = baseTranslate(el);
+  return { left: left + base.x, top: top + base.y, width: el.offsetWidth, height: el.offsetHeight };
 }
 
 // Where the card is on screen right now, from its last layout and its running glide.
@@ -234,12 +246,17 @@ function glide(el, from, to, { duration = 480, easing = SMOOTH } = {}) {
   const sy = from.height / to.height;
   if (Math.abs(dx) < 0.5 && Math.abs(dy) < 0.5 && Math.abs(sx - 1) < 0.005 && Math.abs(sy - 1) < 0.005) return;
   flips.get(el)?.cancel();
+  scaleFlips.get(el)?.cancel();
   startGliding();
-  const a = el.animate([
-    { translate: `${dx}px ${dy}px`, scale: `${sx} ${sy}`, transformOrigin: '0 0' },
-    { translate: '0px 0px', scale: '1 1', transformOrigin: '0 0' },
+  // Two animations: the move adds to main.js's centering translate; the scale (and its origin,
+  // which must not be added to the card's own) replaces.
+  const a = el.animate([{ translate: `${dx}px ${dy}px` }, { translate: '0px 0px' }], { duration, easing, composite: 'add' });
+  const b = el.animate([
+    { scale: `${sx} ${sy}`, transformOrigin: '0 0' },
+    { scale: '1 1', transformOrigin: '0 0' },
   ], { duration, easing });
   flips.set(el, a);
+  scaleFlips.set(el, b);
   const done = () => stopGliding();
   a.finished.then(done, done);
 }
