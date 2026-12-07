@@ -304,6 +304,40 @@ test('SFU layers: the browser allocation goes to the original first', async () =
   ]);
 });
 
+test('SFU layers: with the original paused (nobody watches it) the link goes to the lower layers', async () => {
+  assert.deepEqual(splitLayers(6_000_000, 2, false).slice(1), [1_000_000, 3_000_000]);
+
+  const commands = [];
+  const stats = [
+    { type: 'candidate-pair', nominated: true, availableOutgoingBitrate: 4_000_000 },
+    { type: 'outbound-rtp', kind: 'video', rid: 'q', targetBitrate: 150_000 },
+    { type: 'outbound-rtp', kind: 'video', rid: 'h', targetBitrate: 300_000 },
+    { type: 'outbound-rtp', kind: 'video', rid: 'f', active: false }
+  ];
+  const report = new Map(stats.map((stat, i) => [i, stat]));
+  const capture = reader({
+    paused: true,
+    closed: false,
+    layerCount: 2,
+    lastBitrate: 8_000_000,
+    lowerBitrates: new Map(),
+    maxBitrate: () => 20_000_000,
+    bridge: { command: command => commands.push(command) },
+    senders: new Map([['sfu', {
+      onError() {}, profile: 'constrained-baseline',
+      layerRids: new Map([[1, 'q'], [2, 'h'], [0, 'f']]),
+      sender: { getStats: async () => report }
+    }]])
+  });
+  capture.updateSsrcs = () => {};
+  await capture.updateBitrate();
+  assert.deepEqual(commands, [
+    { type: 'bitrate', bitrate: 4_000_000 },
+    { type: 'bitrate', layer: 1, bitrate: 1_000_000 },
+    { type: 'bitrate', layer: 2, bitrate: 3_000_000 }
+  ]);
+});
+
 test('the viewer stats report native and standard capture through the control channel and room state', async () => {
   const stream = { getAudioTracks: () => [] };
   const sender = Object.assign(Object.create(KScreenEngine.prototype), {

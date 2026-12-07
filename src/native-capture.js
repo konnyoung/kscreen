@@ -13,12 +13,20 @@ export const NATIVE_LAYER_DECLARED = [0, 150_000, 300_000];
 const LAYER_SHARES = [0, 0.08, 0.2];
 const SFU_START_BITRATE = 4_000_000;
 
+// Share of the upload each lower layer takes while the original is paused (see splitLayers).
+const PAUSED_LAYER_SHARES = [0, 0.25, 0.75];
+
 // The browser's allocation for the whole publication, split with the original first.
-export function splitLayers(total, layerCount) {
+// With dynacast the server pauses the original when nobody watches it (everyone asked for a
+// lower quality). The browser then only allocates the small declared rates of the lower RIDs,
+// and splitting that left the 720p layer at ~100–300 kbps, a mosaic of blocks. While it is
+// paused, the total is the link's estimate and goes to the lower layers, up to their ceilings.
+export function splitLayers(total, layerCount, originalActive = true) {
+  const shares = originalActive ? LAYER_SHARES : PAUSED_LAYER_SHARES;
   const rates = [0];
   let lower = 0;
   for (let layer = 1; layer <= layerCount; layer++) {
-    const rate = Math.max(100_000, Math.floor(Math.min(LAYER_BITRATES[layer], total * LAYER_SHARES[layer])));
+    const rate = Math.max(100_000, Math.floor(Math.min(LAYER_BITRATES[layer], total * shares[layer])));
     rates.push(rate);
     lower += rate;
   }
@@ -583,12 +591,17 @@ export class NativeCapture {
     const targets = [[]];
     // The layered (LiveKit) publication's allocation, summed over its RIDs (see splitLayers).
     let layeredTotal = 0;
+    let originalActive = false;
+    let available = 0;
     reports.forEach((report, index) => {
       const entry = entries[index];
       if (!entry.onError) return;
       this.updateSsrcs(entry, report);
       const { layerRids } = entry;
       for (const stat of report?.values() || []) {
+        if (layerRids && stat.type === 'candidate-pair' && stat.nominated && stat.availableOutgoingBitrate > 0) {
+          available = Math.max(available, stat.availableOutgoingBitrate);
+        }
         if (stat.type !== 'outbound-rtp' || stat.kind !== 'video' || stat.active === false) continue;
         const codec = report.get(stat.codecId);
         if (codec && entry.profile && h264Profile(codec) !== entry.profile) {
@@ -598,12 +611,17 @@ export class NativeCapture {
         if (!(stat.targetBitrate > 0)) continue;
         if (!layerRids) targets[0].push(stat.targetBitrate);
         else for (const rid of layerRids.values()) {
-          if (stat.rid === rid) layeredTotal += stat.targetBitrate;
+          if (stat.rid !== rid) continue;
+          layeredTotal += stat.targetBitrate;
+          if (rid === layerRids.get(0)) originalActive = true;
         }
       }
     });
-    const split = this.layerCount && layeredTotal > 0 ? splitLayers(layeredTotal, this.layerCount) : null;
-    if (split) targets[0].push(split[0]);
+    const total = originalActive || !available ? layeredTotal : Math.max(layeredTotal, available);
+    const split = this.layerCount && total > 0 ? splitLayers(total, this.layerCount, originalActive) : null;
+    // Paused original: its frames are dropped, so it keeps a moderate rate for when it resumes.
+    if (split && !originalActive) targets[0].push(Math.min(this.lastBitrate || SFU_START_BITRATE, SFU_START_BITRATE));
+    else if (split) targets[0].push(split[0]);
     else if (this.layerCount) {
       // No allocation yet. Keep the next IDR small until one arrives.
       targets[0].push(Math.min(this.lastBitrate || SFU_START_BITRATE, SFU_START_BITRATE));
