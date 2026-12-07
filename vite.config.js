@@ -2,6 +2,7 @@ import { defineConfig, loadEnv } from 'vite';
 import basicSsl from '@vitejs/plugin-basic-ssl';
 import { createChat, dropChat } from './server/chat.js';
 import { createSfuManager } from './server/sfu-nodes.js';
+import { createDiscordEmbedMiddleware } from './server/discord-embed.js';
 import { randomBytes, createHmac, createHash, timingSafeEqual, scryptSync } from 'node:crypto';
 
 // In-memory room signaling cache for Full Mesh Multi-Peer P2P
@@ -1102,6 +1103,11 @@ function p2pSignalingPlugin(env) {
       cleanupTimer.unref?.();
     }
     middleware ??= createSignalingMiddleware(env);
+    server.middlewares.use(createDiscordEmbedMiddleware({
+      server,
+      publicUrl: (env.PUBLIC_URL || '').replace(/\/+$/, ''),
+      normalizeRoomId
+    }));
     server.middlewares.use(middleware);
   };
   return {
