@@ -1,0 +1,61 @@
+name: kScreen iOS IPA
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+      - codex/ios-ipa
+    paths:
+      - ios/**
+      - .github/workflows/ios-ipa.yml
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: xcode-27
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Generate Xcode project
+        working-directory: ios
+        run: |
+          brew install xcodegen
+          xcodegen generate
+
+      - name: Build for iPhone
+        working-directory: ios
+        run: |
+          xcodebuild -version
+          xcodebuild \
+            -project KScreen.xcodeproj \
+            -scheme KScreen \
+            -configuration Debug \
+            -destination "generic/platform=iOS" \
+            -derivedDataPath build/DerivedData \
+            CODE_SIGNING_ALLOWED=NO \
+            build
+
+      - name: Package and check unsigned IPA
+        working-directory: ios
+        run: |
+          app=build/DerivedData/Build/Products/Debug-iphoneos/KScreen.app
+          test -f "$app/Info.plist"
+          test -x "$app/KScreen"
+          mkdir -p build/ipa/Payload
+          ditto "$app" build/ipa/Payload/KScreen.app
+          ditto -c -k --keepParent build/ipa/Payload build/KScreen-unsigned.ipa
+          unzip -tq build/KScreen-unsigned.ipa
+          unzip -p build/KScreen-unsigned.ipa Payload/KScreen.app/Info.plist | plutil -lint -
+
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: kscreen-ios-unsigned
+          path: ios/build/KScreen-unsigned.ipa
+          if-no-files-found: error
+          retention-days: 7
