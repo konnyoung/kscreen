@@ -332,13 +332,12 @@ internal class RtcMesh(
         (audios.getOrNull(1)?.receiver?.track() as? AudioTrack)?.setEnabled(!deafened)
     }
 
-    // The site's streamBitrate: ~0.12 bit per pixel per frame, 3 to 30 Mbps. Without a ceiling
-    // WebRTC kept a phone screen near 2.5 Mbps. Frame rate first (the site's 'motion'): a
+    // Bitrate from screenBitrate (below). Frame rate first (the site's 'motion'): a
     // screencast source would rather drop frames to keep the resolution, which read as stutter.
     private fun encoding(sender: RtpSender) {
         val (width, height) = screen?.projection?.format ?: return
         val fps = quality.fps
-        val bitrate = (width.toLong() * height * maxOf(fps, 40) * 0.12).toLong().coerceIn(3_000_000, 30_000_000).toInt()
+        val bitrate = screenBitrate(width, height, fps)
         runCatching {
             val params = sender.parameters
             val first = params.encodings.firstOrNull() ?: return
@@ -561,6 +560,13 @@ internal class RtcMesh(
         }
     }
 }
+
+/**
+ * The site's streamBitrate: ~0.12 bit per pixel per frame, 3 to 30 Mbps (P2P and SFU). Without a
+ * ceiling WebRTC kept a phone screen near 2.5 Mbps.
+ */
+internal fun screenBitrate(width: Int, height: Int, fps: Int): Int =
+    (width.toLong() * height * maxOf(fps, 40) * 0.12).toLong().coerceIn(3_000_000, 30_000_000).toInt()
 
 internal fun randomId(length: Int) = UUID.randomUUID().toString().replace("-", "").take(length)
 

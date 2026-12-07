@@ -93,14 +93,22 @@ internal class NativeScreenCapture(
         runCatching { resize(quality) }.onFailure { Log.w("NativeScreenCapture", "Could not resize screen capture", it) }
     }
 
-    /** Each transport owns its own video source. Stopping that source only detaches it. */
-    fun videoCapturer(acceptFrame: ((Long) -> Boolean)? = null): VideoCapturer = object : VideoCapturer {
+    /**
+     * Each transport owns its own video source. Stopping that source only detaches it.
+     * [pace] gives each frame's timestamp, or null to drop it (see SfuFramePacer).
+     */
+    fun videoCapturer(pace: ((Long) -> Long?)? = null): VideoCapturer = object : VideoCapturer {
         private lateinit var observer: CapturerObserver
 
         override fun initialize(helper: SurfaceTextureHelper, context: Context, observer: CapturerObserver) {
-            this.observer = if (acceptFrame == null) observer else object : CapturerObserver by observer {
+            this.observer = if (pace == null) observer else object : CapturerObserver by observer {
                 override fun onFrameCaptured(frame: VideoFrame) {
-                    if (acceptFrame(frame.timestampNs)) observer.onFrameCaptured(frame)
+                    val timestamp = pace(frame.timestampNs) ?: return
+                    // Same buffer, new time: WebRTC retains the buffer itself while it uses it,
+                    // and the projection releases the original frame after this call.
+                    observer.onFrameCaptured(
+                        if (timestamp == frame.timestampNs) frame
+                        else VideoFrame(frame.buffer, frame.rotation, timestamp))
                 }
             }
         }

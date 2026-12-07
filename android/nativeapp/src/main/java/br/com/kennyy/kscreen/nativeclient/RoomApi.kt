@@ -53,6 +53,9 @@ internal class RoomApi(context: Context) {
     private val origin = BuildConfig.SERVER.toHttpUrl()
     private val prefs = context.getSharedPreferences("session", Context.MODE_PRIVATE)
     private val client = OkHttpClient.Builder()
+        .apply {
+            if (origin.isHttps && origin.host == OfficialServerDns.HOST) dns(OfficialServerDns())
+        }
         // Only to the server's own origin and scheme: HTTPS, or a dev server over adb reverse
         // (http://localhost, debug builds; build.gradle accepts no other plain-HTTP origin).
         .cookieJar(object : CookieJar {

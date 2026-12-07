@@ -13,10 +13,23 @@ internal class SfuSendDiagnostics {
     private var previousCaptured = 0L
     private var previousEncoderInput = 0L
 
-    fun captureFrame(forwarded: Boolean) {
+    // Gaps between captured frames (projection timestamps): <4, 4-12, 12-20, 20-30, 30+ ms.
+    private val gapLimitsMs = longArrayOf(4, 12, 20, 30)
+    private val gaps = Array(gapLimitsMs.size + 1) { AtomicLong() }
+    @Volatile private var lastTimestampNs = 0L
+
+    fun captureFrame(timestampNs: Long, forwarded: Boolean) {
         capturedFrames.incrementAndGet()
         if (forwarded) encoderInputFrames.incrementAndGet()
+        val last = lastTimestampNs
+        lastTimestampNs = timestampNs
+        if (last != 0L && timestampNs > last) {
+            val ms = (timestampNs - last) / 1_000_000
+            gaps[gapLimitsMs.indexOfFirst { ms < it }.takeIf { it >= 0 } ?: gapLimitsMs.size].incrementAndGet()
+        }
     }
+
+    private fun gapSummary(): String = gaps.joinToString("/") { it.getAndSet(0).toString() }
 
     fun observe(outbound: RTCStats?, remoteInbound: RTCStats?, cap: Int) {
         val old = previous
@@ -47,7 +60,8 @@ internal class SfuSendDiagnostics {
             "encoderInputFps=${format(encoderInputDelta / seconds)} encodedFps=${format(encoded?.div(seconds))} " +
             "sentFps=${format(sent?.div(seconds))} mbps=${format(bitrateMbps)} qp=${format(qp)} " +
             "encodeMs=${format(encodeMs)} limit=$reason sfuLossPct=${format(lossPercent)} sfuRttMs=${format(rttMs)} " +
-            "nack=${outbound.delta(old, "nackCount")?.toLong() ?: "?"} pli=${outbound.delta(old, "pliCount")?.toLong() ?: "?"}")
+            "nack=${outbound.delta(old, "nackCount")?.toLong() ?: "?"} pli=${outbound.delta(old, "pliCount")?.toLong() ?: "?"} " +
+            "gapsMs<4/4-12/12-20/20-30/30+=${gapSummary()}")
     }
 
     private fun RTCStats.delta(previous: RTCStats, key: String): Double? {

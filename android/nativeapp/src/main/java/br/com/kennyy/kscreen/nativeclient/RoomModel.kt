@@ -73,7 +73,7 @@ internal data class VideoFeed(
 )
 
 internal class RoomModel(private val app: Application) : AndroidViewModel(app) {
-    private data class SfuScreenPublication(val track: LocalVideoTrack, val frameRate: SfuSendFrameRate,
+    private data class SfuScreenPublication(val track: LocalVideoTrack, val fps: Int,
         val diagnostics: SfuSendDiagnostics?)
 
     private val api = RoomApi(app)
@@ -602,26 +602,16 @@ internal class RoomModel(private val app: Application) : AndroidViewModel(app) {
         while (liveKit === rtc) {
             delay(2000)
             val screen = sfuScreen ?: continue
+            val diagnostics = screen.diagnostics ?: continue
             if (rtc.state != Room.State.CONNECTED) {
-                screen.frameRate.observe(null)
-                screen.diagnostics?.observe(null, null, screen.frameRate.fps)
+                diagnostics.observe(null, null, screen.fps)
                 continue
             }
             val report = videoStatsReport(screen.track)
             if (liveKit !== rtc || sfuScreen !== screen || rtc.state != Room.State.CONNECTED) continue
             val stats = videoRtpStats(report, outbound = true)
-            val cap = screen.frameRate.fps
-            screen.diagnostics?.let { diagnostics ->
-                val remoteId = stats?.members?.get("remoteId") as? String
-                diagnostics.observe(stats, remoteId?.let { report?.get(it) }, cap)
-            }
-            val sample = stats?.let {
-                SfuSendFrameRate.Sample(it.id, (it.members.getValue("framesEncoded") as Number).toLong(),
-                    it.members["qualityLimitationReason"] as? String)
-            }
-            if (screen.frameRate.observe(sample)) {
-                android.util.Log.i("SfuSendFrameRate", "Teto adaptativo da tela: ${screen.frameRate.fps} FPS")
-            }
+            val remoteId = stats?.members?.get("remoteId") as? String
+            diagnostics.observe(stats, remoteId?.let { report?.get(it) }, screen.fps)
         }
     }
 
@@ -761,18 +751,21 @@ internal class RoomModel(private val app: Application) : AndroidViewModel(app) {
 
         val (width, height) = capture.format
         val fps = quality.fps.coerceAtLeast(1)
-        val frameRate = SfuSendFrameRate(fps)
         val diagnostics = if (BuildConfig.DEBUG) SfuSendDiagnostics() else null
+        // Even timestamps at the chosen rate: WebRTC's own limit dropped 43 % of the phone's uneven
+        // 90/120 Hz frames (SfuFramePacer).
+        val pacer = SfuFramePacer(fps)
         val capturer = capture.videoCapturer { timestamp ->
-            val accepted = frameRate.accepts(timestamp)
-            diagnostics?.captureFrame(accepted)
-            accepted
+            pacer.pace(timestamp).also { diagnostics?.captureFrame(timestamp, it != null) }
         }
-        // Android publishes one H.264 layer. The SFU forwards that full bitrate to each viewer.
-        // Bound motion spikes while letting lower resolutions and frame rates use less bandwidth.
-        val bitrate = (width.toLong() * height * fps * 0.065).toLong().coerceIn(750_000, 4_500_000).toInt()
+        // Android publishes one H.264 layer, with the mesh's bitrate (screenBitrate) under the site's
+        // SFU ceiling: every viewer's copy goes through the server. The old 4.5 Mbps ceiling plus
+        // MAINTAIN_RESOLUTION made the encoder drop frames on any motion: stutter on the SFU only.
+        val bitrate = minOf(screenBitrate(width, height, fps), 25_000_000)
         val track = participant.createVideoTrack("screen", capturer, LocalVideoTrackOptions(
-            isScreencast = true,
+            // Not a screencast source, as in the mesh (RtcMesh.capture): that mode trades frames for
+            // sharpness, and WebRTC dropped half of what reached it before the encoder.
+            isScreencast = false,
             captureParams = VideoCaptureParameter(width, height, fps, adaptOutputToDimensions = false),
         ))
         val options = VideoTrackPublishOptions(
@@ -780,7 +773,8 @@ internal class RoomModel(private val app: Application) : AndroidViewModel(app) {
             videoEncoding = VideoEncoding(bitrate, fps),
             simulcast = false,
             videoCodec = "h264",
-            degradationPreference = RtpParameters.DegradationPreference.MAINTAIN_RESOLUTION,
+            // Frame rate first, as in the mesh and on the site: under pressure WebRTC lowers the resolution.
+            degradationPreference = RtpParameters.DegradationPreference.MAINTAIN_FRAMERATE,
         )
         var keep = false
         try {
@@ -788,7 +782,7 @@ internal class RoomModel(private val app: Application) : AndroidViewModel(app) {
             val published = participant.publishVideoTrack(track, options)
             if (liveKit !== rtc || screenCapture !== capture) return
             check(published) { "Não foi possível publicar a tela. Tentando novamente." }
-            sfuScreen = SfuScreenPublication(track, frameRate, diagnostics)
+            sfuScreen = SfuScreenPublication(track, fps, diagnostics)
             keep = true
             mediaChanged()
         } finally {
