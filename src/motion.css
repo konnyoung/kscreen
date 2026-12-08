@@ -96,6 +96,9 @@ body.m-gliding .stage-grid-view:not(.m-scrolls) { padding-inline-end: var(--m-gu
   :root .set-shell.show-page .set-side { transform: translateX(-30%); filter: brightness(0.55); }
   :root .set-shell .set-main { position: relative; z-index: 1; background: var(--set-main); }
   :root .set-shell.show-page .set-main { transform: translateX(-100%); box-shadow: -12px 0 32px rgba(0, 0, 0, 0.45); }
+  /* Opening: the list is just there (motion.js), only the window slides in */
+  :root .set-shell.m-instant .set-side,
+  :root .set-shell.m-instant .set-main { transition: none !important; }
 }
 
 /* ---- chat ----------------------------------------------------------------------------------- */

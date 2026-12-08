@@ -56,10 +56,21 @@ function onClassChange(el, oldValue) {
     endLeave(el); // reopened while closing
     el.dataset.mDisplay = getComputedStyle(el).display;
     if (el.matches('.chat-lightbox')) openImage(el);
+    if (el.matches('.set-backdrop')) openSettingsAtList(el);
   } else {
     startLeave(el, rule);
     if (el.matches('.chat-lightbox') && el.classList.contains('m-leave')) closeImage(el);
   }
+}
+
+// Settings on a phone: settings.js goes back to the list as it opens. Reopened right after
+// closing from a section, that page -> list slide ran together with the window sliding in (two
+// motions at once). The list just appears; the inner slide is only for moving inside.
+function openSettingsAtList(root) {
+  const shell = root.querySelector('.set-shell');
+  if (!shell) return;
+  shell.classList.add('m-instant');
+  requestAnimationFrame(() => requestAnimationFrame(() => shell.classList.remove('m-instant')));
 }
 
 // ---- chat panel ---------------------------------------------------------------------------------
