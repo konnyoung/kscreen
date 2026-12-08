@@ -1408,8 +1408,10 @@ const SOUND_FILES = {
 };
 // The files are downloaded as the page opens (no AudioContext needed for that) and decoded
 // once there is one, so the first cue (creating a room) is already the real sound.
+// Bump SFX_VERSION when a file changes: the files keep their names and are cached for hours.
+const SFX_VERSION = 2;
 const soundFetches = new Map(Object.values(SOUND_FILES).map(file => [file,
-  fetch(`${import.meta.env.BASE_URL}sfx/${file}.ogg`)
+  fetch(`${import.meta.env.BASE_URL}sfx/${file}.ogg?v=${SFX_VERSION}`)
     .then(r => (r.ok ? r.arrayBuffer() : Promise.reject(new Error(r.status))))
     .catch(() => null)
 ]));
