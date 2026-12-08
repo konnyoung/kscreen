@@ -406,8 +406,9 @@ function merge(from) {
   const to = layoutRect(target);
   layouts.set(target, to);
   glide(target, from.rect, to, { duration: 560, easing: SPRING });
-  // Back to the grid: everyone else pops in around the card coming home.
-  if (!focusing && from.el === spotCard) popIn([...gridView.children].filter(c => c !== target));
+  // Back to the grid (from the big card or its outlined card in the strip): everyone else pops
+  // in around the card coming home.
+  if (!focusing) popIn([...gridView.children].filter(c => c !== target));
 }
 
 // ---- image viewer: the chat picture grows into the viewer and shrinks back -------------------
