@@ -65,6 +65,11 @@ body.m-gliding .participants-strip:not(.m-scrolls) { overflow: visible !importan
 /* The grid's scrollbar band (scrollbar-gutter: stable) goes away with its overflow: keep its
    width as padding so the cards don't move (motion.js measures it) */
 body.m-gliding .stage-grid-view:not(.m-scrolls) { padding-inline-end: var(--m-gutter, 0px); }
+/* The edge fade (style.css, mask-image) clips to the box too, and mid-glide the moving cards
+   count as "more to scroll", fading an edge (opening the chat cut the strip's cards at its
+   edge). A list that doesn't scroll has no edge to show while its cards move. */
+body.m-gliding .stage-grid-view:not(.m-scrolls),
+body.m-gliding .participants-strip:not(.m-scrolls) { -webkit-mask-image: none; mask-image: none; }
 
 /* Speaking ring fades instead of blinking */
 :root .grid-participant-card,
