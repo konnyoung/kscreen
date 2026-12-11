@@ -2153,12 +2153,16 @@ export class P2PEngine {
     const list = await navigator.mediaDevices.enumerateDevices();
     const camera = list.find(d => d.kind === 'videoinput' && d.label === settings.camera);
     if (!camera) throw new Error(`dispositivo "${settings.camera}" não encontrado`);
-    const preset = SHARE_RESOLUTIONS[this.shareSettings.resolution];
+    // The device's own picture, whole: its largest mode (up to 4K) with no crop or scale by
+    // Chromium (its default may crop and scale to fit what was asked). The screen resolution
+    // picked doesn't apply to a device, same as in the native capture.
     const stream = await navigator.mediaDevices.getUserMedia({
       video: {
         deviceId: { exact: camera.deviceId },
-        height: { ideal: preset?.height || 2160 },
-        frameRate: { ideal: this.shareSettings.fps }
+        width: { ideal: 3840 },
+        height: { ideal: 2160 },
+        frameRate: { ideal: this.shareSettings.fps },
+        resizeMode: 'none'
       }
     });
     const [track] = stream.getVideoTracks();

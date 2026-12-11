@@ -542,8 +542,14 @@ struct Pipeline {
 impl Pipeline {
     fn new(source: &Source, candidate: Candidate, settings: Settings) -> Result<Self> {
         let caps = match source.size() {
-            Some(source) => {
-                let (width, height) = settings.dimensions(source);
+            Some(size) => {
+                // A capture device goes out at its own size, whatever the screen resolution.
+                let height = if matches!(source, Source::Device(_)) {
+                    0
+                } else {
+                    settings.height
+                };
+                let (width, height) = Settings { height, ..settings }.dimensions(size);
                 format!(",width={width},height={height}")
             }
             // Unknown size: no scaling, only the encoder's format.

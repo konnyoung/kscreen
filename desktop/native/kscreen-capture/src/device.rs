@@ -104,12 +104,22 @@ fn format_rank(subtype: &GUID) -> u32 {
 
 const STREAM: u32 = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
 
+// The size of the pictures the reader hands out now.
+fn current_size(reader: &IMFSourceReader) -> Option<(u32, u32)> {
+    let media = unsafe { reader.GetCurrentMediaType(STREAM) }.ok()?;
+    let size = unsafe { media.GetUINT64(&MF_MT_FRAME_SIZE) }.ok()?;
+    let (width, height) = ((size >> 32) as u32, size as u32);
+    (width >= 2 && height >= 2).then_some((width, height))
+}
+
 struct Shared {
     frames: u64,
     error: Option<String>,
     // The helper's copy of the newest picture, in the format Media Foundation hands out
     // (BGRX on the GPU path): a copy between formats would silently do nothing.
     texture: Option<ID3D11Texture2D>,
+    // The picture's size as the device reports it now (a capture card follows its input).
+    size: (u32, u32),
 }
 
 unsafe impl Send for Shared {}
@@ -207,11 +217,14 @@ impl Device {
                 ["outro formato", "MJPEG", "YUY2", "NV12"][mode.rank as usize]
             );
 
-            let size = (mode.width, mode.height);
+            // The size Media Foundation says it will hand out, not the mode's: that is the
+            // picture the device sends, whole.
+            let size = current_size(&reader).unwrap_or((mode.width, mode.height));
             let shared = Arc::new(Mutex::new(Shared {
                 frames: 0,
                 error: None,
                 texture: None,
+                size,
             }));
             let stop = Arc::new(AtomicBool::new(false));
             let work = Reader {
@@ -251,6 +264,7 @@ impl Device {
             return Ok(None);
         }
         self.seen = shared.frames;
+        self.size = shared.size;
         Ok(shared.texture.clone())
     }
 }
@@ -311,6 +325,19 @@ impl Reader {
             }
             if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 {
                 bail!("dispositivo desconectado");
+            }
+            // The device changed its picture (a capture card's input changed resolution): take
+            // the new size, or the copy would cut it to the old one.
+            if flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0 as u32 != 0
+                && let Some(size) = current_size(&self.reader)
+                && size != self.size
+            {
+                eprintln!("Dispositivo mudou para {}×{}", size.0, size.1);
+                self.size = size;
+                self.texture = None;
+                let mut shared = shared.lock().unwrap();
+                shared.texture = None;
+                shared.size = size;
             }
             let Some(sample) = sample else { continue };
             unsafe {
