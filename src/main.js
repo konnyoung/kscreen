@@ -2981,10 +2981,20 @@ function popOutTile(tileId) {
     entry.timer = null;
     entry.video = doc.getElementById('popout-video');
     entry.msg = doc.getElementById('popout-msg');
-    entry.video.addEventListener('dblclick', () => {
-      if (doc.fullscreenElement) doc.exitFullscreen().catch(() => {});
-      else doc.documentElement.requestFullscreen?.().catch(() => {});
+    entry.video.addEventListener('dblclick', () => toggleWindowFullscreen(win));
+    // Right click: the room's own menu for this stream, moved into this window.
+    addPopoutMenuCss(doc);
+    doc.addEventListener('contextmenu', (e) => {
+      e.preventDefault();
+      if (videoContextMenu?.contains(e.target)) return;
+      const tile = lastTiles.find(t => t.id === tileId);
+      if (tile) openContextMenu(e, tile.pid, tileId, win);
     });
+    doc.addEventListener('pointerdown', (e) => {
+      if (ctxView === win && !videoContextMenu.contains(e.target)) closeContextMenu();
+    });
+    doc.addEventListener('keydown', (e) => { if (e.key === 'Escape' && ctxView === win) closeContextMenu(); });
+    for (const type of ['blur', 'resize']) win.addEventListener(type, () => { if (ctxView === win) closeContextMenu(); });
     // Closing the window brings the stream back here.
     win.addEventListener('pagehide', () => { if (popouts.get(tileId) === entry) closePopout(tileId, { keepWindow: true }); });
     syncPopouts(lastTiles);
@@ -2997,6 +3007,13 @@ function closePopout(tileId, { keepWindow = false } = {}) {
   if (!entry) return;
   popouts.delete(tileId);
   clearInterval(entry.timer);
+  // Its menu comes home before the window goes.
+  if (ctxView === entry.win) {
+    videoContextMenu.classList.remove('fading-out');
+    videoContextMenu.classList.add('hidden');
+    contextMenuTargetId = null;
+    moveContextMenu(window);
+  }
   try { if (entry.video) entry.video.srcObject = null; } catch { /* window gone */ }
   if (!keepWindow) try { entry.win.close(); } catch { /* already closed */ }
   scheduleRender();
@@ -3051,10 +3068,57 @@ function syncPopouts(tiles) {
   }
 }
 
-function openContextMenu(e, id, tileId = `${id}:user`) {
+// The context menu is one element: in a pop-out it moves into that window (view) while open.
+const ctxHome = videoContextMenu?.parentNode;
+let ctxView = window;
+
+function moveContextMenu(view) {
+  ctxView = view;
+  const home = view === window ? ctxHome : view.document.body;
+  if (home && videoContextMenu.parentNode !== home) home.append(videoContextMenu);
+}
+
+// A pop-out window has only its video's styles: copy in what the menu needs (variables, the
+// menu, its slider and animations). Same-origin sheets only; the fonts come from popout.html.
+function addPopoutMenuCss(doc) {
+  if (doc.getElementById('popout-menu-css')) return;
+  const wanted = /ctx-|context-menu|device-slider/;
+  let css = '.hidden { display: none !important; }\n';
+  for (const sheet of document.styleSheets) {
+    let rules;
+    try { rules = sheet.cssRules; } catch { continue; }
+    for (const rule of rules) {
+      const text = rule.cssText;
+      if (rule.selectorText?.trim() === ':root' || rule.type === CSSRule.KEYFRAMES_RULE
+        || (rule.type === CSSRule.MEDIA_RULE && wanted.test(text))
+        || (rule.selectorText && wanted.test(rule.selectorText))) css += text + '\n';
+    }
+  }
+  const style = doc.createElement('style');
+  style.id = 'popout-menu-css';
+  style.textContent = css;
+  doc.head.append(style);
+}
+
+// A menu item wherever the menu is ($ only looks in the room's document).
+const ctxEl = (id) => videoContextMenu.querySelector(`#${id}`);
+
+function toggleWindowFullscreen(view) {
+  const doc = view.document;
+  if (doc.fullscreenElement) doc.exitFullscreen().catch(() => {});
+  else doc.documentElement.requestFullscreen?.().catch(() => {});
+}
+
+function openContextMenu(e, id, tileId = `${id}:user`, view = window) {
   const peer = findParticipant(id);
   if (!peer || !videoContextMenu) return;
   e.preventDefault();
+  if (ctxView !== view) {
+    videoContextMenu.classList.remove('fading-out');
+    videoContextMenu.classList.add('hidden');
+  }
+  moveContextMenu(view);
+  const away = view !== window;
   contextMenuTargetId = id;
   contextMenuTileId = tileId;
 
@@ -3067,34 +3131,40 @@ function openContextMenu(e, id, tileId = `${id}:user`) {
   if (ctxVolumeTitle) ctxVolumeTitle.textContent = screen ? 'Volume da transmissão' : 'Volume do usuário';
   ctxVolumeSlider.setAttribute('aria-label', screen ? 'Volume da transmissão' : 'Volume do usuário');
   paintCtxVolume(prefs);
-  $('ctx-row-video').classList.toggle('hidden', !remote || screen);
+  ctxEl('ctx-row-video').classList.toggle('hidden', !remote || screen);
   ctxVideoOff.checked = !!prefs.videoOff;
   const canStop = remote && screen && engine.watching.has(id);
   const canPop = screen && canPopOut(tileId);
   videoContextMenu.setAttribute('aria-label', screen ? 'Opções da transmissão' : 'Opções do participante');
   // A stream's menu is its own: no "Abrir perfil" (that lives on the person's card).
-  $('ctx-row-profile').classList.toggle('hidden', screen);
-  $('ctx-sep-profile').classList.toggle('hidden', screen);
-  $('ctx-row-popout').classList.toggle('hidden', !canPop);
-  $('ctx-row-popout').textContent = tr(popouts.has(tileId) ? 'Trazer de volta' : 'Abrir em outra janela');
-  $('ctx-row-watch').classList.toggle('hidden', !canStop);
+  ctxEl('ctx-row-profile').classList.toggle('hidden', screen);
+  ctxEl('ctx-sep-profile').classList.toggle('hidden', screen);
+  ctxEl('ctx-row-popout').classList.toggle('hidden', !canPop);
+  ctxEl('ctx-row-popout').textContent = tr(popouts.has(tileId) ? 'Trazer de volta' : 'Abrir em outra janela');
+  ctxEl('ctx-row-watch').classList.toggle('hidden', !canStop);
   // Stats of a stream we receive (ours has nothing to receive).
   // Optional: a page whose HTML is older than this script has no such item, and the menu must still open.
-  const nerdRow = $('ctx-row-nerd');
+  // Not in a pop-out: the panel draws over the card in the room.
+  const nerdRow = videoContextMenu.querySelector('#ctx-row-nerd');
   if (nerdRow) {
-    nerdRow.classList.toggle('hidden', !canStop);
+    nerdRow.classList.toggle('hidden', !canStop || away);
     nerdRow.textContent = tr(nerdTarget?.tileId === tileId ? 'Ocultar estatísticas para nerds' : 'Estatísticas para nerds');
   }
-  $('ctx-sep-watch').classList.toggle('hidden', !canStop && !canPop);
+  const fullRow = videoContextMenu.querySelector('#ctx-row-fullscreen');
+  if (fullRow) {
+    fullRow.classList.toggle('hidden', !away);
+    fullRow.textContent = tr(view.document.fullscreenElement ? 'Sair da tela cheia' : 'Tela cheia');
+  }
+  ctxEl('ctx-sep-watch').classList.toggle('hidden', !canStop && !canPop && !away);
   // A stream's menu has nothing between the volume and the view options: one separator.
-  $('ctx-sep-person').classList.toggle('hidden', !remote || screen);
-  $('ctx-sep-view').classList.toggle('hidden', !remote);
+  ctxEl('ctx-sep-person').classList.toggle('hidden', !remote || screen);
+  ctxEl('ctx-sep-view').classList.toggle('hidden', !remote);
   ctxShowNoVideo.checked = showNoVideo;
 
   fadeShow(videoContextMenu);
   const rect = videoContextMenu.getBoundingClientRect();
-  const x = Math.max(8, Math.min(e.clientX ?? 100, window.innerWidth - rect.width - 8));
-  const y = Math.max(8, Math.min(e.clientY ?? 100, window.innerHeight - rect.height - 8));
+  const x = Math.max(8, Math.min(e.clientX ?? 100, view.innerWidth - rect.width - 8));
+  const y = Math.max(8, Math.min(e.clientY ?? 100, view.innerHeight - rect.height - 8));
   videoContextMenu.style.left = `${x}px`;
   videoContextMenu.style.top = `${y}px`;
 }
@@ -3362,6 +3432,13 @@ $('ctx-row-popout')?.addEventListener('click', () => {
   if (!tileId) return;
   if (popouts.has(tileId)) closePopout(tileId);
   else popOutTile(tileId);
+});
+
+// Only in a pop-out: its window full screen (double click does the same).
+$('ctx-row-fullscreen')?.addEventListener('click', () => {
+  const view = ctxView;
+  closeContextMenu();
+  if (view !== window) toggleWindowFullscreen(view);
 });
 
 // "Parar de assistir" is an action: a plain menu item, no checkbox.
