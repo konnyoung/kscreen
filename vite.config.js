@@ -478,8 +478,11 @@ function createSignalingMiddleware(env) {
         });
 
         if (!tokenRes.ok) {
-          console.error('[DISCORD-AUTH] Token exchange failed:', await tokenRes.text());
-          redirect(res, '/?error=auth_redirect', clearOauth);
+          const body = await tokenRes.text();
+          console.error('[DISCORD-AUTH] Token exchange failed:', body);
+          // invalid_client: wrong DISCORD_CLIENT_ID/SECRET. Only a redirect_uri complaint means Redirects.
+          const reason = /invalid_client/.test(body) ? 'auth_client' : /redirect_uri/i.test(body) ? 'auth_redirect' : 'auth_internal_fail';
+          redirect(res, `/?error=${reason}`, clearOauth);
           return;
         }
 

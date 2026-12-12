@@ -60,6 +60,7 @@ const PARTICIPANT_COLORS = [
 
 const AUTH_ERRORS = {
   discord_not_configured: 'Login com Discord não configurado no servidor (DISCORD_CLIENT_ID / DISCORD_CLIENT_SECRET).',
+  auth_client: 'O servidor está com o Client Secret do Discord errado (DISCORD_CLIENT_SECRET).',
   auth_redirect: 'O endereço deste site não está nos Redirects do app no Discord Developer Portal.',
   auth_state: 'O login expirou ou foi aberto em outra aba. Tente novamente.',
   no_code: 'Login cancelado.',

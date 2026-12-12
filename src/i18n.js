@@ -52,6 +52,7 @@ const EN = {
   'Sair da conta': 'Sign out',
   'Usuário': 'User',
   'Login com Discord não configurado no servidor (DISCORD_CLIENT_ID / DISCORD_CLIENT_SECRET).': 'Discord sign-in is not set up on the server (DISCORD_CLIENT_ID / DISCORD_CLIENT_SECRET).',
+  'O servidor está com o Client Secret do Discord errado (DISCORD_CLIENT_SECRET).': 'The server has the wrong Discord Client Secret (DISCORD_CLIENT_SECRET).',
   'O endereço deste site não está nos Redirects do app no Discord Developer Portal.': 'This site’s address is not in the app’s Redirects on the Discord Developer Portal.',
   'O login expirou ou foi aberto em outra aba. Tente novamente.': 'The sign-in expired or was opened in another tab. Try again.',
   'Login cancelado.': 'Sign-in cancelled.',
