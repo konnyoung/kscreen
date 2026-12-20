@@ -411,6 +411,10 @@ const engine = new KScreenEngine({
     leaveCurrentRoom();
     showToast(tr(`Você entrou nesta sala em outro ${DEVICE_LABEL[device] || 'dispositivo'}. Esta janela saiu da chamada.`), 6000);
   },
+  onRemoved: (code) => {
+    leaveCurrentRoom();
+    showToast(tr(code === 'BANNED' ? 'Você foi banido desta sala.' : 'Você foi expulso da sala.'), 6000);
+  },
   onVoiceStateChange: () => scheduleRender(),
   onLog: (logItem) => appendLog(logItem)
 });
@@ -1044,7 +1048,7 @@ roomPasswordForm?.addEventListener('submit', async (e) => {
     passwordAttempt = null;
     attempt.resolve(true);
   } catch (err) {
-    roomPasswordError.textContent = ['PASSWORD_WRONG', 'TOO_MANY', 'ROOM_FULL'].includes(err.code) ? err.message : 'Não foi possível entrar na sala.';
+    roomPasswordError.textContent = ['PASSWORD_WRONG', 'TOO_MANY', 'ROOM_FULL', 'BANNED', 'KICKED'].includes(err.code) ? err.message : 'Não foi possível entrar na sala.';
     roomPasswordError.classList.remove('hidden');
     roomPasswordInput.select();
   } finally {
@@ -1079,7 +1083,7 @@ async function handleJoinHomeRoom() {
     if (await joinRoomByCode(code, btnHomeOk)) showToast(`Você entrou na sala ${code}.`);
   } catch (err) {
     console.error('Falha ao entrar na sala:', err);
-    showToast(['ROOM_FULL', 'ROOM_NOT_FOUND'].includes(err.code) ? err.message : 'Não foi possível entrar na sala.');
+    showToast(['ROOM_FULL', 'ROOM_NOT_FOUND', 'BANNED', 'KICKED'].includes(err.code) ? err.message : 'Não foi possível entrar na sala.');
   }
 }
 
@@ -1096,7 +1100,7 @@ function joinFromUrl() {
   if (!currentUser || engine.activeRoomId) return;
   joinRoomByCode(roomParam)
     .then((joined) => { if (joined) showToast(`Você entrou na sala ${roomParam}.`); })
-    .catch((err) => showToast(err.code === 'ROOM_FULL' ? err.message : err.code === 'ROOM_NOT_FOUND' ? 'O código do link é inválido.' : 'Não foi possível entrar na sala do link.'));
+    .catch((err) => showToast(['ROOM_FULL', 'BANNED', 'KICKED'].includes(err.code) ? err.message : err.code === 'ROOM_NOT_FOUND' ? 'O código do link é inválido.' : 'Não foi possível entrar na sala do link.'));
 }
 
 // ==========================================================================
@@ -1201,6 +1205,7 @@ function getParticipantList() {
     nameColor: currentUser?.nameColor || null,
     avatarUrl: safeAvatar(currentUser?.avatarUrl),
     device: engine.myDevice,
+    role: engine.myRole,
     isLocal: true,
     isStreaming: isLocalSharing,
     stream: engine.nativeCapture ? engine.nativeCapture.preview?.stream : localStream,
@@ -1230,6 +1235,7 @@ function getParticipantList() {
       nameColor: engine.roster.get(p.id)?.nameColor || null,
       avatarUrl: safeAvatar(p.avatarUrl),
       device: p.device || engine.roster.get(p.id)?.device,
+      role: engine.roster.get(p.id)?.role || null,
       isLocal: false,
       isStreaming: !!p.isStreaming,
       // Screen video only; camera has its own stream and audio is played from remoteStream
@@ -1259,6 +1265,7 @@ function getParticipantList() {
       nameColor: g.nameColor || null,
       avatarUrl: safeAvatar(g.avatarUrl),
       device: g.device,
+      role: g.role || null,
       isLocal: false,
       isStreaming: !!g.state?.s,
       stream: null,
@@ -1714,11 +1721,13 @@ const DEVICE_ICONS = {
 };
 function renderDeviceIcon(nameEl, device) {
   if (!nameEl) return;
-  let icon = nameEl.nextElementSibling;
+  // The crown/shield sits right after the name (see renderRoleIcon).
+  const anchor = nameEl.nextElementSibling?.classList.contains('role-icon') ? nameEl.nextElementSibling : nameEl;
+  let icon = anchor.nextElementSibling;
   if (!icon?.classList.contains('device-icon')) {
     icon = document.createElement('span');
     icon.className = 'device-icon';
-    nameEl.after(icon);
+    anchor.after(icon);
   }
   const kind = DEVICE_ICONS[device] ? device : '';
   if (icon.dataset.device === kind) return;
@@ -1726,6 +1735,30 @@ function renderDeviceIcon(nameEl, device) {
   icon.innerHTML = kind ? DEVICE_ICONS[kind] : '';
   icon.classList.toggle('hidden', !kind);
   icon.title = kind ? tr(`No ${DEVICE_LABEL[kind]}`) : '';
+}
+
+// Room roles (server/room-mod.js): a yellow crown for the owner, a shield for admins.
+const ROLE_ICONS = {
+  owner: '<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M2.5 7.5 7.4 11 12 4l4.6 7 4.9-3.5L19.6 18H4.4L2.5 7.5zM4.6 19.5h14.8V21H4.6z"/></svg>',
+  admin: '<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 2 4 5v6c0 5 3.4 9.7 8 11 4.6-1.3 8-6 8-11V5l-8-3z"/></svg>'
+};
+const ROLE_LABEL = { owner: 'Dono da sala', admin: 'Admin da sala' };
+
+function renderRoleIcon(nameEl, role) {
+  if (!nameEl) return;
+  let icon = nameEl.nextElementSibling;
+  if (!icon?.classList.contains('role-icon')) {
+    icon = document.createElement('span');
+    icon.className = 'role-icon hidden';
+    nameEl.after(icon);
+  }
+  const kind = ROLE_ICONS[role] ? role : '';
+  if (icon.dataset.role === kind) return;
+  icon.dataset.role = kind;
+  icon.innerHTML = kind ? ROLE_ICONS[kind] : '';
+  icon.classList.toggle('hidden', !kind);
+  icon.title = kind ? tr(ROLE_LABEL[kind]) : '';
+  icon.setAttribute('aria-label', icon.title);
 }
 
 function updateParticipantCard(card, p) {
@@ -1752,6 +1785,7 @@ function updateParticipantCard(card, p) {
   card.querySelector('.live-dot').classList.toggle('hidden', !p.isStreaming);
   card.querySelector('.nametag-text').textContent = label;
   card.querySelector('.nametag-text').style.color = p.nameColor || '';
+  renderRoleIcon(card.querySelector('.nametag-text'), p.role);
   renderDeviceIcon(card.querySelector('.nametag-text'), p.device);
   renderVoiceIcons(card.querySelector('.voice-icons'), p);
   renderSignal(card.querySelector('.signal'), p);
@@ -2333,6 +2367,7 @@ function renderSpotlightView(participants) {
   if (spotlightNametagText) {
     spotlightNametagText.textContent = `${focused.name}${focused.isLocal ? ' (Você)' : ''}`;
     spotlightNametagText.style.color = focused.nameColor || '';
+    renderRoleIcon(spotlightNametagText, focused.role);
     renderDeviceIcon(spotlightNametagText, focused.device);
   }
   spotlightLiveDot?.classList.toggle('hidden', !focused.isStreaming);
@@ -2412,6 +2447,7 @@ function renderParticipantsStrip(participants) {
     card.querySelector('.live-dot').classList.toggle('hidden', !p.isStreaming);
     card.querySelector('.nametag-text').textContent = `${p.name}${p.isLocal ? ' (Você)' : ''}`;
     card.querySelector('.nametag-text').style.color = p.nameColor || '';
+    renderRoleIcon(card.querySelector('.nametag-text'), p.role);
     renderDeviceIcon(card.querySelector('.nametag-text'), p.device);
     renderVoiceIcons(card.querySelector('.voice-icons'), p);
     card.title = `${p.name}${p.isStreaming ? ' · transmitindo' : ''}`;
@@ -3161,6 +3197,22 @@ function openContextMenu(e, id, tileId = `${id}:user`, view = window) {
   ctxEl('ctx-sep-person').classList.toggle('hidden', !remote || screen);
   ctxEl('ctx-sep-view').classList.toggle('hidden', !remote);
   ctxShowNoVideo.checked = showNoVideo;
+  // Owner and admins (server/room-mod.js): on the person's card only, never on yourself.
+  // Optional like the nerd row: an older cached HTML has no such items.
+  const me = engine.myRole;
+  const theirs = peer.role || null;
+  const canAdmin = remote && !screen && me === 'owner' && theirs !== 'owner';
+  const canRemove = remote && !screen && !!me && theirs !== 'owner' && (theirs !== 'admin' || me === 'owner');
+  const modRow = (rowId, show, text) => {
+    const row = videoContextMenu.querySelector(`#${rowId}`);
+    if (!row) return;
+    row.classList.toggle('hidden', !show);
+    if (text) row.textContent = tr(text);
+  };
+  modRow('ctx-row-admin', canAdmin, theirs === 'admin' ? 'Remover admin' : 'Tornar admin');
+  modRow('ctx-row-kick', canRemove, `Expulsar ${peer.name || 'Amigo'}`);
+  modRow('ctx-row-ban', canRemove, `Banir ${peer.name || 'Amigo'}`);
+  modRow('ctx-sep-mod', canAdmin || canRemove);
 
   fadeShow(videoContextMenu);
   const rect = videoContextMenu.getBoundingClientRect();
@@ -3209,6 +3261,38 @@ ctxVideoOff?.addEventListener('change', () => {
   saveAudioPrefs(contextMenuTargetId, { videoOff: ctxVideoOff.checked });
   scheduleRender();
 });
+
+// Owner/admin actions (server/room-mod.js). Kick and ban ask first: they throw the person out.
+async function moderatePeer(action) {
+  const id = contextMenuTargetId;
+  closeContextMenu();
+  const peer = id && findParticipant(id);
+  if (!peer || peer.isLocal) return;
+  const name = peer.name || 'Amigo';
+  if (action === 'kick' || action === 'ban') {
+    const ok = await confirmDialog(action === 'ban'
+      ? { title: tr(`Banir ${name}?`), message: tr('A pessoa sai da chamada e não pode voltar enquanto a sala existir.'), confirmLabel: tr('Banir'), danger: true }
+      : { title: tr(`Expulsar ${name}?`), message: tr('A pessoa sai da chamada, mas pode entrar de novo pelo código ou pelo link.'), confirmLabel: tr('Expulsar'), danger: true });
+    if (!ok) return;
+  } else if (action === 'admin' && peer.role === 'admin') {
+    action = 'unadmin';
+  }
+  try {
+    await engine.moderate(id, action);
+    showToast(tr({
+      kick: `${name} foi expulso da sala.`,
+      ban: `${name} foi banido da sala.`,
+      admin: `${name} agora é admin da sala.`,
+      unadmin: `${name} não é mais admin da sala.`
+    }[action]));
+    scheduleRender();
+  } catch (err) {
+    showToast(err.message || tr('Não foi possível fazer isso agora.'));
+  }
+}
+$('ctx-row-admin')?.addEventListener('click', () => moderatePeer('admin'));
+$('ctx-row-kick')?.addEventListener('click', () => moderatePeer('kick'));
+$('ctx-row-ban')?.addEventListener('click', () => moderatePeer('ban'));
 
 // "Abrir perfil": the person's profile card where the menu was.
 $('ctx-row-profile')?.addEventListener('click', () => {
@@ -4497,6 +4581,7 @@ btnDockEndcall?.addEventListener('click', async () => {
 
 function leaveCurrentRoom({ keepUrl = false } = {}) {
   closeProfile();
+  closeContextMenu();
   if (engine.activeRoomId) playSound('leave');
   engine.leaveRoom();
   closeAllPopouts();

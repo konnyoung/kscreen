@@ -229,6 +229,20 @@ export function createSfuManager({ rooms, env, sendJson, readJson, log = console
     return { url: node.url, token, key: `${node.id}@${node.rev}`, node: node.name };
   }
 
+  // Kick/ban: the person's page leaves on its own, but a token stays valid for hours, so the
+  // media server drops them too (a modified page can't stay listening).
+  async function removeParticipant(room, identity) {
+    const node = nodeById(room.sfuNode);
+    if (!node || room.mode !== 'sfu') return;
+    const token = livekitJwt(node, { video: { room: room.id, roomAdmin: true }, ttlS: 60 });
+    await fetch(`${httpBase(node.url)}/twirp/livekit.RoomService/RemoveParticipant`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ room: room.id, identity }),
+      signal: AbortSignal.timeout(HEALTH_TIMEOUT_MS)
+    }).catch(() => {});
+  }
+
   function migrateRoom(room, to, why) {
     if (!to || room.sfuNode === to.id) return false;
     const from = nodeById(room.sfuNode);
@@ -837,6 +851,7 @@ export function createSfuManager({ rooms, env, sendJson, readJson, log = console
     reportTests,
     roomKey,
     tokenFor,
+    removeParticipant,
     reportTraffic,
     nodeName: (id) => nodeById(id)?.name || null,
     admin,

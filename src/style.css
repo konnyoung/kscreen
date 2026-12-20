@@ -3627,6 +3627,12 @@ input:focus-visible + .k-switch { outline: 2px solid var(--accent); outline-offs
 .device-icon { display: inline-flex; align-items: center; flex: 0 0 auto; color: rgba(255, 255, 255, 0.7); margin-left: 2px; }
 .device-icon svg { width: 13px; height: 13px; }
 .device-icon.hidden { display: none; }
+/* Room roles (server/room-mod.js): crown for the owner, shield for admins */
+.role-icon { display: inline-flex; align-items: center; flex: 0 0 auto; margin-left: -2px; }
+.role-icon svg { width: 14px; height: 14px; filter: drop-shadow(0 1px 1px rgba(0, 0, 0, 0.45)); }
+.role-icon[data-role="owner"] { color: #f5c518; }
+.role-icon[data-role="admin"] { color: #7fb2ff; }
+.role-icon.hidden { display: none; }
 
 /* ==========================================================================
    GUEST LOGIN MODAL
