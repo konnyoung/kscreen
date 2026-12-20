@@ -400,6 +400,9 @@ export function createVoiceBridge({ env, rooms, log = console }) {
         s = found;
         if (s.ws && s.ws !== ws) { try { s.ws.close(4006, 'replaced'); } catch { /* closed */ } }
         s.ws = ws;
+        // A new node (failover) or a reconnect starts its own RTP sequence and timestamp: the
+        // senders are told on its first packet, or they drop the new numbers as old ones.
+        s.newSource = true;
         reply(8, { heartbeat_interval: HEARTBEAT_MS, v: 4 });
         reply(2, { ssrc: s.ssrc, ip: udpIpFor(req), port, modes: MODES, heartbeat_interval: HEARTBEAT_MS });
         log.log(`[BOT-VOICE] Node de áudio conectado à sala ${s.roomId}`);
@@ -447,6 +450,11 @@ export function createVoiceBridge({ env, rooms, log = console }) {
       ssrc: s.ssrc,
       marker: !!(buf[1] & 0x80)
     });
+    if (s.newSource) {
+      s.newSource = false;
+      if (s.sentAny) s.track.notifySourceChanged({ sequenceNumber: header.sequenceNumber, timestamp: header.timestamp });
+    }
+    s.sentAny = true;
     s.track.writeRtp(new werift.RtpPacket(header, opus));
     if (!opus.equals(OPUS_SILENCE)) {
       s.lastAudio = Date.now();
