@@ -86,3 +86,23 @@ test('roles and bans come back from a signed copy when the room is recreated', (
   assert.equal(mod.restore(mod.init({ id: 'zzz-zzz-zzz', peers: new Map(), recreatedAt: Date.now() }), token), false);
   assert.equal(mod.restore(room(r.id), token), false);
 });
+
+test('owner and admins see the ban list (without IPs) and unban', () => {
+  const r = room();
+  const a = join(r, 'a');
+  const b = join(r, 'b');
+  const c = join(r, 'c');
+  const g = join(r, 'g_1', { guest: true, ip: '1.2.3.4', avatarUrl: '/avatars/2.jpg' });
+  mod.act(r, a, b, 'admin');
+  mod.act(r, a, g, 'ban');
+  assert.equal(mod.banList(r, 'c'), null);
+  const list = mod.banList(r, 'b');
+  assert.equal(list.length, 1);
+  assert.equal(list[0].by, 'a');
+  assert.equal(list[0].avatarUrl, '/avatars/2.jpg');
+  assert.equal('ip' in list[0], false);
+  assert.equal(mod.unban(r, c, 'g_1').status, 403);
+  assert.equal(mod.unban(r, b, 'g_1').ok, true);
+  assert.equal(mod.isBanned(r, { id: 'g_2', guest: true }, '1.2.3.4'), false);
+  assert.equal(mod.unban(r, b, 'g_1').status, 404);
+});

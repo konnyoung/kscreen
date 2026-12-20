@@ -446,6 +446,9 @@ export class P2PEngine {
     // handed back when a re-join recreates the room after a server restart (server/room-mod.js).
     this.myRole = null;
     this.modToken = '';
+    // Banned accounts (owner and admins only): [{ userId, name, avatarUrl, by, at }].
+    this.roomBans = [];
+    this.onBansChange = options.onBansChange || (() => {});
     this.myAvatarUrl = options.avatarUrl || '/avatar.png';
     this.activeRoomId = null;
     // True only once the server accepted the join (activeRoomId is set while still trying).
@@ -562,6 +565,7 @@ export class P2PEngine {
     this.activeRoomId = cleanRoomId;
     this.myRole = null;
     this.modToken = '';
+    this.applyBans(null);
     const session = {};
     this.session = session;
     this.setStatus('connecting');
@@ -744,7 +748,16 @@ export class P2PEngine {
     this.notifyPeersUpdate();
   }
 
-  // Owner/admin actions on someone in the room: kick | ban | admin | unadmin.
+  applyBans(list) {
+    const next = Array.isArray(list) ? list : [];
+    const key = next.map(b => `${b.userId}:${b.at}`).join(',');
+    if (key === (this.bansSeen || '')) return;
+    this.bansSeen = key;
+    this.roomBans = next;
+    this.onBansChange(next);
+  }
+
+  // Owner/admin actions on someone in the room: kick | ban | admin | unadmin | unban (an account id).
   async moderate(peerId, action) {
     const res = await fetch('/api/room/mod', {
       method: 'POST',
@@ -753,6 +766,7 @@ export class P2PEngine {
     });
     const data = await res.json().catch(() => ({}));
     if (!res.ok) throw Object.assign(new Error(data.error || 'Não foi possível fazer isso agora.'), { status: res.status });
+    this.applyBans(data.bans);
     if (Array.isArray(data.peers)) {
       this.applyMod(data.peers.find(p => p.id === this.myPeerId)?.role, data.mod, data.peers);
       this.syncRoster(data.peers.filter(p => p.id !== this.myPeerId));
@@ -818,6 +832,7 @@ export class P2PEngine {
             }
           }
           this.applyMod((data.peers || []).find(p => p.id === this.myPeerId)?.role, data.mod, data.peers || []);
+          this.applyBans(data.bans);
           this.syncRoster((data.peers || []).filter(p => p.id !== this.myPeerId));
           this.checkStuckPeers();
           failures = 0;

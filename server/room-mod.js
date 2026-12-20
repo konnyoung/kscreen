@@ -26,7 +26,7 @@ export function createRoomMod({ secret, log = console }) {
   function init(room) {
     room.ownerId ??= null;
     room.admins ||= new Set();
-    room.bans ||= new Map(); // userId -> { name, ip, at }
+    room.bans ||= new Map(); // userId -> { name, avatarUrl, ip, by, at }
     room.kicked ||= new Map(); // peerId -> { code, at }
     room.modV ||= Date.now();
     return room;
@@ -71,7 +71,7 @@ export function createRoomMod({ secret, log = console }) {
       v: room.modV,
       o: room.ownerId,
       a: [...room.admins],
-      b: [...room.bans].map(([id, b]) => [id, b.name || '', b.ip || ''])
+      b: [...room.bans].map(([id, b]) => [id, b.name || '', b.ip || '', b.by || '', b.avatarUrl || '', b.at || 0])
     };
     const body = Buffer.from(JSON.stringify(data)).toString('base64url');
     return `${body}.${sign(body)}`;
@@ -104,7 +104,13 @@ export function createRoomMod({ secret, log = console }) {
     room.admins = new Set((Array.isArray(data.a) ? data.a : []).filter(id => typeof id === 'string').slice(0, MAX_ADMINS));
     room.bans = new Map((Array.isArray(data.b) ? data.b : []).slice(0, MAX_BANS)
       .filter(b => Array.isArray(b) && typeof b[0] === 'string')
-      .map(([id, name, ip]) => [id, { name: String(name || ''), ip: String(ip || ''), at: Date.now() }]));
+      .map(([id, name, ip, by, avatarUrl, at]) => [id, {
+        name: String(name || '').slice(0, 64),
+        ip: String(ip || '').slice(0, 64),
+        by: String(by || '').slice(0, 64),
+        avatarUrl: String(avatarUrl || '').slice(0, 512),
+        at: Number.isFinite(at) && at > 0 ? at : Date.now()
+      }]));
     room.restoredAt = Date.now();
     log.log(`[MOD] Cargos e banimentos da sala ${room.id} restaurados (${room.bans.size} banidos)`);
     return true;
@@ -126,6 +132,25 @@ export function createRoomMod({ secret, log = console }) {
     for (const peer of [...room.peers.values()]) {
       if (isBanned(room, peer, peer.ip)) removeUser(room, peer.userId, 'BANNED', onRemove);
     }
+  }
+
+  // The ban list, only for the owner and admins (who can unban): never the IPs.
+  function banList(room, userId) {
+    if (!roleOf(room, userId)) return null;
+    return [...(room.bans || new Map())].map(([id, b]) => ({ userId: id, name: b.name, avatarUrl: b.avatarUrl || null, by: b.by || null, at: b.at }))
+      .sort((a, b) => b.at - a.at);
+  }
+
+  // Lets a banned account (and, for a guest, its IP) in again.
+  function unban(room, actor, userId) {
+    init(room);
+    if (!roleOf(room, actor.userId)) return { status: 403, error: 'Só o dono e os admins podem desbanir.' };
+    const ban = room.bans.get(userId);
+    if (!ban) return { status: 404, error: 'Essa pessoa não está banida.' };
+    room.bans.delete(userId);
+    touch(room);
+    log.log(`[MOD] "${actor.name}" desbaniu "${ban.name}" da sala ${room.id}`);
+    return { ok: true };
   }
 
   // action: kick | ban | admin | unadmin. Returns { ok } or { status, error }.
@@ -154,7 +179,7 @@ export function createRoomMod({ secret, log = console }) {
     }
     if (action === 'ban') {
       if (room.bans.size >= MAX_BANS) return { status: 400, error: 'Banidos demais nesta sala.' };
-      room.bans.set(target.userId, { name: target.name, ip: target.guest ? target.ip || '' : '', at: Date.now() });
+      room.bans.set(target.userId, { name: target.name, avatarUrl: target.avatarUrl || '', ip: target.guest ? target.ip || '' : '', by: actor.name, at: Date.now() });
       room.admins.delete(target.userId);
       touch(room);
     }
@@ -164,5 +189,5 @@ export function createRoomMod({ secret, log = console }) {
     return { ok: true };
   }
 
-  return { init, roleOf, ensureOwner, isBanned, snapshot, restore, enforceBans, act };
+  return { init, roleOf, ensureOwner, isBanned, snapshot, restore, enforceBans, act, unban, banList };
 }

@@ -1107,7 +1107,8 @@ function createSignalingMiddleware(env) {
         const signals = peer.queue;
         peer.queue = [];
         const p2pTest = sfu.testsFor(room, peer);
-        sendJson(res, 200, { signals, peers: roster(room), mod: modToken(room), mode: room.mode, ...(room.mode === 'sfu' ? { sfu: sfu.roomKey(room) } : {}), ...(p2pTest.length ? { p2pTest } : {}) });
+        const bans = mod.banList(room, peer.userId);
+        sendJson(res, 200, { signals, peers: roster(room), mod: modToken(room), ...(bans ? { bans } : {}), mode: room.mode, ...(room.mode === 'sfu' ? { sfu: sfu.roomKey(room) } : {}), ...(p2pTest.length ? { p2pTest } : {}) });
         return;
       }
 
@@ -1120,14 +1121,16 @@ function createSignalingMiddleware(env) {
           sendJson(res, 404, { error: 'Sala ou participante não encontrado' });
           return;
         }
-        const target = room.peers.get(cleanPeerId(data.target));
-        const result = mod.act(room, actor, target, String(data.action || ''), dropFromSfu(room));
+        // unban: the target is an account (it is no longer in the room).
+        const result = data.action === 'unban'
+          ? mod.unban(room, actor, String(data.target || '').slice(0, 64))
+          : mod.act(room, actor, room.peers.get(cleanPeerId(data.target)), String(data.action || ''), dropFromSfu(room));
         if (!result.ok) {
           sendJson(res, result.status, { error: result.error });
           return;
         }
         if (data.action === 'kick' || data.action === 'ban') sfu.evaluate(room);
-        sendJson(res, 200, { success: true, peers: roster(room), mod: modToken(room) });
+        sendJson(res, 200, { success: true, peers: roster(room), mod: modToken(room), bans: mod.banList(room, actor.userId) });
         return;
       }
 

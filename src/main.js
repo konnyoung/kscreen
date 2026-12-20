@@ -411,6 +411,7 @@ const engine = new KScreenEngine({
     leaveCurrentRoom();
     showToast(tr(`Você entrou nesta sala em outro ${DEVICE_LABEL[device] || 'dispositivo'}. Esta janela saiu da chamada.`), 6000);
   },
+  onBansChange: () => renderBans(),
   onRemoved: (code) => {
     leaveCurrentRoom();
     showToast(tr(code === 'BANNED' ? 'Você foi banido desta sala.' : 'Você foi expulso da sala.'), 6000);
@@ -4526,6 +4527,7 @@ const roomCodeMenu = $('room-code-menu');
 function toggleRoomCodeMenu(open) {
   if (!roomCodeMenu || !btnCopyRoomCode) return;
   if (open) {
+    renderBans();
     const r = btnCopyRoomCode.getBoundingClientRect();
     roomCodeMenu.style.left = `${Math.max(8, r.left)}px`;
     roomCodeMenu.style.top = `${r.bottom + 6}px`;
@@ -4546,6 +4548,67 @@ $('room-menu-copy-link')?.addEventListener('click', () => {
   toggleRoomCodeMenu(false);
   copyRoomInvite();
 });
+// "Banidos (N)": owner and admins see who is banned and can let them back in.
+const bansModal = $('bans-modal');
+const bansList = $('bans-list');
+
+function banAge(at) {
+  const min = Math.max(0, Math.round((Date.now() - at) / 60000));
+  if (min < 1) return tr('agora há pouco');
+  if (min < 60) return tr(`há ${min} min`);
+  const h = Math.round(min / 60);
+  return h < 24 ? tr(`há ${h} h`) : tr(`há ${Math.round(h / 24)} d`);
+}
+
+function renderBans() {
+  const bans = engine.myRole ? engine.roomBans : [];
+  const item = $('room-menu-bans');
+  if (item) {
+    item.classList.toggle('hidden', !bans.length);
+    item.textContent = `${tr('Banidos')} (${bans.length})`;
+    $('room-menu-sep-bans')?.classList.toggle('hidden', !bans.length);
+  }
+  if (!bansModal || bansModal.classList.contains('hidden')) return;
+  // Lost the role (or left) while it was open: nothing to manage any more.
+  if (!engine.myRole || !engine.activeRoomId) {
+    closeModal(bansModal);
+    return;
+  }
+  $('bans-empty').classList.toggle('hidden', bans.length > 0);
+  bansList.innerHTML = bans.map(b => `
+    <li class="bans-row">
+      <img class="bans-avatar" src="${escapeHtml(safeAvatar(b.avatarUrl))}" alt="" />
+      <span class="bans-who">
+        <span class="bans-name">${escapeHtml(b.name || tr('Usuário'))}</span>
+        <span class="bans-meta">${escapeHtml(b.by ? tr(`Banido por ${b.by}`) : tr('Banido'))} · ${escapeHtml(banAge(b.at))}</span>
+      </span>
+      <button type="button" class="plm-btn plm-btn-ghost bans-unban" data-user="${escapeHtml(b.userId)}">${escapeHtml(tr('Desbanir'))}</button>
+    </li>`).join('');
+}
+
+$('room-menu-bans')?.addEventListener('click', () => {
+  toggleRoomCodeMenu(false);
+  if (!engine.myRole) return;
+  openModal(bansModal, $('bans-modal-close'));
+  renderBans();
+});
+$('bans-modal-close')?.addEventListener('click', () => closeModal(bansModal));
+bansModal?.addEventListener('pointerdown', (e) => { if (e.target === bansModal) closeModal(bansModal); });
+document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && bansModal && !bansModal.classList.contains('hidden')) closeModal(bansModal); });
+bansList?.addEventListener('click', async (e) => {
+  const btn = e.target.closest('.bans-unban');
+  if (!btn || btn.disabled) return;
+  const ban = engine.roomBans.find(b => b.userId === btn.dataset.user);
+  btn.disabled = true;
+  try {
+    await engine.moderate(btn.dataset.user, 'unban');
+    showToast(tr(`${ban?.name || 'A pessoa'} foi desbanido e pode entrar de novo.`));
+  } catch (err) {
+    btn.disabled = false;
+    showToast(err.message || tr('Não foi possível fazer isso agora.'));
+  }
+});
+
 document.addEventListener('pointerdown', (e) => {
   if (isShown(roomCodeMenu) && !roomCodeMenu.contains(e.target) && !btnCopyRoomCode.contains(e.target)) toggleRoomCodeMenu(false);
 });
@@ -4582,6 +4645,7 @@ btnDockEndcall?.addEventListener('click', async () => {
 function leaveCurrentRoom({ keepUrl = false } = {}) {
   closeProfile();
   closeContextMenu();
+  closeModal($('bans-modal'));
   if (engine.activeRoomId) playSound('leave');
   engine.leaveRoom();
   closeAllPopouts();

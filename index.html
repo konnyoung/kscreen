@@ -39,6 +39,8 @@
           <div class="discord-context-menu room-code-menu hidden" id="room-code-menu" role="menu" aria-label="Convidar para a sala">
             <button type="button" class="ctx-item" id="room-menu-copy-code" role="menuitem">Copiar código da sala</button>
             <button type="button" class="ctx-item" id="room-menu-copy-link" role="menuitem">Copiar link da sala</button>
+            <div class="ctx-separator hidden" id="room-menu-sep-bans"></div>
+            <button type="button" class="ctx-item hidden" id="room-menu-bans" role="menuitem">Banidos</button>
           </div>
           <div class="topbar-separator" aria-hidden="true"></div>
 
@@ -456,6 +458,21 @@
             <span class="plm-foot-spacer"></span>
             <button type="button" class="plm-btn plm-btn-ghost" id="update-modal-later">Agora não</button>
             <button type="button" class="plm-btn plm-btn-accent" id="update-modal-open">Ver no GitHub</button>
+          </footer>
+        </div>
+      </div>
+
+      <!-- Banned from this room (owner and admins): unban from here. See server/room-mod.js. -->
+      <div class="modal-backdrop hidden" id="bans-modal">
+        <div class="plm-modal plm-compact" role="dialog" aria-modal="true" aria-labelledby="bans-modal-title">
+          <header class="plm-head"><h3 id="bans-modal-title">Banidos da sala</h3></header>
+          <div class="plm-body">
+            <p class="plm-copy hidden" id="bans-empty">Ninguém está banido desta sala.</p>
+            <ul class="bans-list" id="bans-list"></ul>
+          </div>
+          <footer class="plm-foot">
+            <span class="plm-foot-spacer"></span>
+            <button type="button" class="plm-btn plm-btn-ghost" id="bans-modal-close">Fechar</button>
           </footer>
         </div>
       </div>
