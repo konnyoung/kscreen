@@ -44,7 +44,8 @@ export function createRoomMod({ secret, log = console }) {
   // Called whenever someone joins or leaves: there is always an owner while the room has people.
   function ensureOwner(room) {
     init(room);
-    const people = [...room.peers.values()];
+    // Bots (server/voice-bridge.js) never own a room.
+    const people = [...room.peers.values()].filter(p => !p.bot);
     if (!people.length) return;
     if (room.ownerId && people.some(p => p.userId === room.ownerId)) return;
     if (room.ownerId && room.restoredAt && Date.now() - room.restoredAt < RESTORE_GRACE_MS) return;

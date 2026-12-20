@@ -531,6 +531,11 @@
               <span class="admin-nav-label">Servidores de mídia</span>
               <span class="admin-nav-badge" id="admin-badge-sfu"></span>
             </button>
+            <button type="button" class="admin-nav-link" data-section="bots">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="8" width="16" height="12" rx="3"/><path d="M12 4v4M9 14h.01M15 14h.01M2 13v3M22 13v3"/></svg>
+              <span class="admin-nav-label">Bots</span>
+              <span class="admin-nav-badge" id="admin-badge-bots"></span>
+            </button>
             <div class="admin-nav-group">Sistema</div>
             <button type="button" class="admin-nav-link" data-section="system">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M4.2 4.2l2.1 2.1M17.7 17.7l2.1 2.1M2 12h3M19 12h3M4.2 19.8l2.1-2.1M17.7 6.3l2.1-2.1"/></svg>
@@ -702,6 +707,37 @@
                     </div>
                     <p class="sfu-form-hint" id="admin-sfu-storage"></p>
                   </form>
+                </section>
+              </section>
+
+              <!-- Bots (server/bots.js) -->
+              <section class="admin-section hidden" data-section="bots">
+                <section class="admin-card">
+                  <div class="admin-card-head">
+                    <h3 class="admin-card-title">Bots</h3>
+                    <button type="button" class="admin-card-link" id="btn-bot-add">+ Novo bot</button>
+                  </div>
+                  <form class="sfu-form hidden" id="admin-bot-form" autocomplete="off">
+                    <h4 class="sfu-form-title">Novo bot</h4>
+                    <div class="sfu-form-grid">
+                      <label class="sfu-field"><span>Nome</span><input type="text" name="name" placeholder="Kennyy" maxlength="32" required /></label>
+                      <label class="sfu-field"><span>Foto <small>(opcional, URL https)</small></span><input type="text" name="avatarUrl" placeholder="https://…/avatar.png" spellcheck="false" maxlength="400" /></label>
+                    </div>
+                    <div class="sfu-form-actions">
+                      <button type="submit" class="sfu-btn primary">Criar e gerar token</button>
+                      <button type="button" class="sfu-btn" id="admin-bot-cancel">Cancelar</button>
+                      <span class="sfu-form-result" id="admin-bot-form-result" role="status"></span>
+                    </div>
+                  </form>
+                  <div class="bot-token hidden" id="admin-bot-token">
+                    <p class="sfu-form-hint">Token de <strong id="admin-bot-token-name"></strong>. Guarde agora: ele não aparece de novo. Vai no <code>KSCREEN_BOT_TOKEN</code> do bot.</p>
+                    <div class="bot-token-row">
+                      <code class="bot-token-value" id="admin-bot-token-value"></code>
+                      <button type="button" class="sfu-btn" id="admin-bot-token-copy">Copiar</button>
+                    </div>
+                  </div>
+                  <div class="sfu-nodes" id="admin-bot-list"></div>
+                  <p class="sfu-form-hint">O bot entra numa sala quando alguém usa um comando dele no chat (por exemplo <code>/play</code>). O áudio vem de um node Lavalink, como o Kennyy-Link, pelo servidor de voz do kScreen. Por enquanto só em salas P2P.</p>
                 </section>
               </section>
 

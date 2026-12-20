@@ -16,6 +16,8 @@
   "dependencies": {
     "@twemoji/api": "^17.0.3",
     "emojibase-data": "^16.0.3",
-    "livekit-client": "2.23.0"
+    "livekit-client": "2.23.0",
+    "werift": "^0.29.4",
+    "ws": "^8.23.4"
   }
 }

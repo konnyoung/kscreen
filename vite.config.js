@@ -4,6 +4,8 @@ import { createChat, dropChat } from './server/chat.js';
 import { createSfuManager } from './server/sfu-nodes.js';
 import { createRoomMod } from './server/room-mod.js';
 import { createDiscordEmbedMiddleware } from './server/discord-embed.js';
+import { createBots } from './server/bots.js';
+import { createVoiceBridge, humans } from './server/voice-bridge.js';
 import { randomBytes, createHmac, createHash, timingSafeEqual, scryptSync } from 'node:crypto';
 
 // In-memory room signaling cache for Full Mesh Multi-Peer P2P
@@ -163,7 +165,7 @@ function readJson(req) {
 // state: what the person reported in the poll (streaming, voice, watching), so everyone knows it
 // even without a working connection to them. v2: understands "redial" and the room changing mode.
 function roster(room) {
-  return Array.from(room.peers.values(), p => ({ id: p.id, userId: p.userId, name: p.name, username: p.username || null, guest: !!p.guest, avatarUrl: p.avatarUrl, nameColor: p.nameColor || null, device: p.device, ...(room.ownerId === p.userId ? { role: 'owner' } : room.admins?.has(p.userId) ? { role: 'admin' } : {}), ...(p.state ? { state: p.state } : {}), ...(p.hybrid ? { v2: true } : {}) }));
+  return Array.from(room.peers.values(), p => ({ id: p.id, userId: p.userId, name: p.name, username: p.username || null, guest: !!p.guest, avatarUrl: p.avatarUrl, nameColor: p.nameColor || null, device: p.device, ...(room.ownerId === p.userId ? { role: 'owner' } : room.admins?.has(p.userId) ? { role: 'admin' } : {}), ...(p.state ? { state: p.state } : {}), ...(p.hybrid ? { v2: true } : {}), ...(p.bot ? { bot: true } : {}) }));
 }
 
 // Reported by the client with the poll (?st=): its own state. Only known fields, bounded.
@@ -362,6 +364,12 @@ function createSignalingMiddleware(env) {
     }
   };
   const chat = createChat({ rooms, normalizeRoomId, cleanPeerId, sendJson, readJson, env, secret: sessionSecret });
+  // Bots (server/bots.js): token accounts, chat commands and voice through a Discord-style voice
+  // server (server/voice-bridge.js) that Kennyy-Link and other Lavalink nodes connect to.
+  const bots = createBots({ env, rooms, normalizeRoomId, sendJson, readJson });
+  const voice = createVoiceBridge({ env, rooms });
+  chat.onMessage = bots.onChatMessage;
+  chat.onInteract = bots.onInteract;
   // Shared with turn-server/kscreen_turn.py (its TURN_SECRET); empty = no TURN offered.
   const turnSecret = env.TURN_SECRET || '';
   // Admin panel ("kstatus"): only these Discord ids get /api/admin/stats (none when ADMIN_IDS is empty).
@@ -624,6 +632,12 @@ function createSignalingMiddleware(env) {
         return;
       }
 
+      // Bots authenticate with a token (Authorization: Bot ...), not with the session cookie.
+      if (url.pathname.startsWith('/api/bot/')) {
+        await bots.handle(req, res, url, { chat, voice });
+        return;
+      }
+
       // --- ROOM MANAGEMENT ROUTES (Discord login required) ---
       const user = sessions.read(req);
       if (!user) {
@@ -650,6 +664,22 @@ function createSignalingMiddleware(env) {
 
       // Room text chat (server/chat.js)
       if (await chat(req, res, url, user)) return;
+
+      // Slash commands of the bots online now (chat autocomplete).
+      if (req.method === 'GET' && url.pathname === '/api/room/commands') {
+        sendJson(res, 200, { commands: bots.commandList() });
+        return;
+      }
+
+      // Admin panel: bot tokens (server/bots.js).
+      if (url.pathname === '/api/admin/bots' || url.pathname.startsWith('/api/admin/bots/')) {
+        if (!adminIds.has(String(user.id))) {
+          sendJson(res, 404, { error: 'Não encontrado' });
+          return;
+        }
+        await bots.admin(req, res, url);
+        return;
+      }
 
       // Admin panel: media server nodes (add, edit, test, migrate, traffic).
       if (url.pathname.startsWith('/api/admin/sfu')) {
@@ -926,7 +956,7 @@ function createSignalingMiddleware(env) {
 
         // Full room: the same person re-joining (reconnect, reload) still gets in.
         if (room.maxPeers && !room.peers.has(peerId)) {
-          const others = [...room.peers.values()].filter(p => p.userId !== user.id).length;
+          const others = [...room.peers.values()].filter(p => p.userId !== user.id && !p.bot).length;
           if (others >= room.maxPeers) {
             sendJson(res, 403, { error: `A sala está cheia (${room.maxPeers} pessoas).`, code: 'ROOM_FULL' });
             return;
@@ -1024,6 +1054,13 @@ function createSignalingMiddleware(env) {
         }
 
         const payload = data.payload ?? null;
+        fromPeer.lastSeen = Date.now();
+        // A bot (server/voice-bridge.js) lives in this process: its signals go straight to it.
+        if (targetPeer.bridge) {
+          targetPeer.bridge.signal(fromPeerId, data.type, payload);
+          sendJson(res, 200, { success: true });
+          return;
+        }
         const queue = targetPeer.queue;
         // A new main-connection offer replaces the old connection: whatever is still queued for
         // the old one is useless (a background tab can pile up hundreds of candidates).
@@ -1145,7 +1182,8 @@ function createSignalingMiddleware(env) {
           mod.ensureOwner(room);
           // The last person left on purpose: the room and its chat go now ("quando todos saírem,
           // o chat é apagado"). A reload/closed tab (no `final`) keeps the 5-minute grace.
-          if (data.final === true && room.peers.size === 0) {
+          if (data.final === true && humans(room) === 0) {
+            voice.closeRoom(room, 'empty');
             console.log(`[P2P-SIGNAL] Sala ${room.id} vazia: removida com o chat`);
             dropChat(room);
             rooms.delete(room.id);

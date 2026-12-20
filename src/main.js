@@ -1236,7 +1236,8 @@ function getParticipantList() {
       nameColor: engine.roster.get(p.id)?.nameColor || null,
       avatarUrl: safeAvatar(p.avatarUrl),
       device: p.device || engine.roster.get(p.id)?.device,
-      role: engine.roster.get(p.id)?.role || null,
+      // A bot (server/voice-bridge.js) shows a BOT tag where the role icon goes.
+      role: engine.roster.get(p.id)?.bot ? 'bot' : engine.roster.get(p.id)?.role || null,
       isLocal: false,
       isStreaming: !!p.isStreaming,
       // Screen video only; camera has its own stream and audio is played from remoteStream
@@ -1266,7 +1267,7 @@ function getParticipantList() {
       nameColor: g.nameColor || null,
       avatarUrl: safeAvatar(g.avatarUrl),
       device: g.device,
-      role: g.role || null,
+      role: g.bot ? 'bot' : g.role || null,
       isLocal: false,
       isStreaming: !!g.state?.s,
       stream: null,
@@ -1741,9 +1742,10 @@ function renderDeviceIcon(nameEl, device) {
 // Room roles (server/room-mod.js): a yellow crown for the owner, a shield for admins.
 const ROLE_ICONS = {
   owner: '<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M2.5 7.5 7.4 11 12 4l4.6 7 4.9-3.5L19.6 18H4.4L2.5 7.5zM4.6 19.5h14.8V21H4.6z"/></svg>',
-  admin: '<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 2 4 5v6c0 5 3.4 9.7 8 11 4.6-1.3 8-6 8-11V5l-8-3z"/></svg>'
+  admin: '<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 2 4 5v6c0 5 3.4 9.7 8 11 4.6-1.3 8-6 8-11V5l-8-3z"/></svg>',
+  bot: '<span class="bot-tag">BOT</span>'
 };
-const ROLE_LABEL = { owner: 'Dono da sala', admin: 'Admin da sala' };
+const ROLE_LABEL = { owner: 'Dono da sala', admin: 'Admin da sala', bot: 'Bot' };
 
 function renderRoleIcon(nameEl, role) {
   if (!nameEl) return;
@@ -3202,7 +3204,7 @@ function openContextMenu(e, id, tileId = `${id}:user`, view = window) {
   // Optional like the nerd row: an older cached HTML has no such items.
   const me = engine.myRole;
   const theirs = peer.role || null;
-  const canAdmin = remote && !screen && me === 'owner' && theirs !== 'owner';
+  const canAdmin = remote && !screen && me === 'owner' && theirs !== 'owner' && theirs !== 'bot';
   const canRemove = remote && !screen && !!me && theirs !== 'owner' && (theirs !== 'admin' || me === 'owner');
   const modRow = (rowId, show, text) => {
     const row = videoContextMenu.querySelector(`#${rowId}`);
@@ -4687,6 +4689,7 @@ const ADMIN_SECTIONS = {
   rooms: { title: 'Salas', group: 'Servidor' },
   turn: { title: 'TURN (legado)', group: 'Servidor' },
   sfu: { title: 'Servidores de mídia', group: 'Servidor' },
+  bots: { title: 'Bots', group: 'Servidor' },
   system: { title: 'Sistema', group: 'Sistema' }
 };
 const ADMIN_ICON_USERS = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="9" cy="8" r="4"/><path d="M2 21a7 7 0 0 1 14 0M17 11a4 4 0 0 0 0-8M22 21a7 7 0 0 0-4-6.3"/></svg>';
@@ -4747,6 +4750,7 @@ function setAdminSection(section) {
   diagnosticsModal.querySelector('.admin-main-body').scrollTop = 0;
   if (section === 'log' && logConsole) logConsole.scrollTop = logConsole.scrollHeight;
   if (section === 'sfu') renderAdminSfu();
+  if (section === 'bots') loadAdminBots();
 }
 
 diagnosticsModal?.addEventListener('click', (e) => {
@@ -4800,6 +4804,97 @@ async function adminPost(path, body) {
   if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
   return data;
 }
+
+// --------------------------------------------------------------------------
+// Admin: bots (server/bots.js). A token is shown once, right after it is made.
+// --------------------------------------------------------------------------
+let adminBots = [];
+
+async function loadAdminBots() {
+  try {
+    const res = await fetch('/api/admin/bots', { credentials: 'same-origin', cache: 'no-store' });
+    if (!res.ok) return;
+    adminBots = (await res.json()).bots || [];
+  } catch { return; }
+  renderAdminBots();
+}
+
+function renderAdminBots() {
+  const list = $('admin-bot-list');
+  if (!list) return;
+  const online = adminBots.filter(b => b.online).length;
+  setText('admin-badge-bots', adminBots.length ? `${online}/${adminBots.length}` : '');
+  if (!adminBots.length) {
+    list.innerHTML = adminEmpty('Nenhum bot ainda. Crie um para gerar o token.');
+    return;
+  }
+  list.innerHTML = adminBots.map(b => `
+    <div class="sfu-node" data-bot="${escapeHtml(b.id)}">
+      <div class="sfu-node-head">
+        <img class="bot-avatar" src="${escapeHtml(safeAvatar(b.avatarUrl))}" alt="" />
+        <span class="sfu-node-name">${escapeHtml(b.name)}</span>
+        <span class="sfu-node-url">${escapeHtml(b.id)}</span>
+        <span class="sfu-node-chips">
+          <span class="admin-chip ${b.online ? 'ok' : ''}">${b.online ? 'Online' : 'Offline'}</span>
+          ${b.online ? `<span class="admin-chip">${b.commands} ${b.commands === 1 ? 'comando' : 'comandos'}</span>` : ''}
+        </span>
+      </div>
+      <div class="sfu-form-actions">
+        <button type="button" class="sfu-btn" data-bot-action="token">Gerar token novo</button>
+        <button type="button" class="sfu-btn danger" data-bot-action="delete">Remover</button>
+      </div>
+    </div>`).join('');
+}
+
+function showBotToken(bot, token) {
+  setText('admin-bot-token-name', bot.name);
+  setText('admin-bot-token-value', token);
+  $('admin-bot-token')?.classList.remove('hidden');
+}
+
+$('btn-bot-add')?.addEventListener('click', () => {
+  const form = $('admin-bot-form');
+  form?.classList.remove('hidden');
+  form?.querySelector('input[name="name"]')?.focus();
+});
+$('admin-bot-cancel')?.addEventListener('click', () => $('admin-bot-form')?.classList.add('hidden'));
+$('admin-bot-form')?.addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const form = e.currentTarget;
+  setText('admin-bot-form-result', 'Criando…');
+  try {
+    const { bot, token } = await adminPost('/api/admin/bots', { name: form.name.value, avatarUrl: form.avatarUrl.value.trim() });
+    form.reset();
+    form.classList.add('hidden');
+    setText('admin-bot-form-result', '');
+    showBotToken(bot, token);
+    loadAdminBots();
+  } catch (err) {
+    setText('admin-bot-form-result', err.message);
+  }
+});
+$('admin-bot-token-copy')?.addEventListener('click', () => {
+  navigator.clipboard?.writeText($('admin-bot-token-value')?.textContent || '').then(() => setText('admin-bot-token-copy', 'Copiado')).catch(() => {});
+  setTimeout(() => setText('admin-bot-token-copy', 'Copiar'), 1500);
+});
+$('admin-bot-list')?.addEventListener('click', async (e) => {
+  const button = e.target.closest('[data-bot-action]');
+  const bot = adminBots.find(b => b.id === button?.closest('[data-bot]')?.dataset.bot);
+  if (!button || !bot) return;
+  const action = button.dataset.botAction;
+  const question = action === 'delete'
+    ? `Remover "${bot.name}"? O token dele para de funcionar na hora.`
+    : `Gerar um token novo para "${bot.name}"? O atual para de funcionar na hora.`;
+  if (!confirm(question)) return;
+  try {
+    const data = await adminPost(`/api/admin/bots/${action}`, { id: bot.id });
+    if (action === 'token') showBotToken(bot, data.token);
+    else $('admin-bot-token')?.classList.add('hidden');
+    loadAdminBots();
+  } catch (err) {
+    alert(err.message);
+  }
+});
 
 // Line chart of traffic (kbps): exit (to viewers) as a filled line, entry (from streamers) as a
 // thin one. points: [[time, inKbps, outKbps, people], ...]. Hover shows the values.
