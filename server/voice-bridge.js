@@ -10,13 +10,16 @@
 //
 // Env: KSCREEN_VOICE_PORT (WebSocket + UDP, default 5175), KSCREEN_VOICE_ENDPOINT (what the node
 // connects to, default ws://127.0.0.1:<port>; behind a TLS proxy e.g. voz.example.com),
-// KSCREEN_VOICE_UDP_IP (IP the node sends RTP to, default 127.0.0.1), KSCREEN_BOT_ICE_PORTS
+// KSCREEN_VOICE_UDP_IP (IP the node sends RTP to, default 127.0.0.1), KSCREEN_VOICE_WS_HOST
+// (where the WebSocket listens, default 0.0.0.0; 127.0.0.1 behind a proxy), KSCREEN_BOT_ICE_PORTS
 // ("50000-50100", the bot's WebRTC ports) and KSCREEN_BOT_ICE_IP (public IP of a server behind NAT).
 import { createDecipheriv, randomBytes } from 'node:crypto';
 import dgram from 'node:dgram';
 import { numericId } from './bots.js';
 
-const MODE = 'aead_aes256_gcm_rtpsize';
+// Both AEAD modes Discord offers today. Songbird and Lavalink (Koe) pick from the list we send;
+// NodeLink asks for its configured one (xchacha20 by default) and follows our answer.
+const MODES = ['aead_aes256_gcm_rtpsize', 'aead_xchacha20_poly1305_rtpsize'];
 const HEARTBEAT_MS = 13750;
 const CHECK_MS = 2000;
 // Leaves a room where nobody (only bots) is left for this long.
@@ -26,6 +29,29 @@ const SPEAKING_HOLD_MS = 400;
 const OPUS_SILENCE = Buffer.from([0xf8, 0xff, 0xfe]);
 // Same peer id format as the clients (cleanPeerId), sorting after any of theirs: browsers dial us.
 const botPeerId = () => `p_zzzzzz${randomBytes(5).toString('hex')}`;
+
+// HChaCha20 (draft-irtf-cfrg-xchacha): 20 ChaCha rounds over constants, key and a 16-byte nonce;
+// words 0-3 and 12-15 are the subkey. Node has ChaCha20-Poly1305 but not the X variant.
+export function hchacha20(key, nonce16) {
+  const x = new Uint32Array(16);
+  x.set([0x61707865, 0x3320646e, 0x79622d32, 0x6b206574]);
+  for (let i = 0; i < 8; i++) x[4 + i] = key.readUInt32LE(i * 4);
+  for (let i = 0; i < 4; i++) x[12 + i] = nonce16.readUInt32LE(i * 4);
+  const rotl = (v, c) => (v << c) | (v >>> (32 - c));
+  const qr = (a, b, c, d) => {
+    x[a] += x[b]; x[d] = rotl(x[d] ^ x[a], 16);
+    x[c] += x[d]; x[b] = rotl(x[b] ^ x[c], 12);
+    x[a] += x[b]; x[d] = rotl(x[d] ^ x[a], 8);
+    x[c] += x[d]; x[b] = rotl(x[b] ^ x[c], 7);
+  };
+  for (let i = 0; i < 10; i++) {
+    qr(0, 4, 8, 12); qr(1, 5, 9, 13); qr(2, 6, 10, 14); qr(3, 7, 11, 15);
+    qr(0, 5, 10, 15); qr(1, 6, 11, 12); qr(2, 7, 8, 13); qr(3, 4, 9, 14);
+  }
+  const out = Buffer.alloc(32);
+  [0, 1, 2, 3, 12, 13, 14, 15].forEach((w, i) => out.writeUInt32LE(x[w], i * 4));
+  return out;
+}
 
 export const humans = (room) => [...room.peers.values()].filter(p => !p.bot).length;
 
@@ -40,6 +66,8 @@ export function createVoiceBridge({ env, rooms, log = console }) {
   const port = Number(env.KSCREEN_VOICE_PORT) || 5175;
   const endpoint = String(env.KSCREEN_VOICE_ENDPOINT || `ws://127.0.0.1:${port}`).replace(/\/+$/, '');
   const udpIp = env.KSCREEN_VOICE_UDP_IP || '127.0.0.1';
+  // Behind a TLS proxy (nginx) the WebSocket only needs to listen on 127.0.0.1.
+  const wsHost = env.KSCREEN_VOICE_WS_HOST || '0.0.0.0';
   const icePorts = parsePorts(env.KSCREEN_BOT_ICE_PORTS);
   const iceIp = String(env.KSCREEN_BOT_ICE_IP || '').trim();
 
@@ -63,7 +91,7 @@ export function createVoiceBridge({ env, rooms, log = console }) {
         udp.once('error', reject);
         udp.bind(port, () => { udp.off('error', reject); resolve(); });
       });
-      const wss = new WebSocketServer({ port });
+      const wss = new WebSocketServer({ port, host: wsHost });
       await new Promise((resolve, reject) => {
         wss.once('listening', resolve);
         wss.once('error', reject);
@@ -343,7 +371,16 @@ export function createVoiceBridge({ env, rooms, log = console }) {
 
   // --- Discord voice gateway (the node's side) ---
 
-  function onGateway(ws) {
+  // A node on this same machine reaches us through the proxy (Cloudflare shows our own public
+  // IP as its address): it gets 127.0.0.1, because clouds like Oracle don't route a server's
+  // packets to its own public IP. Any other node gets KSCREEN_VOICE_UDP_IP.
+  function udpIpFor(req) {
+    const from = String(req?.headers?.['cf-connecting-ip'] || req?.headers?.['x-real-ip'] || req?.socket?.remoteAddress || '')
+      .replace(/^::ffff:/, '');
+    return from === udpIp || from === '::1' || from.startsWith('127.') ? '127.0.0.1' : udpIp;
+  }
+
+  function onGateway(ws, req) {
     let s = null;
     let alive = setTimeout(() => ws.close(4003, 'not authenticated'), 10000);
     const reply = (op, d) => { try { ws.send(JSON.stringify({ op, d })); } catch { /* closed */ } };
@@ -364,14 +401,12 @@ export function createVoiceBridge({ env, rooms, log = console }) {
         if (s.ws && s.ws !== ws) { try { s.ws.close(4006, 'replaced'); } catch { /* closed */ } }
         s.ws = ws;
         reply(8, { heartbeat_interval: HEARTBEAT_MS, v: 4 });
-        reply(2, { ssrc: s.ssrc, ip: udpIp, port, modes: [MODE], heartbeat_interval: HEARTBEAT_MS });
+        reply(2, { ssrc: s.ssrc, ip: udpIpFor(req), port, modes: MODES, heartbeat_interval: HEARTBEAT_MS });
         log.log(`[BOT-VOICE] Node de áudio conectado à sala ${s.roomId}`);
       } else if (op === 1 && s) {
-        if (d?.data?.mode !== MODE) {
-          ws.close(4016, 'unknown encryption mode');
-          return;
-        }
-        reply(4, { mode: MODE, secret_key: [...s.secret], dave_protocol_version: 0 });
+        // A mode we don't have gets AES-GCM; clients that can't follow the answer fail as on Discord.
+        s.mode = MODES.includes(d?.data?.mode) ? d.data.mode : MODES[0];
+        reply(4, { mode: s.mode, secret_key: [...s.secret], dave_protocol_version: 0 });
       } else if (op === 3) {
         reply(6, d);
       }
@@ -420,7 +455,8 @@ export function createVoiceBridge({ env, rooms, log = console }) {
   }
 
   // rtpsize AEAD: the RTP header (and, with X set, the 4-byte extension preamble) is the
-  // additional data; then ciphertext, 16-byte tag, and a 4-byte nonce suffix.
+  // additional data; then ciphertext, 16-byte tag, and a 4-byte nonce suffix (the rest of the
+  // nonce is zeros).
   function decrypt(s, buf) {
     const cc = buf[0] & 0x0f;
     const ext = !!(buf[0] & 0x10);
@@ -428,9 +464,19 @@ export function createVoiceBridge({ env, rooms, log = console }) {
     const end = buf.length - 4;
     if (end - 16 <= head) return null;
     try {
-      const nonce = Buffer.alloc(12);
-      buf.copy(nonce, 0, end, end + 4);
-      const d = createDecipheriv('aes-256-gcm', s.secret, nonce);
+      const counter = buf.subarray(end, end + 4);
+      let d;
+      if (s.mode === MODES[1]) {
+        // XChaCha20-Poly1305 = ChaCha20-Poly1305 with a key derived by HChaCha20 from the first
+        // 16 bytes of the 24-byte nonce; the last 8 (zeros here) follow 4 zero bytes.
+        const n16 = Buffer.alloc(16);
+        counter.copy(n16, 0);
+        d = createDecipheriv('chacha20-poly1305', hchacha20(s.secret, n16), Buffer.alloc(12), { authTagLength: 16 });
+      } else {
+        const nonce = Buffer.alloc(12);
+        counter.copy(nonce, 0);
+        d = createDecipheriv('aes-256-gcm', s.secret, nonce);
+      }
       d.setAAD(buf.subarray(0, head));
       d.setAuthTag(buf.subarray(end - 16, end));
       let plain = Buffer.concat([d.update(buf.subarray(head, end - 16)), d.final()]);

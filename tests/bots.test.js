@@ -124,3 +124,10 @@ test('a bot never becomes the room owner', () => {
   mod.ensureOwner(r);
   assert.equal(r.ownerId, 'u1');
 });
+
+test('HChaCha20 matches the draft-irtf-cfrg-xchacha test vector (XChaCha20 for NodeLink)', async () => {
+  const { hchacha20 } = await import('../server/voice-bridge.js');
+  const key = Buffer.from('000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f', 'hex');
+  const nonce = Buffer.from('000000090000004a0000000031415927', 'hex');
+  assert.equal(hchacha20(key, nonce).toString('hex'), '82413b4227b27bfed30e42508a877d73a0f9e4d58a74a853c12ec41326d3ecdc');
+});
