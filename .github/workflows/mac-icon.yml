@@ -1,0 +1,46 @@
+name: kScreen macOS icon
+
+# Compiles the layered (Liquid Glass) icon, which needs Xcode, and commits the result to the
+# branch: builds of the app then only copy desktop/build/icon-mac/Assets.car.
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - macos
+    paths:
+      - desktop/build/icon.icon/**
+      - .github/workflows/mac-icon.yml
+
+permissions:
+  contents: write
+
+jobs:
+  icon:
+    runs-on: xcode-27
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7.0.1
+
+      - name: Compile the icon
+        working-directory: desktop/build
+        run: |
+          xcrun actool --version
+          mkdir -p icon-mac
+          xcrun actool icon.icon --compile icon-mac \
+            --app-icon icon --include-all-app-icons \
+            --platform macosx --target-device mac --minimum-deployment-target 13.0 \
+            --output-partial-info-plist "$RUNNER_TEMP/partial.plist" \
+            --output-format human-readable-text --errors --warnings --notices
+          cat "$RUNNER_TEMP/partial.plist"
+          ls -la icon-mac
+          test -s icon-mac/Assets.car
+          xcrun assetutil --info icon-mac/Assets.car | grep -E '"(AssetType|Name|Appearance)"' | sort | uniq -c
+
+      - name: Commit the result
+        run: |
+          git add desktop/build/icon-mac
+          git diff --cached --quiet && exit 0
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "Compila o ícone do macOS"
+          git push
