@@ -11,6 +11,10 @@ on:
       - desktop/build/icon.icon/**
       - .github/workflows/mac-icon.yml
 
+concurrency:
+  group: mac-icon-${{ github.ref }}
+  cancel-in-progress: true
+
 permissions:
   contents: write
 
@@ -43,4 +47,6 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git commit -m "Compila o ícone do macOS"
-          git push
+          # The branch may have moved while this waited for a machine.
+          git pull --rebase origin "$GITHUB_REF_NAME"
+          git push origin "HEAD:$GITHUB_REF_NAME"

@@ -113,6 +113,7 @@
       "hardenedRuntime": false,
       "artifactName": "kScreen-${version}-mac-${arch}.${ext}",
       "extendInfo": {
+        "CFBundleIconName": "icon",
         "NSMicrophoneUsageDescription": "O kScreen usa o microfone para você falar na sala.",
         "NSCameraUsageDescription": "O kScreen usa a câmera quando você a liga na sala."
       },
@@ -120,6 +121,10 @@
         {
           "from": "native/kscreen-audio-mac",
           "to": "kscreen-audio"
+        },
+        {
+          "from": "build/icon-mac/Assets.car",
+          "to": "Assets.car"
         }
       ]
     },

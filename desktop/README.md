@@ -176,6 +176,10 @@ ad-hoc, sem conta de desenvolvedor da Apple: em outro Mac o Gatekeeper bloqueia 
 abertura (**Ajustes → Privacidade e Segurança → Abrir Mesmo Assim**), e cada versão nova pode pedir
 as permissões de novo. Para distribuir sem isso é preciso um certificado Developer ID e notarização.
 
+O ícone em camadas (Liquid Glass) é o `build/icon.icon`. Ele só compila com o Xcode, então o workflow
+`mac-icon.yml` compila no GitHub e commita `build/icon-mac/Assets.car` na branch `macos`; antes do macOS 26
+vale o `build/icon-mac.png`.
+
 No Linux, o app aparece no menu como **kScreen** e o comando no terminal é `kscreen`.
 
 ## Arquivos
