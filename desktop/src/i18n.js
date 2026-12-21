@@ -74,7 +74,34 @@
     'Minimizar': 'Minimize',
     'Maximizar': 'Maximize',
     'Restaurar': 'Restore',
-    'Fechar': 'Close'
+    'Fechar': 'Close',
+
+    // macOS: permission and menu bar
+    'O kScreen precisa de permissão para gravar a tela': 'kScreen needs permission to record the screen',
+    'Ative o kScreen em Ajustes do Sistema → Privacidade e Segurança → Gravação de Tela. Se já ativou, reabra o app para valer.': 'Turn on kScreen in System Settings → Privacy & Security → Screen Recording. If it is already on, reopen the app to apply it.',
+    'Abrir Ajustes': 'Open Settings',
+    'Reabrir o kScreen': 'Reopen kScreen',
+    'Sobre o kScreen': 'About kScreen',
+    'Ocultar o kScreen': 'Hide kScreen',
+    'Ocultar Outros': 'Hide Others',
+    'Mostrar Tudo': 'Show All',
+    'Encerrar o kScreen': 'Quit kScreen',
+    'Editar': 'Edit',
+    'Desfazer': 'Undo',
+    'Refazer': 'Redo',
+    'Recortar': 'Cut',
+    'Copiar': 'Copy',
+    'Colar': 'Paste',
+    'Selecionar Tudo': 'Select All',
+    'Visualizar': 'View',
+    'Recarregar': 'Reload',
+    'Tamanho Real': 'Actual Size',
+    'Aumentar Zoom': 'Zoom In',
+    'Diminuir Zoom': 'Zoom Out',
+    'Tela Cheia': 'Toggle Full Screen',
+    'Ferramentas do Desenvolvedor': 'Developer Tools',
+    'Janela': 'Window',
+    'Trazer Tudo para a Frente': 'Bring All to Front'
   };
 
   function detect() {

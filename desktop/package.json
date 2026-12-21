@@ -21,7 +21,10 @@
     "dist:linux": "electron-builder --linux AppImage flatpak",
     "build:capture:linux": "node scripts/build-capture-linux.js",
     "dist:linux:docker": "node scripts/build-capture-linux.js && node scripts/dist-linux-docker.js",
-    "dist:appimage:docker": "node scripts/build-capture-linux.js && node scripts/dist-linux-docker.js --appimage"
+    "dist:appimage:docker": "node scripts/build-capture-linux.js && node scripts/dist-linux-docker.js --appimage",
+    "build:audio:mac": "node scripts/build-audio-mac.js",
+    "dist:mac": "npm run build:audio:mac && electron-builder --mac",
+    "dist:mac:dir": "npm run build:audio:mac && electron-builder --mac dir"
   },
   "devDependencies": {
     "electron": "^45.2.3",
@@ -92,6 +95,47 @@
       "multiLanguageInstaller": false,
       "uninstallDisplayName": "kScreen",
       "include": "build/installer.nsh"
+    },
+    "mac": {
+      "target": [
+        {
+          "target": "dmg",
+          "arch": [
+            "x64",
+            "arm64"
+          ]
+        }
+      ],
+      "icon": "build/icon-mac.png",
+      "category": "public.app-category.social-networking",
+      "minimumSystemVersion": "13.0",
+      "identity": "-",
+      "hardenedRuntime": false,
+      "artifactName": "kScreen-${version}-mac-${arch}.${ext}",
+      "extendInfo": {
+        "NSMicrophoneUsageDescription": "O kScreen usa o microfone para você falar na sala.",
+        "NSCameraUsageDescription": "O kScreen usa a câmera quando você a liga na sala."
+      },
+      "extraResources": [
+        {
+          "from": "native/kscreen-audio-mac",
+          "to": "kscreen-audio"
+        }
+      ]
+    },
+    "dmg": {
+      "contents": [
+        {
+          "x": 130,
+          "y": 195
+        },
+        {
+          "x": 410,
+          "y": 195,
+          "type": "link",
+          "path": "/Applications"
+        }
+      ]
     },
     "linux": {
       "target": [

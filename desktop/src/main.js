@@ -18,6 +18,7 @@ const { loadTestFrontend } = require('./test-frontend');
 const i18n = require('./i18n');
 const { tr } = i18n;
 
+const MAC = process.platform === 'darwin';
 const DEFAULT_SERVER = 'https://screen.kennyy.com.br';
 const PROTOCOL = 'kscreen';
 const DEV = process.argv.includes('--dev') || !app.isPackaged && process.env.KSCREEN_DEV === '1';
@@ -165,6 +166,7 @@ const TITLEBAR_HEIGHT = 32;
 const siteContents = () => (siteView && !siteView.webContents.isDestroyed() ? siteView.webContents : null);
 let roomState = { room: null, locked: false };
 let htmlFullscreen = false;
+let windowsReady = false; // startup done: windows may be created
 let pendingRoom = roomFromDeepLink(process.argv.find(a => a.startsWith(`${PROTOCOL}://`)));
 
 function restoreBounds() {
@@ -205,7 +207,8 @@ function createMainWindow() {
     show: false,
     title: 'kScreen',
     // Our own title bar and window buttons (like Discord) instead of the system frame.
-    frame: false,
+    // macOS keeps its own buttons (the traffic lights), over the title bar.
+    ...(MAC ? { titleBarStyle: 'hidden', trafficLightPosition: { x: 12, y: 9 } } : { frame: false }),
     backgroundColor: '#0b0c0e',
     icon: path.join(__dirname, '..', 'build', 'icon.png'),
     autoHideMenuBar: true,
@@ -263,6 +266,8 @@ function createMainWindow() {
   };
   mainWindow.on('close', persist);
   mainWindow.on('closed', () => {
+    // macOS: the app outlives its window, and so would the page (a call with the mic open).
+    if (MAC) siteContents()?.close();
     mainWindow = null;
     siteView = null;
   });
@@ -361,6 +366,8 @@ function createMainWindow() {
 function openRoom(room) {
   if (!mainWindow) {
     pendingRoom = room;
+    // macOS: running with its window closed.
+    if (MAC && windowsReady) createMainWindow();
     return;
   }
   if (mainWindow.isMinimized()) mainWindow.restore();
@@ -556,6 +563,8 @@ async function handleDisplayMedia(request, callback) {
   const frame = request.frame;
   const parent = frame && BrowserWindow.fromWebContents(webContents.fromFrame(frame)) || mainWindow;
   if (!frame || !isAppUrl(frame.url)) return callback(null);
+
+  if (platform.capture.ensureAccess && !(await platform.capture.ensureAccess(parent))) return callback(null);
 
   const pageId = webContents.fromFrame(frame).id;
   // share:prepare travels on another channel than getDisplayMedia: give it a moment to land.
@@ -931,8 +940,13 @@ function pickerMedia(wc, permission) {
 
 function configureSession(ses) {
   ses.setPermissionRequestHandler((wc, permission, callback, details) => {
-    callback(pickerMedia(wc, permission)
-      || (ALLOWED_PERMISSIONS.has(permission) && isAppUrl(details.requestingUrl || wc.getURL())));
+    const allowed = pickerMedia(wc, permission)
+      || (ALLOWED_PERMISSIONS.has(permission) && isAppUrl(details.requestingUrl || wc.getURL()));
+    if (allowed && permission === 'media' && platform.askMedia) {
+      platform.askMedia(details.mediaTypes || []).then(callback, () => callback(false));
+      return;
+    }
+    callback(allowed);
   });
   // Normalized: Electron may pass the origin with a trailing slash, which used to hide
   // the mic/camera/speaker list (enumerateDevices) from the site.
@@ -1207,6 +1221,13 @@ if (!app.requestSingleInstanceLock()) {
     if (room) openRoom(room);
   });
 
+  // macOS hands links over as an event, not as an argument (also before "ready").
+  app.on('open-url', (event, url) => {
+    event.preventDefault();
+    const room = roomFromDeepLink(url);
+    if (room) openRoom(room);
+  });
+
   // Test and development runs leave the normal app's deep links alone.
   if (app.isPackaged && !hasTestFrontend) app.setAsDefaultProtocolClient(PROTOCOL);
 
@@ -1218,17 +1239,19 @@ if (!app.requestSingleInstanceLock()) {
       return;
     }
     nativeTheme.themeSource = 'dark';
-    Menu.setApplicationMenu(null);
+    if (platform.installMenu) platform.installMenu({ site: siteContents });
+    else Menu.setApplicationMenu(null);
     if (process.platform === 'win32') app.setAppUserModelId('br.com.kennyy.kscreen');
     configureSession(session.defaultSession);
     if (hasTestFrontend) loadTestFrontend(session.defaultSession, SERVER_ORIGIN, testFrontendDir);
+    windowsReady = true;
     createMainWindow();
     app.on('activate', () => {
-      if (!BrowserWindow.getAllWindows().length) createMainWindow();
+      if (!mainWindow) createMainWindow();
     });
   });
 
   app.on('window-all-closed', () => {
-    if (process.platform !== 'darwin') app.quit();
+    if (!MAC) app.quit();
   });
 }

@@ -57,6 +57,9 @@
   .controls #close:hover { background: #e5323d; color: #fff; }
   .controls #close:active { background: #c42b35; }
   .controls svg { width: 10px; height: 10px; }
+  /* macOS: the system's own buttons sit on the left */
+  body.mac .logo { padding-left: 78px; }
+  body.mac .controls { display: none; }
   .hidden { display: none !important; }
 </style>
 </head>

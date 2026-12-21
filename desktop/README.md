@@ -1,4 +1,4 @@
-# kScreen para Windows e Linux (app desktop)
+# kScreen para Windows, Linux e macOS (app desktop)
 
 App Electron do Kennyy ScreenShare. Ele **abre o próprio site** (`https://screen.kennyy.com.br`)
 numa janela nativa. Por isso interface, salas, P2P, TURN e login com Discord são exatamente os do
@@ -24,8 +24,8 @@ O que o app faz a mais que o navegador:
 | Som do PC sem eco e excluir apps | `kscreen-audio.exe` (process loopback, Windows 10 2004+) | PipeWire (`pw-dump`, `pw-link`, `pactl`, `parec`) |
 | Vídeo pela GPU (H.264) | Media Foundation (AMD, NVIDIA, Intel) | VA-API (AMD/Intel com Mesa; NVIDIA geralmente cai para a CPU) |
 
-O código específico de cada sistema fica em `src/platform/win.js` e `src/platform/linux.js`; o resto é
-comum.
+O código específico de cada sistema fica em `src/platform/win.js`, `src/platform/linux.js` e
+`src/platform/mac.js`; o resto é comum.
 
 ### Jogos em tela cheia (Windows)
 
@@ -47,6 +47,15 @@ e dos utilitários `pactl`/`parec`:
 | Arch | `pipewire pipewire-pulse libpulse` |
 
 Sem eles o app funciona normalmente, só sem o som do PC.
+
+### macOS
+
+macOS 13 ou mais novo, Intel e Apple Silicon. O Chromium captura a tela e codifica o vídeo; o som do
+Mac vem do `kscreen-audio` (`native/kscreen-audio.swift`, ScreenCaptureKit), que deixa de fora o
+kScreen e os apps excluídos.
+
+Na primeira transmissão, ative o kScreen em **Ajustes do Sistema → Privacidade e Segurança →
+Gravação de Tela** e reabra o app. Microfone e câmera são pedidos quando usados.
 
 ## Instant Replay (clipes)
 
@@ -156,7 +165,18 @@ Saem:
 | `kscreen-<versão>-x86_64.rpm` | Fedora, openSUSE, RHEL | `sudo dnf install ./kscreen-<versão>-x86_64.rpm` |
 | `kscreen-<versão>-x64.pacman` | Arch, Manjaro, EndeavourOS | `sudo pacman -U kscreen-<versão>-x64.pacman` |
 
-O app aparece no menu como **kScreen** e o comando no terminal é `kscreen`.
+**macOS** (num Mac, com as Command Line Tools: `xcode-select --install`):
+
+```bash
+npm run dist:mac
+```
+
+Saem `release/kScreen-<versão>-mac-x64.dmg` (Intel) e `-arm64.dmg` (Apple Silicon). A assinatura é
+ad-hoc, sem conta de desenvolvedor da Apple: em outro Mac o Gatekeeper bloqueia a primeira
+abertura (**Ajustes → Privacidade e Segurança → Abrir Mesmo Assim**), e cada versão nova pode pedir
+as permissões de novo. Para distribuir sem isso é preciso um certificado Developer ID e notarização.
+
+No Linux, o app aparece no menu como **kScreen** e o comando no terminal é `kscreen`.
 
 ## Arquivos
 
@@ -165,10 +185,12 @@ O app aparece no menu como **kScreen** e o comando no terminal é `kscreen`.
 | `src/main.js` | Janela, seletor, permissões, login pelo navegador, áudio (parte comum) |
 | `src/platform/win.js` | Windows: helper nativo, jogos em tela cheia pelo monitor |
 | `src/platform/linux.js` | Linux: áudio pelo PipeWire, seletor do sistema no Wayland, VA-API |
+| `src/platform/mac.js` | macOS: permissões, menu, som do Mac |
 | `src/preload.js` | Ponte `window.kscreenDesktop` que o site usa para saber que está no app |
 | `src/picker.*` | Seletor de telas e janelas |
 | `src/login-wait.*`, `src/offline.*` | Telas de "continue no navegador" e "sem conexão" |
 | `src/titlebar.*` | Barra de título própria (a janela não usa a moldura do sistema) |
 | `native/kscreen-audio.cs` | Helper do Windows: som sem o próprio app, lista de apps, janelas |
+| `native/kscreen-audio.swift` | Helper do macOS: som sem o próprio app, lista de apps |
 | `scripts/dist-linux-docker.js` | Gera os pacotes Linux num contêiner |
 | `scripts/make-icon.js` | Gera os ícones e a arte lateral do instalador |

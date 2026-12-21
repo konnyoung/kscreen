@@ -96,7 +96,7 @@ async function loadApps() {
     item.className = 'item';
     item.dataset.exe = app.exe;
     item.setAttribute('role', 'menuitemcheckbox');
-    item.title = `${app.exe}.exe`;
+    item.title = navigator.platform.startsWith('Mac') ? app.exe : `${app.exe}.exe`;
     const name = Object.assign(document.createElement('span'), { className: 'name', textContent: app.name });
     item.append(name, Object.assign(document.createElement('span'), { className: 'check' }));
     item.addEventListener('click', () => {
@@ -451,7 +451,7 @@ document.addEventListener('keydown', (e) => {
     fps: init.settings?.fps || 60,
     audioQuality: init.settings?.audioQuality || 'max',
     audio: !!init.audio,
-    // PC audio only exists on Windows, and only if the page asked for audio at all.
+    // PC audio only where the system can capture it, and only if the page asked for audio at all.
     audioAvailable: !!(init.systemAudio && init.audioRequested),
     appExclusion: !!init.appExclusion,
     exclude: Array.isArray(init.audioExclude) ? init.audioExclude : []

@@ -9,6 +9,9 @@
 //   audio.listApps(selfPid)   Promise<[{ exe, name }]>: apps with sound, minus kScreen
 //   audio.start({ selfPid, exclude }) -> { stdout (PCM s16le 48k stereo), stop(), onExit(cb) }
 //   game                      Windows only: fullscreen windows captured via their monitor
+//   capture.ensureAccess(win)  macOS only: Promise<boolean>, the system's screen recording permission
+//   askMedia(types)           macOS only: Promise<boolean>, the system's mic/camera permission
+//   installMenu({ site })     macOS only: the menu bar
 //   clips                     optional (Linux): Instant Replay helpers, see linux.js
 const none = {
   name: process.platform,
@@ -24,4 +27,5 @@ const none = {
 
 module.exports = process.platform === 'win32' ? require('./win')
   : process.platform === 'linux' ? require('./linux')
-    : none;
+    : process.platform === 'darwin' ? require('./mac')
+      : none;
