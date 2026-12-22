@@ -41,6 +41,18 @@ func outerBundle(_ path: String) -> String? {
 
 func outerBundle(pid: pid_t) -> String? { executablePath(pid).flatMap { outerBundle($0) } }
 
+/// Every running process that belongs to an app bundle accepted by `match`: pid -> bundle. Only asks
+/// the kernel, so it is cheap enough to repeat (unlike SCShareableContent, see Capture.watch).
+func processes(where match: (String) -> Bool) -> [pid_t: String] {
+    var pids = [pid_t](repeating: 0, count: Int(max(0, proc_listallpids(nil, 0))) + 64)
+    let count = proc_listallpids(&pids, Int32(pids.count * MemoryLayout<pid_t>.size))
+    var found: [pid_t: String] = [:]
+    for pid in pids.prefix(Int(max(0, count))) where pid > 0 {
+        if let bundle = outerBundle(pid: pid), match(bundle) { found[pid] = bundle }
+    }
+    return found
+}
+
 /// The name exclusions are stored by: the bundle's file name, which never changes with the language.
 func exeName(_ bundle: String) -> String {
     ((bundle as NSString).lastPathComponent as NSString).deletingPathExtension
@@ -99,6 +111,37 @@ func writeOut(_ bytes: UnsafeRawBufferPointer) {
     }
 }
 
+/// Decides when to list the shareable content again. That listing walks every window of the Mac, and
+/// doing it every 2 s made the share stutter: it is only worth it when a process of kScreen or of an
+/// excluded app starts, or the main display changes.
+struct RefreshPlan {
+    var watched: Set<pid_t> = []
+    var display: CGDirectDisplayID = 0
+    private var rounds = 0
+    private var delay: TimeInterval = 2
+    private var nextRetry = Date.distantPast
+
+    /// now: running processes to leave out (pid -> bundle); covered: pids the current filter excludes.
+    mutating func shouldRefresh(now: [pid_t: String], covered: Set<pid_t>, display: CGDirectDisplayID, at date: Date) -> Bool {
+        if !watched.isSuperset(of: now.keys) || display != self.display {
+            rounds = 3 // a new app takes a moment to show up in ScreenCaptureKit
+            delay = 2
+            nextRetry = .distantPast
+        }
+        watched = Set(now.keys)
+        self.display = display
+        if rounds > 0 {
+            rounds -= 1
+            return true
+        }
+        // An excluded app that runs but isn't listed yet (no window so far): retry less and less often.
+        guard !Set(now.values).isSubset(of: covered.compactMap { now[$0] }), date >= nextRetry else { return false }
+        delay = min(30, delay * 2)
+        nextRetry = date.addingTimeInterval(delay)
+        return true
+    }
+}
+
 final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
     private let selfPid: pid_t
     private let ownBundle: String?
@@ -106,6 +149,7 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
     private var stream: SCStream?
     private var excludedPids: Set<pid_t> = []
     private var displayID: CGDirectDisplayID = 0
+    private var plan = RefreshPlan()
     private let queue = DispatchQueue(label: "kscreen.audio", qos: .userInteractive)
     private var pcm: [Int16] = []
 
@@ -118,7 +162,11 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
     private func isExcluded(_ app: SCRunningApplication) -> Bool {
         if app.processID == selfPid { return true }
         guard let bundle = outerBundle(pid: app.processID) else { return false }
-        return bundle == ownBundle || excludes.contains(exeName(bundle).lowercased())
+        return isExcluded(bundle: bundle)
+    }
+
+    private func isExcluded(bundle: String) -> Bool {
+        bundle == ownBundle || excludes.contains(exeName(bundle).lowercased())
     }
 
     private func currentFilter() async throws -> (filter: SCContentFilter, pids: Set<pid_t>, display: CGDirectDisplayID) {
@@ -136,6 +184,8 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
     }
 
     func start() async throws {
+        plan.watched = Set(processes(where: isExcluded(bundle:)).keys)
+        plan.display = CGMainDisplayID()
         let current = try await currentFilter()
         let config = SCStreamConfiguration()
         config.capturesAudio = true
@@ -157,7 +207,12 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
     }
 
     /// Excluded apps opened (or restarted) during the share are left out too.
-    func refresh() async {
+    func watch() async {
+        let now = processes(where: isExcluded(bundle:))
+        if plan.shouldRefresh(now: now, covered: excludedPids, display: CGMainDisplayID(), at: Date()) { await refresh() }
+    }
+
+    private func refresh() async {
         guard let stream, let current = try? await currentFilter(),
               current.pids != excludedPids || current.display != displayID else { return }
         do {
@@ -236,7 +291,7 @@ Task {
     }
     while true {
         try? await Task.sleep(nanoseconds: 2_000_000_000)
-        await capture.refresh()
+        await capture.watch()
     }
 }
 dispatchMain()
