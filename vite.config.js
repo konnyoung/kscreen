@@ -554,7 +554,7 @@ function createSignalingMiddleware(env) {
       if (req.method === 'GET' && url.pathname === '/api/auth/me') {
         let user = sessions.read(req);
         if (!user) {
-          sendJson(res, 401, { error: 'Não autenticado' });
+          sendJson(res, 401, { error: 'Não autenticado', discordAppId: clientId || null });
           return;
         }
         // Discord photo changed since the login: the session gets the new one.
@@ -569,7 +569,7 @@ function createSignalingMiddleware(env) {
         }
         const { exp, ...publicUser } = user;
         if (user.guest) publicUser.username = null;
-        sendJson(res, 200, { user: { ...publicUser, admin: adminIds.has(String(user.id)) } });
+        sendJson(res, 200, { user: { ...publicUser, admin: adminIds.has(String(user.id)) }, discordAppId: clientId || null });
         return;
       }
 

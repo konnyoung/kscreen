@@ -7,6 +7,7 @@ import { KScreenEngine } from './sfu-engine.js';
 import { SHARE_RESOLUTIONS, SHARE_FPS, SHARE_AUDIO_QUALITIES, DEFAULT_SHARE_SETTINGS, validShareSettings, FORCE_RELAY_KEY } from './webrtc.js';
 import { tr, startTranslating, lang, langChoice, setLangChoice, effectiveLang, systemLang } from './i18n.js';
 import { initSettings } from './settings.js';
+import { createPresence } from './discord-presence.js';
 import { openProfile, closeProfile } from './profile.js';
 import { RoomChat, chatBadge } from './chat.js';
 import { initSliderTips } from './slider-tip.js';
@@ -452,6 +453,27 @@ if (window.kscreenDesktop?.replay || androidReplayBridge) {
     .catch(err => console.warn('[replay]', err));
 }
 
+// Discord Rich Presence (src/discord-presence.js): desktop app only, from the version that has it.
+const presence = window.kscreenDesktop?.discord ? createPresence({
+  bridge: window.kscreenDesktop.discord,
+  t: tr,
+  getState: () => {
+    const { resolution, fps } = engine.shareSettings;
+    const inRoom = !!currentUser && !!engine.roomJoined && !!engine.activeRoomId;
+    return {
+      signedIn: !!currentUser,
+      room: inRoom ? engine.activeRoomId : null,
+      live: isLocalSharing,
+      watching: inRoom && [...engine.peers.values()].some(p => p.isStreaming && engine.watching.has(p.id)),
+      resolution: SHARE_RESOLUTIONS[resolution]?.width ? SHARE_RESOLUTIONS[resolution].label : null,
+      fps,
+      people: inRoom ? getParticipantList().filter(p => p.role !== 'bot').length : 0,
+      origin: location.origin
+    };
+  },
+  onStatus: () => { try { settings.refreshPresence(); } catch { /* settings not built yet */ } }
+}) : null;
+
 // Room text chat (src/chat.js). Messages go through the server, so they reach everyone
 // even when a P2P link failed, and people who join later see the history.
 const btnDockChat = $('btn-dock-chat');
@@ -529,8 +551,10 @@ document.addEventListener('error', (e) => {
 async function fetchCurrentUser() {
   try {
     const res = await fetch('/api/auth/me', { cache: 'no-store' });
-    if (!res.ok) return null;
-    return (await res.json()).user || null;
+    const data = await res.json();
+    // Public id of the server's Discord app (sent to guests and signed-out people too).
+    presence?.setAppId(data.discordAppId);
+    return res.ok ? data.user || null : null;
   } catch {
     return null;
   }
@@ -561,6 +585,7 @@ function updateNavigation() {
   roomChat.setRoom(isInRoom && currentUser ? engine.activeRoomId : null);
   // Desktop app: the title bar shows the room code (and a lock for rooms with a password).
   window.kscreenDesktop?.roomState?.({ room: isInRoom ? engine.activeRoomId : null, locked: isInRoom && !!engine.roomLocked });
+  presence?.update();
 
   if (!currentUser) {
     loginScreen?.classList.remove('hidden');
@@ -1553,6 +1578,7 @@ function renderStage() {
   try { paintStageVolume(); } catch { /* runs before the volume control is set up */ }
   paintEndcallButton();
   checkRoomSounds();
+  presence?.update();
   if (!engine.activeRoomId) return;
   checkEndedStreams();
 
@@ -5707,6 +5733,8 @@ const settings = initSettings({
     error: () => replay?.lastError || null,
     openFolder: () => replay?.openFolder()
   },
+  // Discord Rich Presence (desktop app only): null in the browser and in older apps.
+  presence,
   sounds: {
     CUES: SOUND_CUES,
     prefs: () => soundPrefs,
@@ -5780,6 +5808,7 @@ const settings = initSettings({
       renderShareMenu();
       soundPrefs = { ...SOUND_DEFAULTS, off: [] };
       saveSoundPrefs();
+      presence?.reset();
       showNoVideo = true;
       if (ctxShowNoVideo) ctxShowNoVideo.checked = true;
       stripCollapsed = false;

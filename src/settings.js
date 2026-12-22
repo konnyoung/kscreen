@@ -18,6 +18,8 @@ const ICONS = {
   call: '<path d="M4 4h7v7H4zM13 4h7v7h-7zM4 13h7v7H4zM13 13h7v7h-7z" fill="currentColor"/>',
   language: '<circle cx="12" cy="12" r="9" fill="none" stroke="currentColor" stroke-width="2"/><path d="M3 12h18M12 3c2.5 2.6 3.7 5.6 3.7 9s-1.2 6.4-3.7 9c-2.5-2.6-3.7-5.6-3.7-9S9.5 5.6 12 3z" fill="none" stroke="currentColor" stroke-width="2"/>',
   keys: '<rect x="2" y="6" width="20" height="12" rx="2" fill="none" stroke="currentColor" stroke-width="2"/><path d="M6 10h.01M10 10h.01M14 10h.01M18 10h.01M8 14h8" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/>',
+  // Discord's logo, drawn on its own 256-wide canvas.
+  discord: '<path transform="translate(1.2 3.6) scale(.0844)" d="M216.856339,36.4637674 C200.170669,28.8471444 182.261276,23.3644265 163.483165,20.0890691 C163.090623,19.9863484 162.701198,20.2104523 162.5318,20.5732152 C160.279627,25.0454316 157.733796,30.706173 155.93297,35.4262104 C135.539828,32.3892706 115.352467,32.3892706 95.3400511,35.4262104 C93.5392257,30.706173 90.8906377,25.0454316 88.6384643,20.5732152 C88.4690666,20.2104523 88.0796417,19.9863484 87.6870997,20.0890691 C68.9089886,23.3644265 51.0542385,28.8471444 34.3139257,36.4637674 C34.1293717,36.5478496 34.0041235,36.7061324 33.9575825,36.8927599 C3.67039014,81.8239088 -3.10925249,125.688846 1.34114251,168.948293 C1.36511475,169.176461 1.48805988,169.387121 1.67098481,169.525547 C23.9536893,185.836058 45.4533031,195.666991 66.5295171,202.138766 C66.8643194,202.241487 67.2281861,202.083204 67.4127401,201.76442 C72.3619557,195.048382 76.7725906,187.971512 80.6033708,180.536551 C80.8037307,180.147126 80.5516086,179.697412 80.125916,179.551322 C73.1895697,176.924844 66.5511394,173.743126 60.1983058,169.967828 C59.7226065,169.684817 59.6917637,168.995966 60.1345914,168.66579 C61.5036724,167.625807 62.8645371,166.551061 64.1672322,165.4542 C64.3813351,165.26353 64.6983038,165.228581 64.9504258,165.352737 C106.840924,184.453723 150.316075,184.453723 191.733735,165.352737 C191.985857,165.228581 192.302826,165.26353 192.516928,165.4542 C193.819624,166.551061 195.180488,167.625807 196.551648,168.66579 C196.994475,168.995966 196.963632,169.684817 196.485854,169.967828 C190.133021,173.743126 183.492512,176.924844 176.556166,179.551322 C176.130473,179.697412 175.878351,180.147126 176.078711,180.536551 C179.909491,187.971512 184.320126,195.048382 189.269341,201.76442 C189.453895,202.083204 189.817762,202.241487 190.152564,202.138766 C211.228778,195.666991 232.728392,185.836058 255.011097,169.525547 C255.194022,169.387121 255.316967,169.176461 255.340939,168.948293 C260.627725,120.252069 248.874133,76.5169492 216.856339,36.4637674 Z M86.8282361,141.442998 C76.7725906,141.442998 68.4878235,132.227443 68.4878235,120.916965 C68.4878235,109.606488 76.5722308,100.390932 86.8282361,100.390932 C97.1084224,100.390932 105.393189,109.70425 105.19283,120.916965 C105.19283,132.227443 97.1084224,141.442998 86.8282361,141.442998 Z M169.453846,141.442998 C159.398201,141.442998 151.113434,132.227443 151.113434,120.916965 C151.113434,109.606488 159.197841,100.390932 169.453846,100.390932 C179.734032,100.390932 188.018799,109.70425 187.818439,120.916965 C187.818439,132.227443 179.734032,141.442998 169.453846,141.442998 Z" fill="currentColor"/>',
   advanced: '<path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.8-3.8a6 6 0 0 1-7.9 7.9l-6.9 6.9a2.1 2.1 0 0 1-3-3l6.9-6.9a6 6 0 0 1 7.9-7.9l-3.8 3.8z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/>'
 };
 const icon = (name, size = 18) => `<svg width="${size}" height="${size}" viewBox="0 0 24 24" aria-hidden="true">${ICONS[name]}</svg>`;
@@ -56,6 +58,8 @@ export function initSettings(api) {
     { id: 'share', label: 'Transmissão', icon: 'share', render: renderShare },
     { id: 'sounds', label: 'Sons', icon: 'sounds', render: renderSounds },
     { id: 'call', label: 'Chamada', icon: 'call', render: renderCall },
+    // Rich Presence: only in the desktop app (api.presence is null elsewhere).
+    ...(api.presence ? [{ id: 'discord', label: 'Discord', icon: 'discord', render: renderDiscord }] : []),
     { id: 'language', label: 'Idioma', icon: 'language', render: renderLanguage },
     { id: 'keys', label: 'Atalhos', icon: 'keys', render: renderKeys },
     { id: 'advanced', label: 'Avançado', icon: 'advanced', render: renderAdvanced }
@@ -1034,6 +1038,66 @@ export function initSettings(api) {
           }))));
   }
 
+  // ---- Discord (Rich Presence) ---------------------------------------------------------------
+  // Card and status line of the open page, repainted when the app or the room changes.
+  let paintPresence = null;
+  function renderDiscord(box) {
+    const p = api.presence;
+    const status = h('div', {});
+    const card = h('div', { class: 'set-presence' });
+    const image = h('img', { src: '/kscreen-icon.png', alt: '' });
+    const options = h('div', { class: 'set-presence-options' });
+    let shownStatus;
+    const STATUS = {
+      connected: 'Conectado ao Discord.',
+      searching: 'Discord não encontrado. Abra o app do Discord neste computador; o do navegador não funciona.',
+      refused: 'O Discord recusou o app deste servidor.'
+    };
+    const paint = () => {
+      const text = !p.configured ? 'Este servidor não tem um app do Discord configurado.' : p.prefs.enabled ? STATUS[p.status] : null;
+      if (text !== shownStatus) {
+        shownStatus = text;
+        status.replaceChildren(...(text ? [note(text, text === STATUS.connected ? '' : 'warn')] : []));
+        translateTree(status);
+      }
+      const a = p.preview();
+      const clock = a.start ? Math.max(0, Math.floor((Date.now() - a.start) / 1000)) : null;
+      card.replaceChildren(
+        image,
+        h('div', { class: 'set-presence-text', 'data-no-tr': true },
+          h('strong', {}, 'kScreen'),
+          h('span', {}, a.details),
+          a.state ? h('span', {}, a.state) : null,
+          clock != null ? h('span', { class: 'set-presence-time' }, `${Math.floor(clock / 60)}:${String(clock % 60).padStart(2, '0')}`) : null),
+        ...(a.buttons.length ? [h('div', { class: 'set-presence-buttons', 'data-no-tr': true }, a.buttons.map(b => h('span', {}, b.label)))] : []));
+      card.classList.toggle('off', !p.prefs.enabled);
+      options.classList.toggle('set-disabled', !p.prefs.enabled);
+    };
+    const option = (key, label, hint, search = '') => switchItem(label, hint, p.prefs[key], (on) => { p.set({ [key]: on }); paint(); }, { search: `discord ${search}` });
+    options.append(
+      block('O que aparece',
+        option('activity', 'O que estou fazendo', 'Transmitindo, assistindo ou em chamada. Nunca mostra o nome de ninguém.', 'status atividade'),
+        option('quality', 'Qualidade da transmissão', 'Resolução e FPS enquanto você transmite.', 'resolução fps'),
+        option('people', 'Quantas pessoas estão na sala', 'Só o número.', 'participantes'),
+        option('time', 'Tempo na sala', 'Há quanto tempo você entrou.', 'cronômetro duração'),
+        option('idle', 'Mostrar fora das salas', 'Desligado, só aparece enquanto você está em uma sala.', 'tela inicial')),
+      block('Convite e link',
+        option('roomCode', 'Código da sala', 'Quem vir seu perfil pode entrar com o código, se a sala não tiver senha.', 'convite'),
+        option('joinButton', 'Botão “Entrar na sala”', 'Quem vir seu perfil pode entrar com um clique, se a sala não tiver senha.', 'convite link'),
+        option('siteButton', 'Botão “Abrir o kScreen”', 'Leva para a página do kScreen.', 'site link')),
+      note('O Discord não mostra os botões para você mesmo, só para as outras pessoas.'));
+    box.append(
+      block('',
+        switchItem('Mostrar o kScreen no meu perfil do Discord', 'Quem vê seu perfil no Discord vê o que você escolher abaixo.', p.prefs.enabled, (on) => { p.set({ enabled: on }); paint(); }, { search: 'rich presence rpc status atividade' }),
+        status),
+      block('Prévia', card),
+      options);
+    paint();
+    paintPresence = paint;
+    const timer = setInterval(paint, 1000);
+    cleanups.add(() => { clearInterval(timer); paintPresence = null; });
+  }
+
   // ---- Idioma ------------------------------------------------------------------------------
   function renderLanguage(box) {
     const lg = api.language;
@@ -1114,5 +1178,5 @@ export function initSettings(api) {
     scroller.scrollTop = top;
   }
 
-  return { open, close, isOpen, refresh };
+  return { open, close, isOpen, refresh, refreshPresence: () => paintPresence?.() };
 }
