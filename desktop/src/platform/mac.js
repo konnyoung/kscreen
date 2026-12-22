@@ -14,6 +14,15 @@ function helperPath() {
     : path.join(__dirname, '..', '..', 'native', 'kscreen-audio-mac');
 }
 
+// Mouse moves over the window must not hold back the captured frames (see native/kscreen-cursor.m).
+try {
+  require(app.isPackaged
+    ? path.join(process.resourcesPath, 'kscreen-cursor.node')
+    : path.join(__dirname, '..', '..', 'native', 'kscreen-cursor-mac.node'));
+} catch (err) {
+  console.warn('[kscreen-cursor]', err.message);
+}
+
 function run(args, timeout = 5000) {
   return new Promise((resolve) => {
     execFile(helperPath(), args, { timeout }, (err, stdout) => resolve(err ? null : stdout));

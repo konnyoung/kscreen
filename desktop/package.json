@@ -23,8 +23,9 @@
     "dist:linux:docker": "node scripts/build-capture-linux.js && node scripts/dist-linux-docker.js",
     "dist:appimage:docker": "node scripts/build-capture-linux.js && node scripts/dist-linux-docker.js --appimage",
     "build:audio:mac": "node scripts/build-audio-mac.js",
-    "dist:mac": "npm run build:audio:mac && electron-builder --mac",
-    "dist:mac:dir": "npm run build:audio:mac && electron-builder --mac dir"
+    "build:cursor:mac": "node scripts/build-cursor-mac.js",
+    "dist:mac": "npm run build:audio:mac && npm run build:cursor:mac && electron-builder --mac",
+    "dist:mac:dir": "npm run build:audio:mac && npm run build:cursor:mac && electron-builder --mac dir"
   },
   "devDependencies": {
     "electron": "^45.2.3",
@@ -121,6 +122,10 @@
         {
           "from": "native/kscreen-audio-mac",
           "to": "kscreen-audio"
+        },
+        {
+          "from": "native/kscreen-cursor-mac.node",
+          "to": "kscreen-cursor.node"
         },
         {
           "from": "build/icon-mac/Assets.car",

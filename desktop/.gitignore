@@ -2,3 +2,4 @@ node_modules
 release
 native/*.exe
 native/kscreen-audio-mac*
+native/kscreen-cursor-mac*

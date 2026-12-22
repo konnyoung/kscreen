@@ -196,5 +196,6 @@ No Linux, o app aparece no menu como **kScreen** e o comando no terminal é `ksc
 | `src/titlebar.*` | Barra de título própria (a janela não usa a moldura do sistema) |
 | `native/kscreen-audio.cs` | Helper do Windows: som sem o próprio app, lista de apps, janelas |
 | `native/kscreen-audio.swift` | Helper do macOS: som sem o próprio app, lista de apps |
+| `native/kscreen-cursor.m` | macOS: o mouse sobre a janela não segura os quadros da captura |
 | `scripts/dist-linux-docker.js` | Gera os pacotes Linux num contêiner |
 | `scripts/make-icon.js` | Gera os ícones e a arte lateral do instalador |
