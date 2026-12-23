@@ -1,0 +1,70 @@
+name: kScreen macOS DMG
+
+# Builds the desktop app for macOS (Intel and Apple Silicon) and leaves both .dmg files as an
+# artifact of the run. Ad-hoc signature: there is no Apple developer account.
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - macos
+    paths:
+      - desktop/**
+      - .github/workflows/mac-dmg.yml
+
+concurrency:
+  group: mac-dmg-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  dmg:
+    runs-on: macos-15
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Test the Discord connection on macOS
+        run: node --test tests/discord-rpc.test.cjs
+
+      - name: Build
+        working-directory: desktop
+        run: |
+          node --version
+          npm ci --no-audit --no-fund
+          npm run dist:mac -- --publish never
+
+      - name: Check both images
+        working-directory: desktop
+        run: |
+          version=$(node -p "require('./package.json').version")
+          for arch in x64 arm64; do
+            mount=$(mktemp -d)
+            hdiutil attach -quiet -nobrowse -readonly -mountpoint "$mount" "release/kScreen-$version-mac-$arch.dmg"
+            app="$mount/kScreen.app"
+            test "$(plutil -extract CFBundleShortVersionString raw "$app/Contents/Info.plist")" = "$version"
+            lipo -archs "$app/Contents/MacOS/kScreen"
+            codesign --verify --deep --strict "$app"
+            for file in kscreen-audio kscreen-cursor.node Assets.car; do test -s "$app/Contents/Resources/$file"; done
+            ditto "$app" "$RUNNER_TEMP/$arch/kScreen.app"
+            hdiutil detach -quiet "$mount"
+          done
+
+      - name: Open the app
+        run: |
+          "$RUNNER_TEMP/arm64/kScreen.app/Contents/MacOS/kScreen" --user-data-dir="$RUNNER_TEMP/profile" --server=http://127.0.0.1:9999 > "$RUNNER_TEMP/app.log" 2>&1 &
+          pid=$!
+          sleep 15
+          cat "$RUNNER_TEMP/app.log"
+          kill -0 "$pid"
+          kill "$pid"
+
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: kscreen-mac-dmg
+          path: desktop/release/*.dmg
+          if-no-files-found: error
+          retention-days: 7

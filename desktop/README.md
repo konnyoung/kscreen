@@ -190,6 +190,9 @@ ad-hoc, sem conta de desenvolvedor da Apple: em outro Mac o Gatekeeper bloqueia 
 abertura (**Ajustes → Privacidade e Segurança → Abrir Mesmo Assim**), e cada versão nova pode pedir
 as permissões de novo. Para distribuir sem isso é preciso um certificado Developer ID e notarização.
 
+Sem um Mac: o workflow `mac-dmg.yml` gera os dois `.dmg` no GitHub a cada push na branch `macos` que mexa em
+`desktop/` (ou em **Actions → kScreen macOS DMG → Run workflow**) e os deixa em **Artifacts** por 7 dias.
+
 O ícone em camadas (Liquid Glass) é o `build/icon.icon`. Ele só compila com o Xcode, então o workflow
 `mac-icon.yml` compila no GitHub e commita `build/icon-mac/Assets.car` na branch `macos`; antes do macOS 26
 vale o `build/icon-mac.png`.
