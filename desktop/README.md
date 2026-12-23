@@ -96,10 +96,10 @@ verdade fica em `tests/browser/replay-e2e.html` (instruções no próprio arquiv
 
 ## Discord Rich Presence
 
-Mostra no perfil do Discord o que você está fazendo no kScreen. Vem desligado; liga em
-Configurações → Discord, onde dá para escolher o que aparece (atividade, qualidade, número de
+Mostra no perfil do Discord o que você está fazendo no kScreen. Vem ligado; em
+Configurações → Discord dá para desligar ou escolher o que aparece (atividade, qualidade, número de
 pessoas, tempo, código da sala e botões). O código da sala e o botão "Entrar na sala" têm chaves
-próprias, também desligadas, porque quem vê o perfil poderia entrar.
+próprias, que vêm desligadas, porque quem vê o perfil poderia entrar.
 
 - O app fala com o Discord aberto no mesmo computador pelo socket local dele
   (`src/discord-rpc.js`, sem dependência). O Discord do navegador não tem esse socket.

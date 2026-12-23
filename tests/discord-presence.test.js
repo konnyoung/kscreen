@@ -6,9 +6,10 @@ import { buildPresence, cleanPresencePrefs, createPresence, PRESENCE_DEFAULTS } 
 const on = { ...PRESENCE_DEFAULTS, enabled: true };
 const room = { signedIn: true, room: 'abc123', since: 1000, live: false, watching: false, resolution: '1080p', fps: 60, people: 3, origin: 'https://example.com' };
 
-test('nothing is shown until it is turned on, or while signed out', () => {
-  assert.equal(PRESENCE_DEFAULTS.enabled, false);
-  assert.equal(buildPresence(PRESENCE_DEFAULTS, room), null);
+test('on by default; nothing is shown once turned off, or while signed out', () => {
+  assert.equal(PRESENCE_DEFAULTS.enabled, true);
+  assert.ok(buildPresence(PRESENCE_DEFAULTS, room));
+  assert.equal(buildPresence({ ...PRESENCE_DEFAULTS, enabled: false }, room), null);
   assert.equal(buildPresence(on, { ...room, signedIn: false }), null);
 });
 
@@ -55,6 +56,8 @@ test('room code and join button when asked for; no links to a local server', () 
 test('saved prefs: unknown and invalid values fall back to the defaults', () => {
   assert.deepEqual(cleanPresencePrefs({ enabled: 'yes', people: false, other: true }), { ...PRESENCE_DEFAULTS, people: false });
   assert.deepEqual(cleanPresencePrefs(null), { ...PRESENCE_DEFAULTS });
+  // Who turned it off stays off.
+  assert.equal(cleanPresencePrefs({ enabled: false }).enabled, false);
 });
 
 test('the app only hears about changes', () => {

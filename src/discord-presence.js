@@ -1,11 +1,11 @@
 // What the desktop app shows on the person's Discord profile (Rich Presence). The app only talks
 // to Discord (desktop/src/discord-rpc.js); the choices (Settings > Discord) and the text are here.
-// Off until the person turns it on. What identifies the room (its code, the join button) has its
-// own switch, also off: whoever sees the profile could enter.
+// On by default; the person can turn it off there. What identifies the room (its code, the join
+// button) has its own switch, off by default: whoever sees the profile could enter.
 
 const KEY = 'kscreen.discordPresence';
 export const PRESENCE_DEFAULTS = Object.freeze({
-  enabled: false,
+  enabled: true,
   idle: true,       // also outside a room
   activity: true,   // streaming / watching / in a call
   quality: true,    // resolution and FPS of your stream
