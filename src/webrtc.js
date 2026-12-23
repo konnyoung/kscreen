@@ -440,6 +440,15 @@ export class P2PEngine {
     // One instance per device kind in a room: desktop app, browser, phone.
     this.myDevice = detectDevice();
     this.onReplaced = options.onReplaced || (() => {});
+    // Kicked or banned by the room's owner or an admin (code: KICKED / BANNED).
+    this.onRemoved = options.onRemoved || (() => {});
+    // Our role in the room ('owner', 'admin' or null) and the room's signed roles and bans,
+    // handed back when a re-join recreates the room after a server restart (server/room-mod.js).
+    this.myRole = null;
+    this.modToken = '';
+    // Banned accounts (owner and admins only): [{ userId, name, avatarUrl, by, at }].
+    this.roomBans = [];
+    this.onBansChange = options.onBansChange || (() => {});
     this.myAvatarUrl = options.avatarUrl || '/avatar.png';
     this.activeRoomId = null;
     // True only once the server accepted the join (activeRoomId is set while still trying).
@@ -554,6 +563,9 @@ export class P2PEngine {
     this.myAvatarUrl = avatarUrl || '/avatar.png';
     this.myPeerId = randomId('p_');
     this.activeRoomId = cleanRoomId;
+    this.myRole = null;
+    this.modToken = '';
+    this.applyBans(null);
     const session = {};
     this.session = session;
     this.setStatus('connecting');
@@ -628,6 +640,7 @@ export class P2PEngine {
         ...this.joinExtras(),
         ...(this.roomPassword ? { password: this.roomPassword } : {}),
         ...(this.joinFresh ? { fresh: true } : {}),
+        ...(this.modToken ? { mod: this.modToken } : {}),
         // After a server restart the room is recreated by whoever re-joins first: password and
         // people limit come back with it.
         ...(this.roomMaxPeers ? { maxPeers: this.roomMaxPeers } : {})
@@ -641,6 +654,7 @@ export class P2PEngine {
     }
     const data = await res.json();
     this.joinFresh = false;
+    this.applyMod(data.role, data.mod);
     if (data.maxPeers) this.roomMaxPeers = data.maxPeers;
     // The server may have lost what we told it (restart): send everything again.
     this.lastStateJson = '';
@@ -723,6 +737,44 @@ export class P2PEngine {
     return [...this.linkFails].filter(([id, f]) => f.unreachable && this.roster.has(id)).map(([id]) => id).slice(0, 16);
   }
 
+  // peers: the full roster, to redraw crowns and shields when someone else's role changes.
+  applyMod(role, token, peers = null) {
+    if (typeof token === 'string' && token) this.modToken = token;
+    const next = role === 'owner' || role === 'admin' ? role : null;
+    const roles = peers ? peers.filter(p => p.role).map(p => `${p.id}:${p.role}`).join(',') : this.rolesSeen;
+    if (next === this.myRole && roles === this.rolesSeen) return;
+    this.myRole = next;
+    this.rolesSeen = roles;
+    this.notifyPeersUpdate();
+  }
+
+  applyBans(list) {
+    const next = Array.isArray(list) ? list : [];
+    const key = next.map(b => `${b.userId}:${b.at}`).join(',');
+    if (key === (this.bansSeen || '')) return;
+    this.bansSeen = key;
+    this.roomBans = next;
+    this.onBansChange(next);
+  }
+
+  // Owner/admin actions on someone in the room: kick | ban | admin | unadmin | unban (an account id).
+  async moderate(peerId, action) {
+    const res = await fetch('/api/room/mod', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ roomId: this.activeRoomId, peerId: this.myPeerId, target: peerId, action })
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw Object.assign(new Error(data.error || 'Não foi possível fazer isso agora.'), { status: res.status });
+    this.applyBans(data.bans);
+    if (Array.isArray(data.peers)) {
+      this.applyMod(data.peers.find(p => p.id === this.myPeerId)?.role, data.mod, data.peers);
+      this.syncRoster(data.peers.filter(p => p.id !== this.myPeerId));
+      this.notifyPeersUpdate();
+    }
+    return data;
+  }
+
   // Extra fields of the poll answer (room mode, media server): see sfu-engine.js.
   handlePollExtras() {}
 
@@ -751,6 +803,15 @@ export class P2PEngine {
           }
           throw new Error('HTTP 409');
         }
+        if (res.status === 403) {
+          const err = await res.json().catch(() => ({}));
+          if (err.code === 'KICKED' || err.code === 'BANNED') {
+            this.log(err.code === 'BANNED' ? 'Você foi banido desta sala.' : 'Você foi expulso da sala.', 'warn');
+            this.onRemoved(err.code);
+            return;
+          }
+          throw new Error('HTTP 403');
+        }
         if (res.status === 404) {
           // Server restarted or timed us out (e.g. a long-throttled background tab): re-join silently.
           const err = await res.json().catch(() => ({}));
@@ -770,6 +831,8 @@ export class P2PEngine {
               this.log(`Sinal de ${this.peerName(msg.fromPeerId)} ignorado: ${err.message}`, 'warn');
             }
           }
+          this.applyMod((data.peers || []).find(p => p.id === this.myPeerId)?.role, data.mod, data.peers || []);
+          this.applyBans(data.bans);
           this.syncRoster((data.peers || []).filter(p => p.id !== this.myPeerId));
           this.checkStuckPeers();
           failures = 0;
@@ -2153,12 +2216,16 @@ export class P2PEngine {
     const list = await navigator.mediaDevices.enumerateDevices();
     const camera = list.find(d => d.kind === 'videoinput' && d.label === settings.camera);
     if (!camera) throw new Error(`dispositivo "${settings.camera}" não encontrado`);
-    const preset = SHARE_RESOLUTIONS[this.shareSettings.resolution];
+    // The device's own picture, whole: its largest mode (up to 4K) with no crop or scale by
+    // Chromium (its default may crop and scale to fit what was asked). The screen resolution
+    // picked doesn't apply to a device, same as in the native capture.
     const stream = await navigator.mediaDevices.getUserMedia({
       video: {
         deviceId: { exact: camera.deviceId },
-        height: { ideal: preset?.height || 2160 },
-        frameRate: { ideal: this.shareSettings.fps }
+        width: { ideal: 3840 },
+        height: { ideal: 2160 },
+        frameRate: { ideal: this.shareSettings.fps },
+        resizeMode: 'none'
       }
     });
     const [track] = stream.getVideoTracks();

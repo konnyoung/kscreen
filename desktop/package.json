@@ -1,7 +1,7 @@
 {
   "name": "kscreen-desktop",
   "productName": "kScreen",
-  "version": "1.10.0",
+  "version": "1.11.0",
   "description": "kScreen - compartilhamento de tela P2P com captura nativa",
   "author": {
     "name": "Kennyy",
@@ -201,6 +201,8 @@
         "--device=all",
         "--filesystem=xdg-download",
         "--filesystem=xdg-videos/kScreen:create",
+        "--filesystem=xdg-run/discord-ipc-0",
+        "--filesystem=xdg-run/app/com.discordapp.Discord:create",
         "--talk-name=org.freedesktop.Notifications",
         "--talk-name=org.freedesktop.FileManager1",
         "--talk-name=org.freedesktop.Flatpak"

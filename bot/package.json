@@ -1,0 +1,19 @@
+{
+  "name": "kscreen-kennyy-bot",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Kennyy para o kScreen: bot de música com os comandos essenciais, tocando por um node Lavalink (Kennyy-Link).",
+  "type": "module",
+  "main": "src/index.js",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "start": "node src/index.js",
+    "test": "node --test test/"
+  },
+  "dependencies": {
+    "@napi-rs/canvas": "^1.2.1",
+    "ws": "^8.18.0"
+  }
+}

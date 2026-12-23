@@ -39,6 +39,8 @@
           <div class="discord-context-menu room-code-menu hidden" id="room-code-menu" role="menu" aria-label="Convidar para a sala">
             <button type="button" class="ctx-item" id="room-menu-copy-code" role="menuitem">Copiar código da sala</button>
             <button type="button" class="ctx-item" id="room-menu-copy-link" role="menuitem">Copiar link da sala</button>
+            <div class="ctx-separator hidden" id="room-menu-sep-bans"></div>
+            <button type="button" class="ctx-item hidden" id="room-menu-bans" role="menuitem">Banidos</button>
           </div>
           <div class="topbar-separator" aria-hidden="true"></div>
 
@@ -460,6 +462,21 @@
         </div>
       </div>
 
+      <!-- Banned from this room (owner and admins): unban from here. See server/room-mod.js. -->
+      <div class="modal-backdrop hidden" id="bans-modal">
+        <div class="plm-modal plm-compact" role="dialog" aria-modal="true" aria-labelledby="bans-modal-title">
+          <header class="plm-head"><h3 id="bans-modal-title">Banidos da sala</h3></header>
+          <div class="plm-body">
+            <p class="plm-copy hidden" id="bans-empty">Ninguém está banido desta sala.</p>
+            <ul class="bans-list" id="bans-list"></ul>
+          </div>
+          <footer class="plm-foot">
+            <span class="plm-foot-spacer"></span>
+            <button type="button" class="plm-btn plm-btn-ghost" id="bans-modal-close">Fechar</button>
+          </footer>
+        </div>
+      </div>
+
       <!-- Password prompt for protected rooms (same card as the Kennyy web player modals) -->
       <div class="modal-backdrop hidden" id="room-password-modal">
         <form class="plm-modal plm-compact" id="room-password-form" role="dialog" aria-modal="true" aria-labelledby="room-password-title">
@@ -513,6 +530,11 @@
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="5" r="2.5"/><circle cx="5" cy="19" r="2.5"/><circle cx="19" cy="19" r="2.5"/><path d="M12 7.5v4M12 11.5l-5.5 5.5M12 11.5l5.5 5.5"/></svg>
               <span class="admin-nav-label">Servidores de mídia</span>
               <span class="admin-nav-badge" id="admin-badge-sfu"></span>
+            </button>
+            <button type="button" class="admin-nav-link" data-section="bots">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="8" width="16" height="12" rx="3"/><path d="M12 4v4M9 14h.01M15 14h.01M2 13v3M22 13v3"/></svg>
+              <span class="admin-nav-label">Bots</span>
+              <span class="admin-nav-badge" id="admin-badge-bots"></span>
             </button>
             <div class="admin-nav-group">Sistema</div>
             <button type="button" class="admin-nav-link" data-section="system">
@@ -688,6 +710,37 @@
                 </section>
               </section>
 
+              <!-- Bots (server/bots.js) -->
+              <section class="admin-section hidden" data-section="bots">
+                <section class="admin-card">
+                  <div class="admin-card-head">
+                    <h3 class="admin-card-title">Bots</h3>
+                    <button type="button" class="admin-card-link" id="btn-bot-add">+ Novo bot</button>
+                  </div>
+                  <form class="sfu-form hidden" id="admin-bot-form" autocomplete="off">
+                    <h4 class="sfu-form-title">Novo bot</h4>
+                    <div class="sfu-form-grid">
+                      <label class="sfu-field"><span>Nome</span><input type="text" name="name" placeholder="Kennyy" maxlength="32" required /></label>
+                      <label class="sfu-field"><span>Foto <small>(opcional, URL https)</small></span><input type="text" name="avatarUrl" placeholder="https://…/avatar.png" spellcheck="false" maxlength="400" /></label>
+                    </div>
+                    <div class="sfu-form-actions">
+                      <button type="submit" class="sfu-btn primary">Criar e gerar token</button>
+                      <button type="button" class="sfu-btn" id="admin-bot-cancel">Cancelar</button>
+                      <span class="sfu-form-result" id="admin-bot-form-result" role="status"></span>
+                    </div>
+                  </form>
+                  <div class="bot-token hidden" id="admin-bot-token">
+                    <p class="sfu-form-hint">Token de <strong id="admin-bot-token-name"></strong>. Guarde agora: ele não aparece de novo. Vai no <code>KSCREEN_BOT_TOKEN</code> do bot.</p>
+                    <div class="bot-token-row">
+                      <code class="bot-token-value" id="admin-bot-token-value"></code>
+                      <button type="button" class="sfu-btn" id="admin-bot-token-copy">Copiar</button>
+                    </div>
+                  </div>
+                  <div class="sfu-nodes" id="admin-bot-list"></div>
+                  <p class="sfu-form-hint">O bot entra numa sala quando alguém usa um comando dele no chat (por exemplo <code>/play</code>). O áudio vem de um node Lavalink, como o Kennyy-Link, pelo servidor de voz do kScreen. Por enquanto só em salas P2P.</p>
+                </section>
+              </section>
+
               <!-- Sistema -->
               <section class="admin-section hidden" data-section="system">
                 <section class="admin-card">
@@ -714,6 +767,7 @@
         <button type="button" class="ctx-item ctx-watch-stop" id="ctx-row-watch" role="menuitem">Parar de assistir</button>
         <button type="button" class="ctx-item" id="ctx-row-popout" role="menuitem">Abrir em outra janela</button>
         <button type="button" class="ctx-item" id="ctx-row-nerd" role="menuitem">Estatísticas para nerds</button>
+        <button type="button" class="ctx-item hidden" id="ctx-row-fullscreen" role="menuitem">Tela cheia</button>
         <div class="ctx-separator" id="ctx-sep-watch"></div>
         <div class="ctx-volume-box" id="ctx-volume-box">
           <div class="ctx-volume-title">Volume</div>
@@ -729,6 +783,10 @@
         <label class="ctx-check" id="ctx-row-video"><span>Desativar vídeo</span><input type="checkbox" id="ctx-video-off"><span class="ctx-box" aria-hidden="true"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3.4" stroke-linecap="round" stroke-linejoin="round"><polyline points="5 12.5 10 17.5 19 7"/></svg></span></label>
         <div class="ctx-separator" id="ctx-sep-view"></div>
         <label class="ctx-check"><span>Mostrar participantes sem vídeo</span><input type="checkbox" id="ctx-show-novideo"><span class="ctx-box" aria-hidden="true"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3.4" stroke-linecap="round" stroke-linejoin="round"><polyline points="5 12.5 10 17.5 19 7"/></svg></span></label>
+        <div class="ctx-separator hidden" id="ctx-sep-mod"></div>
+        <button type="button" class="ctx-item hidden" id="ctx-row-admin" role="menuitem">Tornar admin</button>
+        <button type="button" class="ctx-item ctx-danger hidden" id="ctx-row-kick" role="menuitem">Expulsar</button>
+        <button type="button" class="ctx-item ctx-danger hidden" id="ctx-row-ban" role="menuitem">Banir</button>
       </div>
     </div>
 

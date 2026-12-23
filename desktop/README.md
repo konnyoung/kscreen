@@ -103,6 +103,20 @@ No Linux:
 Testes: `npm test` na raiz (muxer, lógica do replay e lado do app). O teste com WebCodecs de
 verdade fica em `tests/browser/replay-e2e.html` (instruções no próprio arquivo).
 
+## Discord Rich Presence
+
+Mostra no perfil do Discord o que você está fazendo no kScreen. Vem ligado; em
+Configurações → Discord dá para desligar ou escolher o que aparece (atividade, qualidade, número de
+pessoas, tempo, código da sala e botões). O código da sala e o botão "Entrar na sala" têm chaves
+próprias, que vêm desligadas, porque quem vê o perfil poderia entrar.
+
+- O app fala com o Discord aberto no mesmo computador pelo socket local dele
+  (`src/discord-rpc.js`, sem dependência). O Discord do navegador não tem esse socket.
+- O site monta o texto (`src/discord-presence.js` na raiz); o app só confere e envia.
+- O app do Discord usado é o do login (`DISCORD_CLIENT_ID` do servidor, que é público e vem no
+  `/api/auth/me`): o nome dele é o que aparece no perfil. A imagem é `public/kscreen-icon.png`.
+- Publique o site antes de distribuir o app.
+
 ## Login com Discord
 
 O Discord **nunca abre dentro do app**. Ao clicar em "Entrar com Discord":

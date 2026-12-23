@@ -2,11 +2,16 @@ import { defineConfig, loadEnv } from 'vite';
 import basicSsl from '@vitejs/plugin-basic-ssl';
 import { createChat, dropChat } from './server/chat.js';
 import { createSfuManager } from './server/sfu-nodes.js';
+import { createRoomMod } from './server/room-mod.js';
 import { createDiscordEmbedMiddleware } from './server/discord-embed.js';
+import { createBots } from './server/bots.js';
+import { createVoiceBridge, humans } from './server/voice-bridge.js';
 import { randomBytes, createHmac, createHash, timingSafeEqual, scryptSync } from 'node:crypto';
 
 // In-memory room signaling cache for Full Mesh Multi-Peer P2P
 const rooms = new Map();
+// Someone left a room (timeout): the owner role may have to move (see server/room-mod.js).
+let onPeersLeft = () => {};
 
 // Background tabs throttle timers to ~1/min, so a short timeout would kick
 // peers whose P2P link is still perfectly healthy.
@@ -160,7 +165,7 @@ function readJson(req) {
 // state: what the person reported in the poll (streaming, voice, watching), so everyone knows it
 // even without a working connection to them. v2: understands "redial" and the room changing mode.
 function roster(room) {
-  return Array.from(room.peers.values(), p => ({ id: p.id, userId: p.userId, name: p.name, username: p.username || null, guest: !!p.guest, avatarUrl: p.avatarUrl, nameColor: p.nameColor || null, device: p.device, ...(p.state ? { state: p.state } : {}), ...(p.hybrid ? { v2: true } : {}) }));
+  return Array.from(room.peers.values(), p => ({ id: p.id, userId: p.userId, name: p.name, username: p.username || null, guest: !!p.guest, avatarUrl: p.avatarUrl, nameColor: p.nameColor || null, device: p.device, ...(room.ownerId === p.userId ? { role: 'owner' } : room.admins?.has(p.userId) ? { role: 'admin' } : {}), ...(p.state ? { state: p.state } : {}), ...(p.hybrid ? { v2: true } : {}), ...(p.bot ? { bot: true } : {}) }));
 }
 
 // Reported by the client with the poll (?st=): its own state. Only known fields, bounded.
@@ -194,6 +199,7 @@ function cleanupRooms() {
       if (now - peer.lastSeen > PEER_TIMEOUT_MS) {
         console.log(`[P2P-SIGNAL] Peer ${peer.name} (${peerId}) desconectado por timeout na sala ${roomId}`);
         room.peers.delete(peerId);
+        onPeersLeft(room);
       }
     }
     if (room.peers.size === 0 && (now - room.lastActive > 5 * 60 * 1000)) {
@@ -358,6 +364,12 @@ function createSignalingMiddleware(env) {
     }
   };
   const chat = createChat({ rooms, normalizeRoomId, cleanPeerId, sendJson, readJson, env, secret: sessionSecret });
+  // Bots (server/bots.js): token accounts, chat commands and voice through a Discord-style voice
+  // server (server/voice-bridge.js) that Kennyy-Link and other Lavalink nodes connect to.
+  const bots = createBots({ env, rooms, normalizeRoomId, sendJson, readJson });
+  const voice = createVoiceBridge({ env, rooms });
+  chat.onMessage = bots.onChatMessage;
+  chat.onInteract = bots.onInteract;
   // Shared with turn-server/kscreen_turn.py (its TURN_SECRET); empty = no TURN offered.
   const turnSecret = env.TURN_SECRET || '';
   // Admin panel ("kstatus"): only these Discord ids get /api/admin/stats (none when ADMIN_IDS is empty).
@@ -369,6 +381,18 @@ function createSignalingMiddleware(env) {
   // Media servers (LiveKit SFU nodes), managed in the admin panel, and the hybrid room mode:
   // P2P up to a few people, SFU above that or when someone can't connect. See server/sfu-nodes.js.
   const sfu = createSfuManager({ rooms, env, sendJson, readJson });
+  // Owner, admins, kick and ban.
+  const mod = createRoomMod({ secret: sessionSecret });
+  onPeersLeft = (room) => mod.ensureOwner(room);
+  const dropFromSfu = (room) => (peer) => { sfu.removeParticipant(room, peer.id); };
+  // The signed copy of roles and bans, re-signed only when they change.
+  const modToken = (room) => {
+    if (room.modTokenV !== room.modV) {
+      room.modToken = mod.snapshot(room);
+      room.modTokenV = room.modV;
+    }
+    return room.modToken;
+  };
   const cleanNodeId = (id) => (/^n_[a-z0-9]{4,16}$/.test(String(id || '')) ? String(id) : null);
   // A room's starting mode. After a server restart members re-join with the mode they use.
   const roomMode = (data) => {
@@ -478,8 +502,11 @@ function createSignalingMiddleware(env) {
         });
 
         if (!tokenRes.ok) {
-          console.error('[DISCORD-AUTH] Token exchange failed:', await tokenRes.text());
-          redirect(res, '/?error=auth_redirect', clearOauth);
+          const body = await tokenRes.text();
+          console.error('[DISCORD-AUTH] Token exchange failed:', body);
+          // invalid_client: wrong DISCORD_CLIENT_ID/SECRET. Only a redirect_uri complaint means Redirects.
+          const reason = /invalid_client/.test(body) ? 'auth_client' : /redirect_uri/i.test(body) ? 'auth_redirect' : 'auth_internal_fail';
+          redirect(res, `/?error=${reason}`, clearOauth);
           return;
         }
 
@@ -527,7 +554,7 @@ function createSignalingMiddleware(env) {
       if (req.method === 'GET' && url.pathname === '/api/auth/me') {
         let user = sessions.read(req);
         if (!user) {
-          sendJson(res, 401, { error: 'Não autenticado' });
+          sendJson(res, 401, { error: 'Não autenticado', discordAppId: clientId || null });
           return;
         }
         // Discord photo changed since the login: the session gets the new one.
@@ -542,7 +569,7 @@ function createSignalingMiddleware(env) {
         }
         const { exp, ...publicUser } = user;
         if (user.guest) publicUser.username = null;
-        sendJson(res, 200, { user: { ...publicUser, admin: adminIds.has(String(user.id)) } });
+        sendJson(res, 200, { user: { ...publicUser, admin: adminIds.has(String(user.id)) }, discordAppId: clientId || null });
         return;
       }
 
@@ -605,6 +632,12 @@ function createSignalingMiddleware(env) {
         return;
       }
 
+      // Bots authenticate with a token (Authorization: Bot ...), not with the session cookie.
+      if (url.pathname.startsWith('/api/bot/')) {
+        await bots.handle(req, res, url, { chat, voice });
+        return;
+      }
+
       // --- ROOM MANAGEMENT ROUTES (Discord login required) ---
       const user = sessions.read(req);
       if (!user) {
@@ -631,6 +664,22 @@ function createSignalingMiddleware(env) {
 
       // Room text chat (server/chat.js)
       if (await chat(req, res, url, user)) return;
+
+      // Slash commands of the bots online now (chat autocomplete).
+      if (req.method === 'GET' && url.pathname === '/api/room/commands') {
+        sendJson(res, 200, { commands: bots.commandList() });
+        return;
+      }
+
+      // Admin panel: bot tokens (server/bots.js).
+      if (url.pathname === '/api/admin/bots' || url.pathname.startsWith('/api/admin/bots/')) {
+        if (!adminIds.has(String(user.id))) {
+          sendJson(res, 404, { error: 'Não encontrado' });
+          return;
+        }
+        await bots.admin(req, res, url);
+        return;
+      }
 
       // Admin panel: media server nodes (add, edit, test, migrate, traffic).
       if (url.pathname.startsWith('/api/admin/sfu')) {
@@ -820,6 +869,7 @@ function createSignalingMiddleware(env) {
           ...(data.mode === 'sfu' && roomMode(data) === 'sfu' ? { modeLock: 'sfu' } : {}),
           fails: new Map() // userId -> { count, until }
         });
+        mod.init(rooms.get(roomId));
         console.log(`[P2P-SIGNAL] Sala criada: ${roomId} por ${user.username}${password ? ' (com senha)' : ''}${data.code ? ' (código personalizado)' : ''}`);
         sendJson(res, 200, { roomId, locked: !!password, maxPeers: rooms.get(roomId).maxPeers, mode: rooms.get(roomId).mode });
         return;
@@ -859,9 +909,23 @@ function createSignalingMiddleware(env) {
             modeCause: 'restored',
             // After a server restart the room goes back to the node its people are on.
             sfuNode: cleanNodeId(data.sfuNode),
-            fails: new Map()
+            fails: new Map(),
+            // Members bring back the room's owner, admins and bans (signed copy, see room-mod.js).
+            recreatedAt: Date.now()
           };
           rooms.set(roomId, room);
+        }
+        mod.init(room);
+        if (data.mod) mod.restore(room, data.mod);
+        if (mod.isBanned(room, user, clientIp(req))) {
+          sendJson(res, 403, { error: 'Você foi banido desta sala.', code: 'BANNED' });
+          return;
+        }
+        // A kicked page re-joining on its own (old pages re-join on any error): kept out.
+        const kick = room.kicked.get(peerId);
+        if (kick) {
+          sendJson(res, 403, { error: kick.code === 'BANNED' ? 'Você foi banido desta sala.' : 'Você foi expulso da sala.', code: kick.code });
+          return;
         }
         room.mode ||= 'mesh';
         // An SFU room only works for clients that speak SFU: an old cached page would sit alone
@@ -892,7 +956,7 @@ function createSignalingMiddleware(env) {
 
         // Full room: the same person re-joining (reconnect, reload) still gets in.
         if (room.maxPeers && !room.peers.has(peerId)) {
-          const others = [...room.peers.values()].filter(p => p.userId !== user.id).length;
+          const others = [...room.peers.values()].filter(p => p.userId !== user.id && !p.bot).length;
           if (others >= room.maxPeers) {
             sendJson(res, 403, { error: `A sala está cheia (${room.maxPeers} pessoas).`, code: 'ROOM_FULL' });
             return;
@@ -927,6 +991,8 @@ function createSignalingMiddleware(env) {
           avatarUrl: user.avatarUrl,
           nameColor: user.nameColor || null,
           lastSeen: Date.now(),
+          // Who joined first takes over as owner (see room-mod.js ensureOwner).
+          joinedAt: existing?.joinedAt || Date.now(),
           // Can follow the room into the SFU (any page since the SFU), and can switch modes
           // without re-joining (hybrid). Older SFU pages switch by re-joining (see the poll).
           sfuCapable: data.sfu === true,
@@ -943,6 +1009,8 @@ function createSignalingMiddleware(env) {
         };
         room.peers.set(peerId, peer);
         room.lastActive = Date.now();
+        mod.ensureOwner(room);
+        mod.enforceBans(room, dropFromSfu(room));
         // The newcomer may push the room past the P2P limit: decide before answering.
         sfu.evaluate(room);
         peer.modeSeen = room.mode;
@@ -956,6 +1024,8 @@ function createSignalingMiddleware(env) {
           mode: room.mode,
           ...(room.mode === 'sfu' ? { sfu: sfu.roomKey(room) } : {}),
           peerName: peer.name,
+          role: mod.roleOf(room, user.id),
+          mod: modToken(room),
           existingPeers: roster(room).filter(p => p.id !== peerId)
         });
         return;
@@ -984,6 +1054,13 @@ function createSignalingMiddleware(env) {
         }
 
         const payload = data.payload ?? null;
+        fromPeer.lastSeen = Date.now();
+        // A bot (server/voice-bridge.js) lives in this process: its signals go straight to it.
+        if (targetPeer.bridge) {
+          targetPeer.bridge.signal(fromPeerId, data.type, payload);
+          sendJson(res, 200, { success: true });
+          return;
+        }
         const queue = targetPeer.queue;
         // A new main-connection offer replaces the old connection: whatever is still queued for
         // the old one is useless (a background tab can pile up hundreds of candidates).
@@ -1005,6 +1082,11 @@ function createSignalingMiddleware(env) {
       if (req.method === 'GET' && url.pathname === '/api/room/poll') {
         const room = rooms.get(normalizeRoomId(url.searchParams.get('roomId')));
         const peer = ownPeer(room, cleanPeerId(url.searchParams.get('peerId')));
+        const kicked = !peer && room?.kicked?.get(cleanPeerId(url.searchParams.get('peerId')));
+        if (kicked) {
+          sendJson(res, 403, { error: kicked.code === 'BANNED' ? 'Você foi banido desta sala.' : 'Você foi expulso da sala.', code: kicked.code });
+          return;
+        }
         const replaced = !peer && room?.replaced?.get(cleanPeerId(url.searchParams.get('peerId')));
         if (replaced) {
           room.replaced.delete(cleanPeerId(url.searchParams.get('peerId')));
@@ -1062,7 +1144,30 @@ function createSignalingMiddleware(env) {
         const signals = peer.queue;
         peer.queue = [];
         const p2pTest = sfu.testsFor(room, peer);
-        sendJson(res, 200, { signals, peers: roster(room), mode: room.mode, ...(room.mode === 'sfu' ? { sfu: sfu.roomKey(room) } : {}), ...(p2pTest.length ? { p2pTest } : {}) });
+        const bans = mod.banList(room, peer.userId);
+        sendJson(res, 200, { signals, peers: roster(room), mod: modToken(room), ...(bans ? { bans } : {}), mode: room.mode, ...(room.mode === 'sfu' ? { sfu: sfu.roomKey(room) } : {}), ...(p2pTest.length ? { p2pTest } : {}) });
+        return;
+      }
+
+      // 4b. Moderation: kick, ban, make or unmake admin (target = a peer id in the room).
+      if (req.method === 'POST' && url.pathname === '/api/room/mod') {
+        const data = await readJson(req).catch(() => ({}));
+        const room = rooms.get(normalizeRoomId(data.roomId));
+        const actor = ownPeer(room, cleanPeerId(data.peerId));
+        if (!actor) {
+          sendJson(res, 404, { error: 'Sala ou participante não encontrado' });
+          return;
+        }
+        // unban: the target is an account (it is no longer in the room).
+        const result = data.action === 'unban'
+          ? mod.unban(room, actor, String(data.target || '').slice(0, 64))
+          : mod.act(room, actor, room.peers.get(cleanPeerId(data.target)), String(data.action || ''), dropFromSfu(room));
+        if (!result.ok) {
+          sendJson(res, result.status, { error: result.error });
+          return;
+        }
+        if (data.action === 'kick' || data.action === 'ban') sfu.evaluate(room);
+        sendJson(res, 200, { success: true, peers: roster(room), mod: modToken(room), bans: mod.banList(room, actor.userId) });
         return;
       }
 
@@ -1074,9 +1179,11 @@ function createSignalingMiddleware(env) {
         if (ownPeer(room, peerId)) {
           console.log(`[P2P-SIGNAL] "${room.peers.get(peerId).name}" saiu da sala ${room.id}`);
           room.peers.delete(peerId);
+          mod.ensureOwner(room);
           // The last person left on purpose: the room and its chat go now ("quando todos saírem,
           // o chat é apagado"). A reload/closed tab (no `final`) keeps the 5-minute grace.
-          if (data.final === true && room.peers.size === 0) {
+          if (data.final === true && humans(room) === 0) {
+            voice.closeRoom(room, 'empty');
             console.log(`[P2P-SIGNAL] Sala ${room.id} vazia: removida com o chat`);
             dropChat(room);
             rooms.delete(room.id);

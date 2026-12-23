@@ -280,6 +280,10 @@ impl Capture {
         self.window.is_some()
     }
 
+    pub fn is_device(&self) -> bool {
+        matches!(self.backend, Backend::Device(_))
+    }
+
     pub fn paused(&self) -> Result<bool> {
         let Backend::Wgc(wgc) = &self.backend else {
             return Ok(false);

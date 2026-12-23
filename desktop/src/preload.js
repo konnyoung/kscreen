@@ -15,6 +15,8 @@ let onPaused = null;
 ipcRenderer.on('share:paused', (_event, paused) => onPaused?.(!!paused));
 let onReplayHotkey = null;
 ipcRenderer.on('replay:hotkey', () => onReplayHotkey?.());
+let onPresenceStatus = null;
+ipcRenderer.on('discord:status', (_event, status) => onPresenceStatus?.(String(status)));
 let onPcData = null;
 let onPcEnded = null;
 ipcRenderer.on('replay:pc-audio-data', (_event, chunk) => onPcData?.(chunk));
@@ -46,6 +48,12 @@ contextBridge.exposeInMainWorld('kscreenDesktop', {
   openExternal: (url) => ipcRenderer.send('app:open-external', String(url)),
   // Room shown in the app's title bar.
   roomState: (state) => ipcRenderer.send('app:room-state', { room: state?.room ? String(state.room) : null, locked: !!state?.locked }),
+  // Discord Rich Presence: the site says what to show (null: nothing), the app checks it and
+  // hands it to the Discord app. Status: 'off' | 'searching' | 'connected' | 'refused'.
+  discord: {
+    set: (appId, activity) => ipcRenderer.send('discord:set', appId ? String(appId) : null, activity || null),
+    onStatus: (handler) => { onPresenceStatus = typeof handler === 'function' ? handler : null; }
+  },
   // Used by the "continue in your browser" screen while logging in.
   login: {
     reopen: () => ipcRenderer.send('login:reopen'),

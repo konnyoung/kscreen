@@ -229,6 +229,20 @@ export function createSfuManager({ rooms, env, sendJson, readJson, log = console
     return { url: node.url, token, key: `${node.id}@${node.rev}`, node: node.name };
   }
 
+  // Kick/ban: the person's page leaves on its own, but a token stays valid for hours, so the
+  // media server drops them too (a modified page can't stay listening).
+  async function removeParticipant(room, identity) {
+    const node = nodeById(room.sfuNode);
+    if (!node || room.mode !== 'sfu') return;
+    const token = livekitJwt(node, { video: { room: room.id, roomAdmin: true }, ttlS: 60 });
+    await fetch(`${httpBase(node.url)}/twirp/livekit.RoomService/RemoveParticipant`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ room: room.id, identity }),
+      signal: AbortSignal.timeout(HEALTH_TIMEOUT_MS)
+    }).catch(() => {});
+  }
+
   function migrateRoom(room, to, why) {
     if (!to || room.sfuNode === to.id) return false;
     const from = nodeById(room.sfuNode);
@@ -302,14 +316,19 @@ export function createSfuManager({ rooms, env, sendJson, readJson, log = console
 
   // --- room mode (hybrid) ---
 
+  // People in the room, without bots: a bot doesn't count toward the P2P limit.
+  const peopleIn = (room) => [...room.peers.values()].filter(p => !p.bot).length;
+
   // Can everyone in this room follow the room into the SFU? (A very old page can't.)
   const allCapable = (room) => [...room.peers.values()].every(p => p.sfuCapable);
 
   function failedPairs(room) {
     const pairs = [];
     for (const peer of room.peers.values()) {
+      // A bot (server/voice-bridge.js) isn't reachable in the SFU yet: it never moves the room.
+      if (peer.bot) continue;
       for (const other of peer.fails || []) {
-        if (room.peers.has(other)) pairs.push([peer.id, other]);
+        if (room.peers.has(other) && !room.peers.get(other).bot) pairs.push([peer.id, other]);
       }
     }
     return pairs;
@@ -431,7 +450,8 @@ export function createSfuManager({ rooms, env, sendJson, readJson, log = console
     if (room.modeLock === 'sfu') return 'fixada em SFU no painel';
     if (!meshReturn) return '"Voltar para P2P" está desligado nas regras';
     if (meshMax === 0) return 'limite do P2P em 0 (sempre SFU)';
-    if (room.modeCause === 'size' ? room.peers.size >= meshMax : room.peers.size > meshMax) return `${room.peers.size} pessoas (P2P vai até ${room.modeCause === 'size' ? meshMax - 1 : meshMax} para voltar)`;
+    const size = peopleIn(room);
+    if (room.modeCause === 'size' ? size >= meshMax : size > meshMax) return `${size} pessoas (P2P vai até ${room.modeCause === 'size' ? meshMax - 1 : meshMax} para voltar)`;
     const predicted = predictedPairs(room);
     if (predicted.length) {
       const who = [...new Set(predicted.flat().filter(p => p.net.nat !== 'cone'))];
@@ -478,7 +498,7 @@ export function createSfuManager({ rooms, env, sendJson, readJson, log = console
       if (room.modeLock === 'sfu' && (!available() || !allCapable(room))) return false;
       return setMode(room, room.modeLock, 'definido no painel admin', 'admin');
     }
-    const people = room.peers.size;
+    const people = peopleIn(room);
     if (room.mode !== 'sfu') {
       if (!available() || !allCapable(room)) return false;
       if (meshMax === 0) return setMode(room, 'sfu', 'limite do P2P em 0 (sempre SFU)', 'always');
@@ -837,6 +857,7 @@ export function createSfuManager({ rooms, env, sendJson, readJson, log = console
     reportTests,
     roomKey,
     tokenFor,
+    removeParticipant,
     reportTraffic,
     nodeName: (id) => nodeById(id)?.name || null,
     admin,

@@ -78,13 +78,14 @@ body.m-gliding .participants-strip:not(.m-scrolls) { -webkit-mask-image: none; m
 
 /* ---- modals --------------------------------------------------------------------------------- */
 
-/* They grow out of the center with a spring and shrink back into it */
+/* They grow out of the center with a spring and shrink back into it. The admin panel shares
+   the backdrop but not the .plm-modal box: without it here it only faded out with the backdrop. */
 @keyframes m-modal-in { from { opacity: 0; transform: scale(0.86); } to { opacity: 1; transform: none; } }
 @keyframes m-modal-out { from { opacity: 1; transform: none; } to { opacity: 0; transform: scale(0.9); } }
 :root .modal-backdrop:not(.hidden) { animation: m-fade-in 0.22s ease-out both; }
-:root .modal-backdrop:not(.hidden) .plm-modal { animation: m-modal-in var(--m-enter) var(--m-spring) both; }
+:root .modal-backdrop:not(.hidden) :is(.plm-modal, .admin-shell) { animation: m-modal-in var(--m-enter) var(--m-spring) both; }
 :root .modal-backdrop.m-leave { animation: m-fade-out var(--m-leave) ease-in both; }
-:root .modal-backdrop.m-leave .plm-modal { animation: m-modal-out var(--m-leave) var(--m-out) both; }
+:root .modal-backdrop.m-leave :is(.plm-modal, .admin-shell) { animation: m-modal-out var(--m-leave) var(--m-out) both; }
 
 /* ---- settings ------------------------------------------------------------------------------- */
 

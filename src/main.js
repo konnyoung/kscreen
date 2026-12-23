@@ -7,6 +7,7 @@ import { KScreenEngine } from './sfu-engine.js';
 import { SHARE_RESOLUTIONS, SHARE_FPS, SHARE_AUDIO_QUALITIES, DEFAULT_SHARE_SETTINGS, validShareSettings, FORCE_RELAY_KEY } from './webrtc.js';
 import { tr, startTranslating, lang, langChoice, setLangChoice, effectiveLang, systemLang } from './i18n.js';
 import { initSettings } from './settings.js';
+import { createPresence } from './discord-presence.js';
 import { openProfile, closeProfile } from './profile.js';
 import { RoomChat, chatBadge } from './chat.js';
 import { initSliderTips } from './slider-tip.js';
@@ -60,6 +61,7 @@ const PARTICIPANT_COLORS = [
 
 const AUTH_ERRORS = {
   discord_not_configured: 'Login com Discord não configurado no servidor (DISCORD_CLIENT_ID / DISCORD_CLIENT_SECRET).',
+  auth_client: 'O servidor está com o Client Secret do Discord errado (DISCORD_CLIENT_SECRET).',
   auth_redirect: 'O endereço deste site não está nos Redirects do app no Discord Developer Portal.',
   auth_state: 'O login expirou ou foi aberto em outra aba. Tente novamente.',
   no_code: 'Login cancelado.',
@@ -410,6 +412,11 @@ const engine = new KScreenEngine({
     leaveCurrentRoom();
     showToast(tr(`Você entrou nesta sala em outro ${DEVICE_LABEL[device] || 'dispositivo'}. Esta janela saiu da chamada.`), 6000);
   },
+  onBansChange: () => renderBans(),
+  onRemoved: (code) => {
+    leaveCurrentRoom();
+    showToast(tr(code === 'BANNED' ? 'Você foi banido desta sala.' : 'Você foi expulso da sala.'), 6000);
+  },
   onVoiceStateChange: () => scheduleRender(),
   onLog: (logItem) => appendLog(logItem)
 });
@@ -445,6 +452,27 @@ if (window.kscreenDesktop?.replay || androidReplayBridge) {
     .then((r) => { replay = r; replayChanged(); })
     .catch(err => console.warn('[replay]', err));
 }
+
+// Discord Rich Presence (src/discord-presence.js): desktop app only, from the version that has it.
+const presence = window.kscreenDesktop?.discord ? createPresence({
+  bridge: window.kscreenDesktop.discord,
+  t: tr,
+  getState: () => {
+    const { resolution, fps } = engine.shareSettings;
+    const inRoom = !!currentUser && !!engine.roomJoined && !!engine.activeRoomId;
+    return {
+      signedIn: !!currentUser,
+      room: inRoom ? engine.activeRoomId : null,
+      live: isLocalSharing,
+      watching: inRoom && [...engine.peers.values()].some(p => p.isStreaming && engine.watching.has(p.id)),
+      resolution: SHARE_RESOLUTIONS[resolution]?.width ? SHARE_RESOLUTIONS[resolution].label : null,
+      fps,
+      people: inRoom ? getParticipantList().filter(p => p.role !== 'bot').length : 0,
+      origin: location.origin
+    };
+  },
+  onStatus: () => { try { settings.refreshPresence(); } catch { /* settings not built yet */ } }
+}) : null;
 
 // Room text chat (src/chat.js). Messages go through the server, so they reach everyone
 // even when a P2P link failed, and people who join later see the history.
@@ -523,8 +551,10 @@ document.addEventListener('error', (e) => {
 async function fetchCurrentUser() {
   try {
     const res = await fetch('/api/auth/me', { cache: 'no-store' });
-    if (!res.ok) return null;
-    return (await res.json()).user || null;
+    const data = await res.json();
+    // Public id of the server's Discord app (sent to guests and signed-out people too).
+    presence?.setAppId(data.discordAppId);
+    return res.ok ? data.user || null : null;
   } catch {
     return null;
   }
@@ -555,6 +585,7 @@ function updateNavigation() {
   roomChat.setRoom(isInRoom && currentUser ? engine.activeRoomId : null);
   // Desktop app: the title bar shows the room code (and a lock for rooms with a password).
   window.kscreenDesktop?.roomState?.({ room: isInRoom ? engine.activeRoomId : null, locked: isInRoom && !!engine.roomLocked });
+  presence?.update();
 
   if (!currentUser) {
     loginScreen?.classList.remove('hidden');
@@ -1043,7 +1074,7 @@ roomPasswordForm?.addEventListener('submit', async (e) => {
     passwordAttempt = null;
     attempt.resolve(true);
   } catch (err) {
-    roomPasswordError.textContent = ['PASSWORD_WRONG', 'TOO_MANY', 'ROOM_FULL'].includes(err.code) ? err.message : 'Não foi possível entrar na sala.';
+    roomPasswordError.textContent = ['PASSWORD_WRONG', 'TOO_MANY', 'ROOM_FULL', 'BANNED', 'KICKED'].includes(err.code) ? err.message : 'Não foi possível entrar na sala.';
     roomPasswordError.classList.remove('hidden');
     roomPasswordInput.select();
   } finally {
@@ -1078,7 +1109,7 @@ async function handleJoinHomeRoom() {
     if (await joinRoomByCode(code, btnHomeOk)) showToast(`Você entrou na sala ${code}.`);
   } catch (err) {
     console.error('Falha ao entrar na sala:', err);
-    showToast(['ROOM_FULL', 'ROOM_NOT_FOUND'].includes(err.code) ? err.message : 'Não foi possível entrar na sala.');
+    showToast(['ROOM_FULL', 'ROOM_NOT_FOUND', 'BANNED', 'KICKED'].includes(err.code) ? err.message : 'Não foi possível entrar na sala.');
   }
 }
 
@@ -1095,7 +1126,7 @@ function joinFromUrl() {
   if (!currentUser || engine.activeRoomId) return;
   joinRoomByCode(roomParam)
     .then((joined) => { if (joined) showToast(`Você entrou na sala ${roomParam}.`); })
-    .catch((err) => showToast(err.code === 'ROOM_FULL' ? err.message : err.code === 'ROOM_NOT_FOUND' ? 'O código do link é inválido.' : 'Não foi possível entrar na sala do link.'));
+    .catch((err) => showToast(['ROOM_FULL', 'BANNED', 'KICKED'].includes(err.code) ? err.message : err.code === 'ROOM_NOT_FOUND' ? 'O código do link é inválido.' : 'Não foi possível entrar na sala do link.'));
 }
 
 // ==========================================================================
@@ -1200,6 +1231,7 @@ function getParticipantList() {
     nameColor: currentUser?.nameColor || null,
     avatarUrl: safeAvatar(currentUser?.avatarUrl),
     device: engine.myDevice,
+    role: engine.myRole,
     isLocal: true,
     isStreaming: isLocalSharing,
     stream: engine.nativeCapture ? engine.nativeCapture.preview?.stream : localStream,
@@ -1229,6 +1261,8 @@ function getParticipantList() {
       nameColor: engine.roster.get(p.id)?.nameColor || null,
       avatarUrl: safeAvatar(p.avatarUrl),
       device: p.device || engine.roster.get(p.id)?.device,
+      // A bot (server/voice-bridge.js) shows a BOT tag where the role icon goes.
+      role: engine.roster.get(p.id)?.bot ? 'bot' : engine.roster.get(p.id)?.role || null,
       isLocal: false,
       isStreaming: !!p.isStreaming,
       // Screen video only; camera has its own stream and audio is played from remoteStream
@@ -1258,6 +1292,7 @@ function getParticipantList() {
       nameColor: g.nameColor || null,
       avatarUrl: safeAvatar(g.avatarUrl),
       device: g.device,
+      role: g.bot ? 'bot' : g.role || null,
       isLocal: false,
       isStreaming: !!g.state?.s,
       stream: null,
@@ -1543,6 +1578,7 @@ function renderStage() {
   try { paintStageVolume(); } catch { /* runs before the volume control is set up */ }
   paintEndcallButton();
   checkRoomSounds();
+  presence?.update();
   if (!engine.activeRoomId) return;
   checkEndedStreams();
 
@@ -1713,11 +1749,13 @@ const DEVICE_ICONS = {
 };
 function renderDeviceIcon(nameEl, device) {
   if (!nameEl) return;
-  let icon = nameEl.nextElementSibling;
+  // The crown/shield sits right after the name (see renderRoleIcon).
+  const anchor = nameEl.nextElementSibling?.classList.contains('role-icon') ? nameEl.nextElementSibling : nameEl;
+  let icon = anchor.nextElementSibling;
   if (!icon?.classList.contains('device-icon')) {
     icon = document.createElement('span');
     icon.className = 'device-icon';
-    nameEl.after(icon);
+    anchor.after(icon);
   }
   const kind = DEVICE_ICONS[device] ? device : '';
   if (icon.dataset.device === kind) return;
@@ -1725,6 +1763,31 @@ function renderDeviceIcon(nameEl, device) {
   icon.innerHTML = kind ? DEVICE_ICONS[kind] : '';
   icon.classList.toggle('hidden', !kind);
   icon.title = kind ? tr(`No ${DEVICE_LABEL[kind]}`) : '';
+}
+
+// Room roles (server/room-mod.js): a yellow crown for the owner, a shield for admins.
+const ROLE_ICONS = {
+  owner: '<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M2.5 7.5 7.4 11 12 4l4.6 7 4.9-3.5L19.6 18H4.4L2.5 7.5zM4.6 19.5h14.8V21H4.6z"/></svg>',
+  admin: '<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 2 4 5v6c0 5 3.4 9.7 8 11 4.6-1.3 8-6 8-11V5l-8-3z"/></svg>',
+  bot: '<span class="bot-tag">BOT</span>'
+};
+const ROLE_LABEL = { owner: 'Dono da sala', admin: 'Admin da sala', bot: 'Bot' };
+
+function renderRoleIcon(nameEl, role) {
+  if (!nameEl) return;
+  let icon = nameEl.nextElementSibling;
+  if (!icon?.classList.contains('role-icon')) {
+    icon = document.createElement('span');
+    icon.className = 'role-icon hidden';
+    nameEl.after(icon);
+  }
+  const kind = ROLE_ICONS[role] ? role : '';
+  if (icon.dataset.role === kind) return;
+  icon.dataset.role = kind;
+  icon.innerHTML = kind ? ROLE_ICONS[kind] : '';
+  icon.classList.toggle('hidden', !kind);
+  icon.title = kind ? tr(ROLE_LABEL[kind]) : '';
+  icon.setAttribute('aria-label', icon.title);
 }
 
 function updateParticipantCard(card, p) {
@@ -1751,6 +1814,7 @@ function updateParticipantCard(card, p) {
   card.querySelector('.live-dot').classList.toggle('hidden', !p.isStreaming);
   card.querySelector('.nametag-text').textContent = label;
   card.querySelector('.nametag-text').style.color = p.nameColor || '';
+  renderRoleIcon(card.querySelector('.nametag-text'), p.role);
   renderDeviceIcon(card.querySelector('.nametag-text'), p.device);
   renderVoiceIcons(card.querySelector('.voice-icons'), p);
   renderSignal(card.querySelector('.signal'), p);
@@ -2332,6 +2396,7 @@ function renderSpotlightView(participants) {
   if (spotlightNametagText) {
     spotlightNametagText.textContent = `${focused.name}${focused.isLocal ? ' (Você)' : ''}`;
     spotlightNametagText.style.color = focused.nameColor || '';
+    renderRoleIcon(spotlightNametagText, focused.role);
     renderDeviceIcon(spotlightNametagText, focused.device);
   }
   spotlightLiveDot?.classList.toggle('hidden', !focused.isStreaming);
@@ -2411,6 +2476,7 @@ function renderParticipantsStrip(participants) {
     card.querySelector('.live-dot').classList.toggle('hidden', !p.isStreaming);
     card.querySelector('.nametag-text').textContent = `${p.name}${p.isLocal ? ' (Você)' : ''}`;
     card.querySelector('.nametag-text').style.color = p.nameColor || '';
+    renderRoleIcon(card.querySelector('.nametag-text'), p.role);
     renderDeviceIcon(card.querySelector('.nametag-text'), p.device);
     renderVoiceIcons(card.querySelector('.voice-icons'), p);
     card.title = `${p.name}${p.isStreaming ? ' · transmitindo' : ''}`;
@@ -2981,10 +3047,20 @@ function popOutTile(tileId) {
     entry.timer = null;
     entry.video = doc.getElementById('popout-video');
     entry.msg = doc.getElementById('popout-msg');
-    entry.video.addEventListener('dblclick', () => {
-      if (doc.fullscreenElement) doc.exitFullscreen().catch(() => {});
-      else doc.documentElement.requestFullscreen?.().catch(() => {});
+    entry.video.addEventListener('dblclick', () => toggleWindowFullscreen(win));
+    // Right click: the room's own menu for this stream, moved into this window.
+    addPopoutMenuCss(doc);
+    doc.addEventListener('contextmenu', (e) => {
+      e.preventDefault();
+      if (videoContextMenu?.contains(e.target)) return;
+      const tile = lastTiles.find(t => t.id === tileId);
+      if (tile) openContextMenu(e, tile.pid, tileId, win);
     });
+    doc.addEventListener('pointerdown', (e) => {
+      if (ctxView === win && !videoContextMenu.contains(e.target)) closeContextMenu();
+    });
+    doc.addEventListener('keydown', (e) => { if (e.key === 'Escape' && ctxView === win) closeContextMenu(); });
+    for (const type of ['blur', 'resize']) win.addEventListener(type, () => { if (ctxView === win) closeContextMenu(); });
     // Closing the window brings the stream back here.
     win.addEventListener('pagehide', () => { if (popouts.get(tileId) === entry) closePopout(tileId, { keepWindow: true }); });
     syncPopouts(lastTiles);
@@ -2997,6 +3073,13 @@ function closePopout(tileId, { keepWindow = false } = {}) {
   if (!entry) return;
   popouts.delete(tileId);
   clearInterval(entry.timer);
+  // Its menu comes home before the window goes.
+  if (ctxView === entry.win) {
+    videoContextMenu.classList.remove('fading-out');
+    videoContextMenu.classList.add('hidden');
+    contextMenuTargetId = null;
+    moveContextMenu(window);
+  }
   try { if (entry.video) entry.video.srcObject = null; } catch { /* window gone */ }
   if (!keepWindow) try { entry.win.close(); } catch { /* already closed */ }
   scheduleRender();
@@ -3051,10 +3134,57 @@ function syncPopouts(tiles) {
   }
 }
 
-function openContextMenu(e, id, tileId = `${id}:user`) {
+// The context menu is one element: in a pop-out it moves into that window (view) while open.
+const ctxHome = videoContextMenu?.parentNode;
+let ctxView = window;
+
+function moveContextMenu(view) {
+  ctxView = view;
+  const home = view === window ? ctxHome : view.document.body;
+  if (home && videoContextMenu.parentNode !== home) home.append(videoContextMenu);
+}
+
+// A pop-out window has only its video's styles: copy in what the menu needs (variables, the
+// menu, its slider and animations). Same-origin sheets only; the fonts come from popout.html.
+function addPopoutMenuCss(doc) {
+  if (doc.getElementById('popout-menu-css')) return;
+  const wanted = /ctx-|context-menu|device-slider/;
+  let css = '.hidden { display: none !important; }\n';
+  for (const sheet of document.styleSheets) {
+    let rules;
+    try { rules = sheet.cssRules; } catch { continue; }
+    for (const rule of rules) {
+      const text = rule.cssText;
+      if (rule.selectorText?.trim() === ':root' || rule.type === CSSRule.KEYFRAMES_RULE
+        || (rule.type === CSSRule.MEDIA_RULE && wanted.test(text))
+        || (rule.selectorText && wanted.test(rule.selectorText))) css += text + '\n';
+    }
+  }
+  const style = doc.createElement('style');
+  style.id = 'popout-menu-css';
+  style.textContent = css;
+  doc.head.append(style);
+}
+
+// A menu item wherever the menu is ($ only looks in the room's document).
+const ctxEl = (id) => videoContextMenu.querySelector(`#${id}`);
+
+function toggleWindowFullscreen(view) {
+  const doc = view.document;
+  if (doc.fullscreenElement) doc.exitFullscreen().catch(() => {});
+  else doc.documentElement.requestFullscreen?.().catch(() => {});
+}
+
+function openContextMenu(e, id, tileId = `${id}:user`, view = window) {
   const peer = findParticipant(id);
   if (!peer || !videoContextMenu) return;
   e.preventDefault();
+  if (ctxView !== view) {
+    videoContextMenu.classList.remove('fading-out');
+    videoContextMenu.classList.add('hidden');
+  }
+  moveContextMenu(view);
+  const away = view !== window;
   contextMenuTargetId = id;
   contextMenuTileId = tileId;
 
@@ -3067,34 +3197,56 @@ function openContextMenu(e, id, tileId = `${id}:user`) {
   if (ctxVolumeTitle) ctxVolumeTitle.textContent = screen ? 'Volume da transmissão' : 'Volume do usuário';
   ctxVolumeSlider.setAttribute('aria-label', screen ? 'Volume da transmissão' : 'Volume do usuário');
   paintCtxVolume(prefs);
-  $('ctx-row-video').classList.toggle('hidden', !remote || screen);
+  ctxEl('ctx-row-video').classList.toggle('hidden', !remote || screen);
   ctxVideoOff.checked = !!prefs.videoOff;
   const canStop = remote && screen && engine.watching.has(id);
   const canPop = screen && canPopOut(tileId);
   videoContextMenu.setAttribute('aria-label', screen ? 'Opções da transmissão' : 'Opções do participante');
   // A stream's menu is its own: no "Abrir perfil" (that lives on the person's card).
-  $('ctx-row-profile').classList.toggle('hidden', screen);
-  $('ctx-sep-profile').classList.toggle('hidden', screen);
-  $('ctx-row-popout').classList.toggle('hidden', !canPop);
-  $('ctx-row-popout').textContent = tr(popouts.has(tileId) ? 'Trazer de volta' : 'Abrir em outra janela');
-  $('ctx-row-watch').classList.toggle('hidden', !canStop);
+  ctxEl('ctx-row-profile').classList.toggle('hidden', screen);
+  ctxEl('ctx-sep-profile').classList.toggle('hidden', screen);
+  ctxEl('ctx-row-popout').classList.toggle('hidden', !canPop);
+  ctxEl('ctx-row-popout').textContent = tr(popouts.has(tileId) ? 'Trazer de volta' : 'Abrir em outra janela');
+  ctxEl('ctx-row-watch').classList.toggle('hidden', !canStop);
   // Stats of a stream we receive (ours has nothing to receive).
   // Optional: a page whose HTML is older than this script has no such item, and the menu must still open.
-  const nerdRow = $('ctx-row-nerd');
+  // Not in a pop-out: the panel draws over the card in the room.
+  const nerdRow = videoContextMenu.querySelector('#ctx-row-nerd');
   if (nerdRow) {
-    nerdRow.classList.toggle('hidden', !canStop);
+    nerdRow.classList.toggle('hidden', !canStop || away);
     nerdRow.textContent = tr(nerdTarget?.tileId === tileId ? 'Ocultar estatísticas para nerds' : 'Estatísticas para nerds');
   }
-  $('ctx-sep-watch').classList.toggle('hidden', !canStop && !canPop);
+  const fullRow = videoContextMenu.querySelector('#ctx-row-fullscreen');
+  if (fullRow) {
+    fullRow.classList.toggle('hidden', !away);
+    fullRow.textContent = tr(view.document.fullscreenElement ? 'Sair da tela cheia' : 'Tela cheia');
+  }
+  ctxEl('ctx-sep-watch').classList.toggle('hidden', !canStop && !canPop && !away);
   // A stream's menu has nothing between the volume and the view options: one separator.
-  $('ctx-sep-person').classList.toggle('hidden', !remote || screen);
-  $('ctx-sep-view').classList.toggle('hidden', !remote);
+  ctxEl('ctx-sep-person').classList.toggle('hidden', !remote || screen);
+  ctxEl('ctx-sep-view').classList.toggle('hidden', !remote);
   ctxShowNoVideo.checked = showNoVideo;
+  // Owner and admins (server/room-mod.js): on the person's card only, never on yourself.
+  // Optional like the nerd row: an older cached HTML has no such items.
+  const me = engine.myRole;
+  const theirs = peer.role || null;
+  const canAdmin = remote && !screen && me === 'owner' && theirs !== 'owner' && theirs !== 'bot';
+  const canRemove = remote && !screen && !!me && theirs !== 'owner' && (theirs !== 'admin' || me === 'owner');
+  const modRow = (rowId, show, text) => {
+    const row = videoContextMenu.querySelector(`#${rowId}`);
+    if (!row) return;
+    row.classList.toggle('hidden', !show);
+    if (text) row.textContent = tr(text);
+  };
+  modRow('ctx-row-admin', canAdmin, theirs === 'admin' ? 'Remover admin' : 'Tornar admin');
+  modRow('ctx-row-kick', canRemove, `Expulsar ${peer.name || 'Amigo'}`);
+  modRow('ctx-row-ban', canRemove, `Banir ${peer.name || 'Amigo'}`);
+  modRow('ctx-sep-mod', canAdmin || canRemove);
 
   fadeShow(videoContextMenu);
   const rect = videoContextMenu.getBoundingClientRect();
-  const x = Math.max(8, Math.min(e.clientX ?? 100, window.innerWidth - rect.width - 8));
-  const y = Math.max(8, Math.min(e.clientY ?? 100, window.innerHeight - rect.height - 8));
+  const x = Math.max(8, Math.min(e.clientX ?? 100, view.innerWidth - rect.width - 8));
+  const y = Math.max(8, Math.min(e.clientY ?? 100, view.innerHeight - rect.height - 8));
   videoContextMenu.style.left = `${x}px`;
   videoContextMenu.style.top = `${y}px`;
 }
@@ -3138,6 +3290,38 @@ ctxVideoOff?.addEventListener('change', () => {
   saveAudioPrefs(contextMenuTargetId, { videoOff: ctxVideoOff.checked });
   scheduleRender();
 });
+
+// Owner/admin actions (server/room-mod.js). Kick and ban ask first: they throw the person out.
+async function moderatePeer(action) {
+  const id = contextMenuTargetId;
+  closeContextMenu();
+  const peer = id && findParticipant(id);
+  if (!peer || peer.isLocal) return;
+  const name = peer.name || 'Amigo';
+  if (action === 'kick' || action === 'ban') {
+    const ok = await confirmDialog(action === 'ban'
+      ? { title: tr(`Banir ${name}?`), message: tr('A pessoa sai da chamada e não pode voltar enquanto a sala existir.'), confirmLabel: tr('Banir'), danger: true }
+      : { title: tr(`Expulsar ${name}?`), message: tr('A pessoa sai da chamada, mas pode entrar de novo pelo código ou pelo link.'), confirmLabel: tr('Expulsar'), danger: true });
+    if (!ok) return;
+  } else if (action === 'admin' && peer.role === 'admin') {
+    action = 'unadmin';
+  }
+  try {
+    await engine.moderate(id, action);
+    showToast(tr({
+      kick: `${name} foi expulso da sala.`,
+      ban: `${name} foi banido da sala.`,
+      admin: `${name} agora é admin da sala.`,
+      unadmin: `${name} não é mais admin da sala.`
+    }[action]));
+    scheduleRender();
+  } catch (err) {
+    showToast(err.message || tr('Não foi possível fazer isso agora.'));
+  }
+}
+$('ctx-row-admin')?.addEventListener('click', () => moderatePeer('admin'));
+$('ctx-row-kick')?.addEventListener('click', () => moderatePeer('kick'));
+$('ctx-row-ban')?.addEventListener('click', () => moderatePeer('ban'));
 
 // "Abrir perfil": the person's profile card where the menu was.
 $('ctx-row-profile')?.addEventListener('click', () => {
@@ -3362,6 +3546,13 @@ $('ctx-row-popout')?.addEventListener('click', () => {
   if (!tileId) return;
   if (popouts.has(tileId)) closePopout(tileId);
   else popOutTile(tileId);
+});
+
+// Only in a pop-out: its window full screen (double click does the same).
+$('ctx-row-fullscreen')?.addEventListener('click', () => {
+  const view = ctxView;
+  closeContextMenu();
+  if (view !== window) toggleWindowFullscreen(view);
 });
 
 // "Parar de assistir" is an action: a plain menu item, no checkbox.
@@ -4364,6 +4555,7 @@ const roomCodeMenu = $('room-code-menu');
 function toggleRoomCodeMenu(open) {
   if (!roomCodeMenu || !btnCopyRoomCode) return;
   if (open) {
+    renderBans();
     const r = btnCopyRoomCode.getBoundingClientRect();
     roomCodeMenu.style.left = `${Math.max(8, r.left)}px`;
     roomCodeMenu.style.top = `${r.bottom + 6}px`;
@@ -4384,6 +4576,67 @@ $('room-menu-copy-link')?.addEventListener('click', () => {
   toggleRoomCodeMenu(false);
   copyRoomInvite();
 });
+// "Banidos (N)": owner and admins see who is banned and can let them back in.
+const bansModal = $('bans-modal');
+const bansList = $('bans-list');
+
+function banAge(at) {
+  const min = Math.max(0, Math.round((Date.now() - at) / 60000));
+  if (min < 1) return tr('agora há pouco');
+  if (min < 60) return tr(`há ${min} min`);
+  const h = Math.round(min / 60);
+  return h < 24 ? tr(`há ${h} h`) : tr(`há ${Math.round(h / 24)} d`);
+}
+
+function renderBans() {
+  const bans = engine.myRole ? engine.roomBans : [];
+  const item = $('room-menu-bans');
+  if (item) {
+    item.classList.toggle('hidden', !bans.length);
+    item.textContent = `${tr('Banidos')} (${bans.length})`;
+    $('room-menu-sep-bans')?.classList.toggle('hidden', !bans.length);
+  }
+  if (!bansModal || bansModal.classList.contains('hidden')) return;
+  // Lost the role (or left) while it was open: nothing to manage any more.
+  if (!engine.myRole || !engine.activeRoomId) {
+    closeModal(bansModal);
+    return;
+  }
+  $('bans-empty').classList.toggle('hidden', bans.length > 0);
+  bansList.innerHTML = bans.map(b => `
+    <li class="bans-row">
+      <img class="bans-avatar" src="${escapeHtml(safeAvatar(b.avatarUrl))}" alt="" />
+      <span class="bans-who">
+        <span class="bans-name">${escapeHtml(b.name || tr('Usuário'))}</span>
+        <span class="bans-meta">${escapeHtml(b.by ? tr(`Banido por ${b.by}`) : tr('Banido'))} · ${escapeHtml(banAge(b.at))}</span>
+      </span>
+      <button type="button" class="plm-btn plm-btn-ghost bans-unban" data-user="${escapeHtml(b.userId)}">${escapeHtml(tr('Desbanir'))}</button>
+    </li>`).join('');
+}
+
+$('room-menu-bans')?.addEventListener('click', () => {
+  toggleRoomCodeMenu(false);
+  if (!engine.myRole) return;
+  openModal(bansModal, $('bans-modal-close'));
+  renderBans();
+});
+$('bans-modal-close')?.addEventListener('click', () => closeModal(bansModal));
+bansModal?.addEventListener('pointerdown', (e) => { if (e.target === bansModal) closeModal(bansModal); });
+document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && bansModal && !bansModal.classList.contains('hidden')) closeModal(bansModal); });
+bansList?.addEventListener('click', async (e) => {
+  const btn = e.target.closest('.bans-unban');
+  if (!btn || btn.disabled) return;
+  const ban = engine.roomBans.find(b => b.userId === btn.dataset.user);
+  btn.disabled = true;
+  try {
+    await engine.moderate(btn.dataset.user, 'unban');
+    showToast(tr(`${ban?.name || 'A pessoa'} foi desbanido e pode entrar de novo.`));
+  } catch (err) {
+    btn.disabled = false;
+    showToast(err.message || tr('Não foi possível fazer isso agora.'));
+  }
+});
+
 document.addEventListener('pointerdown', (e) => {
   if (isShown(roomCodeMenu) && !roomCodeMenu.contains(e.target) && !btnCopyRoomCode.contains(e.target)) toggleRoomCodeMenu(false);
 });
@@ -4419,6 +4672,8 @@ btnDockEndcall?.addEventListener('click', async () => {
 
 function leaveCurrentRoom({ keepUrl = false } = {}) {
   closeProfile();
+  closeContextMenu();
+  closeModal($('bans-modal'));
   if (engine.activeRoomId) playSound('leave');
   engine.leaveRoom();
   closeAllPopouts();
@@ -4460,6 +4715,7 @@ const ADMIN_SECTIONS = {
   rooms: { title: 'Salas', group: 'Servidor' },
   turn: { title: 'TURN (legado)', group: 'Servidor' },
   sfu: { title: 'Servidores de mídia', group: 'Servidor' },
+  bots: { title: 'Bots', group: 'Servidor' },
   system: { title: 'Sistema', group: 'Sistema' }
 };
 const ADMIN_ICON_USERS = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="9" cy="8" r="4"/><path d="M2 21a7 7 0 0 1 14 0M17 11a4 4 0 0 0 0-8M22 21a7 7 0 0 0-4-6.3"/></svg>';
@@ -4520,6 +4776,7 @@ function setAdminSection(section) {
   diagnosticsModal.querySelector('.admin-main-body').scrollTop = 0;
   if (section === 'log' && logConsole) logConsole.scrollTop = logConsole.scrollHeight;
   if (section === 'sfu') renderAdminSfu();
+  if (section === 'bots') loadAdminBots();
 }
 
 diagnosticsModal?.addEventListener('click', (e) => {
@@ -4573,6 +4830,97 @@ async function adminPost(path, body) {
   if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
   return data;
 }
+
+// --------------------------------------------------------------------------
+// Admin: bots (server/bots.js). A token is shown once, right after it is made.
+// --------------------------------------------------------------------------
+let adminBots = [];
+
+async function loadAdminBots() {
+  try {
+    const res = await fetch('/api/admin/bots', { credentials: 'same-origin', cache: 'no-store' });
+    if (!res.ok) return;
+    adminBots = (await res.json()).bots || [];
+  } catch { return; }
+  renderAdminBots();
+}
+
+function renderAdminBots() {
+  const list = $('admin-bot-list');
+  if (!list) return;
+  const online = adminBots.filter(b => b.online).length;
+  setText('admin-badge-bots', adminBots.length ? `${online}/${adminBots.length}` : '');
+  if (!adminBots.length) {
+    list.innerHTML = adminEmpty('Nenhum bot ainda. Crie um para gerar o token.');
+    return;
+  }
+  list.innerHTML = adminBots.map(b => `
+    <div class="sfu-node" data-bot="${escapeHtml(b.id)}">
+      <div class="sfu-node-head">
+        <img class="bot-avatar" src="${escapeHtml(safeAvatar(b.avatarUrl))}" alt="" />
+        <span class="sfu-node-name">${escapeHtml(b.name)}</span>
+        <span class="sfu-node-url">${escapeHtml(b.id)}</span>
+        <span class="sfu-node-chips">
+          <span class="admin-chip ${b.online ? 'ok' : ''}">${b.online ? 'Online' : 'Offline'}</span>
+          ${b.online ? `<span class="admin-chip">${b.commands} ${b.commands === 1 ? 'comando' : 'comandos'}</span>` : ''}
+        </span>
+      </div>
+      <div class="sfu-form-actions">
+        <button type="button" class="sfu-btn" data-bot-action="token">Gerar token novo</button>
+        <button type="button" class="sfu-btn danger" data-bot-action="delete">Remover</button>
+      </div>
+    </div>`).join('');
+}
+
+function showBotToken(bot, token) {
+  setText('admin-bot-token-name', bot.name);
+  setText('admin-bot-token-value', token);
+  $('admin-bot-token')?.classList.remove('hidden');
+}
+
+$('btn-bot-add')?.addEventListener('click', () => {
+  const form = $('admin-bot-form');
+  form?.classList.remove('hidden');
+  form?.querySelector('input[name="name"]')?.focus();
+});
+$('admin-bot-cancel')?.addEventListener('click', () => $('admin-bot-form')?.classList.add('hidden'));
+$('admin-bot-form')?.addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const form = e.currentTarget;
+  setText('admin-bot-form-result', 'Criando…');
+  try {
+    const { bot, token } = await adminPost('/api/admin/bots', { name: form.name.value, avatarUrl: form.avatarUrl.value.trim() });
+    form.reset();
+    form.classList.add('hidden');
+    setText('admin-bot-form-result', '');
+    showBotToken(bot, token);
+    loadAdminBots();
+  } catch (err) {
+    setText('admin-bot-form-result', err.message);
+  }
+});
+$('admin-bot-token-copy')?.addEventListener('click', () => {
+  navigator.clipboard?.writeText($('admin-bot-token-value')?.textContent || '').then(() => setText('admin-bot-token-copy', 'Copiado')).catch(() => {});
+  setTimeout(() => setText('admin-bot-token-copy', 'Copiar'), 1500);
+});
+$('admin-bot-list')?.addEventListener('click', async (e) => {
+  const button = e.target.closest('[data-bot-action]');
+  const bot = adminBots.find(b => b.id === button?.closest('[data-bot]')?.dataset.bot);
+  if (!button || !bot) return;
+  const action = button.dataset.botAction;
+  const question = action === 'delete'
+    ? `Remover "${bot.name}"? O token dele para de funcionar na hora.`
+    : `Gerar um token novo para "${bot.name}"? O atual para de funcionar na hora.`;
+  if (!confirm(question)) return;
+  try {
+    const data = await adminPost(`/api/admin/bots/${action}`, { id: bot.id });
+    if (action === 'token') showBotToken(bot, data.token);
+    else $('admin-bot-token')?.classList.add('hidden');
+    loadAdminBots();
+  } catch (err) {
+    alert(err.message);
+  }
+});
 
 // Line chart of traffic (kbps): exit (to viewers) as a filled line, entry (from streamers) as a
 // thin one. points: [[time, inKbps, outKbps, people], ...]. Hover shows the values.
@@ -5385,6 +5733,8 @@ const settings = initSettings({
     error: () => replay?.lastError || null,
     openFolder: () => replay?.openFolder()
   },
+  // Discord Rich Presence (desktop app only): null in the browser and in older apps.
+  presence,
   sounds: {
     CUES: SOUND_CUES,
     prefs: () => soundPrefs,
@@ -5458,6 +5808,7 @@ const settings = initSettings({
       renderShareMenu();
       soundPrefs = { ...SOUND_DEFAULTS, off: [] };
       saveSoundPrefs();
+      presence?.reset();
       showNoVideo = true;
       if (ctxShowNoVideo) ctxShowNoVideo.checked = true;
       stripCollapsed = false;

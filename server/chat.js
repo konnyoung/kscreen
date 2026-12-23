@@ -139,6 +139,165 @@ export function createChat({ rooms, normalizeRoomId, cleanPeerId, sendJson, read
 
   const publicMessage = (m) => m;
 
+  // Bot embeds. "rich" is Discord's classic embed; "container" is like Discord's Components V2
+  // (text with markdown, images, separators and button rows), which the Kennyy uses for its
+  // now-playing message. Only known fields, bounded. Old pages skip types they don't know
+  // (src/chat.js renders "link", "image", "youtube").
+  const httpUrl = (v) => (/^https?:\/\/[^\s"'<>]{1,1000}$/i.test(String(v || '')) ? String(v) : undefined);
+  const text = (v, max) => (v == null ? undefined : cleanContent(v).slice(0, max) || undefined);
+  const BUTTON_STYLES = new Set(['primary', 'secondary', 'success', 'danger', 'link']);
+  const cleanButtonEmoji = (v) => {
+    const e = String(v || '');
+    return /^<a?:\w{2,32}:\d{15,25}>$/.test(e) || (e.length <= 16 && /\p{Extended_Pictographic}/u.test(e) && !/[\s<>]/.test(e)) ? e : undefined;
+  };
+  function cleanButtons(list) {
+    const out = [];
+    for (const b of Array.isArray(list) ? list.slice(0, 5) : []) {
+      const style = BUTTON_STYLES.has(b?.style) ? b.style : 'secondary';
+      const button = {
+        id: style === 'link' ? undefined : (/^[\w:.-]{1,64}$/.test(String(b?.id || '')) ? String(b.id) : undefined),
+        url: style === 'link' ? httpUrl(b?.url) : undefined,
+        label: text(b?.label, 40),
+        emoji: cleanButtonEmoji(b?.emoji),
+        style,
+        disabled: b?.disabled ? true : undefined
+      };
+      if ((button.id || button.url) && (button.label || button.emoji)) out.push(button);
+    }
+    return out;
+  }
+  // `attachment:<fileId>`: an image this bot uploaded to the room (uploadAs). It is freed with
+  // the message (msg.embedFiles).
+  function imageRef(v, ctx) {
+    const m = /^attachment:([\w-]{6,40})$/.exec(String(v || ''));
+    if (!m) return httpUrl(v);
+    const f = ctx.chat.files.get(m[1]);
+    if (!f || f.ownerId !== ctx.user.id) return undefined;
+    f.used = true;
+    if (!ctx.files.includes(m[1])) ctx.files.push(m[1]);
+    return `/api/room/chat/file/${ctx.room.id}/${m[1]}`;
+  }
+  const dim = (v) => (Number.isInteger(v) && v > 0 && v <= 20000 ? v : undefined);
+  function richEmbeds(list, ctx) {
+    const out = [];
+    for (const e of Array.isArray(list) ? list.slice(0, 5) : []) {
+      if (!e || typeof e !== 'object') continue;
+      const color = /^#[0-9a-f]{6}$/i.test(e.color || '') ? e.color : undefined;
+      if (e.type === 'container') {
+        const items = [];
+        for (const it of Array.isArray(e.items) ? e.items.slice(0, 20) : []) {
+          if (it?.type === 'text') {
+            const content = text(it.content, 2000);
+            if (content) items.push({ type: 'text', content });
+          } else if (it?.type === 'image') {
+            const url = imageRef(it.url, ctx);
+            if (url) items.push({ type: 'image', url, width: dim(it.width), height: dim(it.height) });
+          } else if (it?.type === 'separator') {
+            items.push({ type: 'separator' });
+          } else if (it?.type === 'buttons') {
+            const buttons = cleanButtons(it.buttons);
+            if (buttons.length) items.push({ type: 'buttons', buttons });
+          }
+        }
+        if (items.length) out.push({ type: 'container', color, items });
+        continue;
+      }
+      const fields = (Array.isArray(e.fields) ? e.fields.slice(0, 10) : [])
+        .map(f => ({ name: text(f?.name, 100), value: text(f?.value, 400), inline: !!f?.inline }))
+        .filter(f => f.name && f.value);
+      const embed = {
+        type: 'rich',
+        color,
+        author: text(e.author?.name, 100) ? { name: text(e.author.name, 100), iconUrl: httpUrl(e.author.iconUrl) } : undefined,
+        title: text(e.title, 200),
+        url: httpUrl(e.url),
+        description: text(e.description, 2000),
+        thumbnail: imageRef(e.thumbnail, ctx),
+        image: imageRef(e.image, ctx),
+        fields: fields.length ? fields : undefined,
+        footer: text(e.footer, 200)
+      };
+      if (embed.title || embed.description || embed.fields || embed.image || embed.author) out.push(embed);
+    }
+    return out;
+  }
+
+  // Images uploaded by bots (server/bots.js), for their embeds.
+  function uploadAs(room, user, buf, name) {
+    const type = sniffImage(buf);
+    if (!type) return { status: 415, error: 'Envie imagens PNG, JPG, GIF ou WebP.' };
+    if (buf.length > MAX_FILE_BYTES) return { status: 413, error: 'Imagem grande demais (máximo 8 MB).' };
+    const chat = chatOf(room);
+    makeRoom(chat, buf.length);
+    const fileId = id();
+    const safeName = String(name || 'imagem').replace(/[^\w.\- ]/g, '_').slice(0, 80) || 'imagem';
+    chat.files.set(fileId, { buf, type, name: safeName, size: buf.length, width: null, height: null, ownerId: user.id, used: false, at: Date.now() });
+    chat.fileBytes += buf.length;
+    return { id: fileId };
+  }
+
+  // Messages written by bots (server/bots.js): content and/or embeds, no attachments.
+  function postAs(room, user, data) {
+    const chat = chatOf(room);
+    const content = cleanContent(data.content).slice(0, MAX_CONTENT);
+    const ctx = { room, chat, user, files: [] };
+    const embeds = richEmbeds(data.embeds, ctx);
+    if (!content && !embeds.length) return { status: 400, error: 'Mensagem vazia.' };
+    if (limited(chat, user.id)) return { status: 429, error: 'Mensagens rápidas demais.' };
+    const target = data.replyTo ? chat.messages.find(m => m.id === String(data.replyTo) && !m.deleted) : null;
+    const msg = {
+      id: id(),
+      author: { id: user.id, name: user.displayName, username: null, guest: false, bot: true, avatarUrl: user.avatarUrl || null, nameColor: null },
+      content,
+      attachments: [],
+      embeds,
+      ...(ctx.files.length ? { embedFiles: ctx.files } : {}),
+      reactions: [],
+      replyTo: target ? { id: target.id, author: target.author, content: target.content.slice(0, 200), hasAttachments: !!target.attachments.length } : null,
+      createdAt: Date.now(),
+      editedAt: null,
+      version: 0
+    };
+    chat.messages.push(msg);
+    while (chat.messages.length > MAX_MESSAGES) {
+      const old = chat.messages.shift();
+      for (const a of old.attachments || []) dropFile(chat, a.id);
+      for (const f of old.embedFiles || []) dropFile(chat, f);
+    }
+    touch(chat, msg);
+    return { message: msg };
+  }
+
+  function editAs(room, user, data) {
+    const chat = chatOf(room);
+    const msg = chat.messages.find(m => m.id === String(data.id) && !m.deleted);
+    if (!msg || msg.author.id !== user.id) return { status: 404, error: 'Mensagem não encontrada.' };
+    if (data.content !== undefined) msg.content = cleanContent(data.content).slice(0, MAX_CONTENT);
+    if (data.embeds !== undefined) {
+      const ctx = { room, chat, user, files: [] };
+      msg.embeds = richEmbeds(data.embeds, ctx);
+      // Images the new embeds no longer use are freed.
+      for (const f of msg.embedFiles || []) if (!ctx.files.includes(f)) dropFile(chat, f);
+      if (ctx.files.length) msg.embedFiles = ctx.files;
+      else delete msg.embedFiles;
+    }
+    if (!msg.content && !msg.embeds.length) return { status: 400, error: 'Mensagem vazia.' };
+    // No "(editado)": the now-playing progress bar is edited every few seconds.
+    touch(chat, msg);
+    return { message: msg };
+  }
+
+  function deleteAs(room, user, data) {
+    const chat = chatOf(room);
+    const msg = chat.messages.find(m => m.id === String(data.id) && !m.deleted);
+    if (!msg || msg.author.id !== user.id) return { status: 404, error: 'Mensagem não encontrada.' };
+    for (const f of msg.embedFiles || []) dropFile(chat, f);
+    Object.assign(msg, { deleted: true, content: '', attachments: [], embeds: [], reactions: [], replyTo: null });
+    delete msg.embedFiles;
+    touch(chat, msg);
+    return { message: { id: msg.id } };
+  }
+
   function limited(chat, userId) {
     const now = Date.now();
     const list = (chat.rate.get(userId) || []).filter(t => now - t < RATE_WINDOW_MS);
@@ -432,7 +591,7 @@ export function createChat({ rooms, normalizeRoomId, cleanPeerId, sendJson, read
   }
 
   // Returns true when the request was a chat route.
-  return async function handle(req, res, url, user) {
+  async function handle(req, res, url, user) {
     const path = url.pathname;
     if (!path.startsWith('/api/room/chat/')) return false;
     const route = path.slice('/api/room/chat/'.length);
@@ -654,10 +813,13 @@ export function createChat({ rooms, normalizeRoomId, cleanPeerId, sendJson, read
       while (chat.messages.length > MAX_MESSAGES) {
         const old = chat.messages.shift();
         for (const a of old.attachments || []) dropFile(chat, a.id);
+        for (const f of old.embedFiles || []) dropFile(chat, f);
       }
       touch(chat, msg);
       addEmbeds(chat, msg);
       sendJson(res, 200, { message: msg });
+      // "/command ..." goes to the bot that registered it (server/bots.js).
+      handle.onMessage?.(ctx.room, msg, ctx.peer);
       return true;
     }
 
@@ -682,6 +844,7 @@ export function createChat({ rooms, normalizeRoomId, cleanPeerId, sendJson, read
       const msg = find(String(data.id));
       if (!msg || msg.author.id !== user.id) return sendJson(res, 403, { error: 'Você só pode apagar suas mensagens.' }), true;
       for (const a of msg.attachments) dropFile(chat, a.id);
+      for (const f of msg.embedFiles || []) dropFile(chat, f);
       // Tombstone: clients still learn about the deletion through events.
       Object.assign(msg, { deleted: true, content: '', attachments: [], embeds: [], reactions: [], replyTo: null });
       touch(chat, msg);
@@ -714,6 +877,19 @@ export function createChat({ rooms, normalizeRoomId, cleanPeerId, sendJson, read
       return true;
     }
 
+    // A button of a bot message (embed "container") was clicked: the bot gets it as an event.
+    if (route === 'interact') {
+      const msg = find(String(data.id));
+      const customId = String(data.customId || '');
+      const exists = msg?.author?.bot && (msg.embeds || []).some(e => e.type === 'container'
+        && e.items.some(it => it.type === 'buttons' && it.buttons.some(b => b.id === customId && !b.disabled)));
+      if (!exists) return sendJson(res, 404, { error: 'Botão indisponível.' }), true;
+      if (limited(chat, user.id)) return sendJson(res, 429, { error: 'Calma! Cliques rápidos demais.' }), true;
+      handle.onInteract?.(ctx.room, msg, customId, user, ctx.peer);
+      sendJson(res, 200, { success: true });
+      return true;
+    }
+
     if (route === 'typing') {
       if (data.stop) chat.typing.delete(user.id);
       else chat.typing.set(user.id, { name: user.displayName, until: Date.now() + TYPING_MS });
@@ -724,7 +900,15 @@ export function createChat({ rooms, normalizeRoomId, cleanPeerId, sendJson, read
 
     sendJson(res, 404, { error: 'Rota não encontrada' });
     return true;
-  };
+  }
+
+  handle.postAs = postAs;
+  handle.editAs = editAs;
+  handle.deleteAs = deleteAs;
+  handle.uploadAs = uploadAs;
+  handle.onMessage = null;
+  handle.onInteract = null;
+  return handle;
 }
 
 // Frees chat storage of rooms that are about to be deleted.

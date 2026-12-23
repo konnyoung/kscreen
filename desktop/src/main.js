@@ -270,6 +270,7 @@ function createMainWindow() {
     if (MAC) siteContents()?.close();
     mainWindow = null;
     siteView = null;
+    discordRpc.close();
   });
 
   const wc = siteView.webContents;
@@ -334,6 +335,11 @@ function createMainWindow() {
       query: { url: startUrl(pendingRoom), error: `${description} (${code})`, server: SERVER }
     });
   });
+
+  // Another page (reload, login, offline): what the last one showed on Discord goes away. The
+  // site shows it again when it is ready.
+  wc.on('did-navigate', () => discordRpc.set(null, null));
+  wc.on('render-process-gone', () => discordRpc.set(null, null));
 
   wc.on('before-input-event', (event, input) => {
     if (input.type !== 'keyDown') return;
@@ -1110,6 +1116,17 @@ ipcMain.on('app:room-state', (event, state) => {
   roomState = { room, locked: !!(room && state.locked) };
   sendTitlebarState();
 });
+
+// Discord Rich Presence (discord-rpc.js): only the main page sets it, not its popups.
+const discordRpc = require('./discord-rpc').createDiscordRpc({
+  onStatus: (status) => siteContents()?.send('discord:status', status),
+  log: (message) => console.log(`[discord] ${message}`)
+});
+ipcMain.on('discord:set', (event, appId, activity) => {
+  if (event.sender !== siteContents() || !isAppUrl(event.sender.getURL())) return;
+  discordRpc.set(appId, activity);
+});
+app.on('will-quit', () => discordRpc.close());
 
 // ---------------------------------------------------------------------------
 // Bridge for the site (see preload.js)

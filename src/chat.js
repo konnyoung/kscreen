@@ -136,6 +136,17 @@ function isEmojiOnly(text) {
   return seg <= 27;
 }
 
+function customEmoji(animated, name, id) {
+  return `<img class="cm-emoji-custom" src="https://cdn.discordapp.com/emojis/${id}.${animated ? 'gif' : 'webp'}?size=48" alt=":${esc(name)}:" title=":${esc(name)}:" draggable="false" referrerpolicy="no-referrer" />`;
+}
+
+// Emoji on a bot button: a Discord custom emoji or a Unicode one.
+function buttonEmoji(e) {
+  const m = /^<(a?):(\w{2,32}):(\d{15,25})>$/.exec(e || '');
+  if (m) return customEmoji(m[1], m[2], m[3]);
+  return e ? `<span class="chat-btn-emoji">${esc(e)}</span>` : '';
+}
+
 // Discord-flavoured markdown on escaped text. Code is cut out first so nothing inside it is formatted.
 function formatContent(text, { mentionName, myId }) {
   const slots = [];
@@ -144,6 +155,8 @@ function formatContent(text, { mentionName, myId }) {
   s = s.replace(/```(?:([\w+-]{1,20})\n)?([\s\S]*?)```/g, (_, _lang, code) => keep(`<pre class="cm-codeblock"><code>${esc(code.replace(/^\n|\n$/g, ''))}</code><button type="button" class="cm-copy" data-copy-code title="${esc(tr('Copiar'))}" aria-label="${esc(tr('Copiar código'))}">${ICONS.copy}</button></pre>`));
   s = s.replace(/`([^`\n]+)`/g, (_, code) => keep(`<code class="cm-code">${esc(code)}</code>`));
   s = esc(s);
+  // Discord custom emojis (<:name:id>, <a:name:id>), used by bots: the image from Discord's CDN.
+  s = s.replace(/&lt;(a?):(\w{2,32}):(\d{15,25})&gt;/g, (_, a, name, id) => keep(customEmoji(a, name, id)));
   // Mentions: <@discordId> (escaped as &lt;@id&gt;)
   s = s.replace(/&lt;@(\d{5,25})&gt;/g, (_, uid) => keep(`<span class="cm-mention${uid === myId ? ' me' : ''}" data-profile="${uid}">@${esc(mentionName(uid))}</span>`));
   s = s.replace(/(^|\s)@(everyone|here)\b/g, (_, pre, w) => `${pre}${keep(`<span class="cm-mention">@${w}</span>`)}`);
@@ -1112,7 +1125,7 @@ export class RoomChat {
     }
     if (head) {
       html += `<img class="chat-avatar" data-profile="${esc(m.author.id)}" src="${esc(safeAvatar(m.author.avatarUrl))}" alt="" loading="lazy" />
-        <div class="chat-msg-head"><span class="chat-name" data-profile="${esc(m.author.id)}" style="color:${nameColor(m.author.id, m.author.nameColor)}">${esc(m.author.name)}</span><time title="${esc(fullStamp(m.createdAt))}">${esc(stamp(m.createdAt))}</time></div>`;
+        <div class="chat-msg-head"><span class="chat-name" data-profile="${esc(m.author.id)}" style="color:${nameColor(m.author.id, m.author.nameColor)}">${esc(m.author.name)}</span>${m.author.bot ? '<span class="chat-bot-tag">BOT</span>' : ''}<time title="${esc(fullStamp(m.createdAt))}">${esc(stamp(m.createdAt))}</time></div>`;
     } else {
       html += `<time class="chat-side-time" title="${esc(fullStamp(m.createdAt))}">${esc(hhmm(new Date(m.createdAt)))}</time>`;
     }
@@ -1195,6 +1208,53 @@ export class RoomChat {
         </div>`;
         continue;
       }
+      // Bot embeds (server/chat.js richEmbeds), drawn like Discord's.
+      if (e.type === 'rich') {
+        const color = /^#[0-9a-f]{6}$/i.test(e.color || '') ? e.color : '#4e5058';
+        const thumb = safeHttp(e.thumbnail);
+        const img = safeHttp(e.image);
+        const icon = safeHttp(e.author?.iconUrl);
+        const fmt = (t) => formatContent(String(t || ''), { mentionName: id => this.memberName(id), myId });
+        const fields = Array.isArray(e.fields) ? e.fields : [];
+        html += `<div class="chat-embed chat-embed-rich${thumb ? ' has-thumb' : ''}" style="--embed-color:${color}">
+          <div class="chat-embed-body">
+            ${e.author?.name ? `<div class="chat-embed-author">${icon ? `<img class="chat-embed-author-icon" src="${esc(icon)}" alt="" referrerpolicy="no-referrer" />` : ''}${esc(e.author.name)}</div>` : ''}
+            ${e.title ? (safeHttp(e.url) ? `<a class="chat-embed-title" href="${esc(e.url)}" target="_blank" rel="noopener noreferrer">${esc(e.title)}</a>` : `<div class="chat-embed-title">${esc(e.title)}</div>`) : ''}
+            ${e.description ? `<div class="chat-embed-text">${fmt(e.description)}</div>` : ''}
+            ${fields.length ? `<div class="chat-embed-fields">${fields.map(f => `<div class="chat-embed-field${f.inline ? ' inline' : ''}"><div class="chat-embed-field-name">${esc(f.name)}</div><div class="chat-embed-field-value">${fmt(f.value)}</div></div>`).join('')}</div>` : ''}
+            ${img ? `<button type="button" class="chat-embed-img chat-media-item large" data-full="${esc(img)}"><img src="${esc(img)}" alt="" loading="lazy" referrerpolicy="no-referrer" onerror="this.parentNode.remove()" /></button>` : ''}
+            ${e.footer ? `<div class="chat-embed-footer">${esc(e.footer)}</div>` : ''}
+          </div>
+          ${thumb ? `<button type="button" class="chat-embed-img chat-media-item" data-full="${esc(thumb)}"><img src="${esc(thumb)}" alt="" loading="lazy" referrerpolicy="no-referrer" onerror="this.parentNode.remove()" /></button>` : ''}
+        </div>`;
+        continue;
+      }
+      // Bot message laid out like Discord's Components V2 (server/chat.js richEmbeds).
+      if (e.type === 'container') {
+        const color = /^#[0-9a-f]{6}$/i.test(e.color || '') ? e.color : '#4e5058';
+        const fmt = (t) => formatContent(String(t || ''), { mentionName: id => this.memberName(id), myId });
+        const imageUrl = (u) => (/^\/api\/room\/chat\/file\/[\w-]+\/[\w-]+$/.test(u || '') ? u : safeHttp(u));
+        html += `<div class="chat-embed chat-embed-container" style="--embed-color:${color}">${(e.items || []).map((it) => {
+          if (it.type === 'text') return `<div class="chat-embed-text">${fmt(it.content)}</div>`;
+          if (it.type === 'separator') return '<div class="chat-embed-sep"></div>';
+          if (it.type === 'image') {
+            const src = imageUrl(it.url);
+            if (!src) return '';
+            const ratio = it.width && it.height ? ` style="aspect-ratio:${Number(it.width)}/${Number(it.height)}"` : '';
+            return `<button type="button" class="chat-embed-img chat-media-item chat-embed-gallery" data-full="${esc(src)}"${ratio}><img src="${esc(src)}" alt="" loading="lazy" onerror="this.parentNode.remove()" /></button>`;
+          }
+          if (it.type === 'buttons') {
+            return `<div class="chat-embed-buttons">${(it.buttons || []).map((b) => {
+              const inner = `${buttonEmoji(b.emoji)}${b.label ? `<span>${esc(b.label)}</span>` : ''}`;
+              if (b.style === 'link') return safeHttp(b.url) ? `<a class="chat-btn link" href="${esc(b.url)}" target="_blank" rel="noopener noreferrer">${inner}</a>` : '';
+              const style = ['primary', 'success', 'danger'].includes(b.style) ? b.style : 'secondary';
+              return `<button type="button" class="chat-btn ${style}" data-bot-button="${esc(b.id)}"${b.disabled ? ' disabled' : ''}>${inner}</button>`;
+            }).join('')}</div>`;
+          }
+          return '';
+        }).join('')}</div>`;
+        continue;
+      }
       if (e.type !== 'youtube') continue;
       html += `<div class="chat-embed" style="--embed-color:#ff0000">
         <div class="chat-embed-provider">YouTube</div>
@@ -1246,6 +1306,15 @@ export class RoomChat {
     const m = msgEl && this.byId.get(msgEl.dataset.id);
     const spoiler = e.target.closest('.cm-spoiler');
     if (spoiler) { spoiler.classList.add('revealed'); return; }
+    // Button of a bot message: the bot gets the click (server/bots.js) and usually edits the message.
+    const botButton = e.target.closest('[data-bot-button]');
+    if (botButton && m) {
+      botButton.disabled = true;
+      this.post('interact', { id: m.id, customId: botButton.dataset.botButton })
+        .catch(err => this.toast?.(err.message))
+        .finally(() => setTimeout(() => { if (botButton.isConnected) botButton.disabled = false; }, 800));
+      return;
+    }
     const mediaItem = e.target.closest('.chat-media-item');
     if (mediaItem) { this.openLightbox(mediaItem.dataset.full, mediaItem.querySelector('img')?.alt || ''); return; }
     const video = e.target.closest('.chat-embed-video');
@@ -1784,6 +1853,21 @@ export class RoomChat {
   updateAutocomplete() {
     const { input } = this.el;
     const before = input.value.slice(0, input.selectionStart);
+    // "/command": the commands of the bots online now (server/bots.js).
+    const slash = /^\/([a-z0-9_-]{0,32})$/i.exec(before);
+    if (slash) {
+      const q = slash[1].toLowerCase();
+      this.loadCommands().then((list) => {
+        if (this.el.input.value.slice(0, this.el.input.selectionStart) !== before) return;
+        const items = list
+          .filter(c => c.name.startsWith(q))
+          .slice(0, 10)
+          .map(c => ({ kind: 'command', label: `/${c.name}${c.usage ? ` ${c.usage}` : ''}`, hint: [c.description, c.bot].filter(Boolean).join(' · '), insert: `/${c.name} ` }));
+        if (items.length) this.showAutocomplete(items, 0, tr('Comandos'));
+        else this.hideAutocomplete();
+      });
+      return;
+    }
     let m = /(^|\s)@([^\s@]{0,32})$/.exec(before);
     if (m) {
       const q = m[2].toLowerCase();
@@ -1803,6 +1887,16 @@ export class RoomChat {
     this.hideAutocomplete();
   }
 
+  // Bot commands, asked at most every 30 s.
+  loadCommands() {
+    if (this.commandsAt && Date.now() - this.commandsAt < 30000) return Promise.resolve(this.commands || []);
+    this.commandsAt = Date.now();
+    return fetch('/api/room/commands', { credentials: 'same-origin' })
+      .then(r => (r.ok ? r.json() : { commands: [] }))
+      .then((d) => { this.commands = Array.isArray(d.commands) ? d.commands : []; return this.commands; })
+      .catch(() => this.commands || []);
+  }
+
   showAutocomplete(items, start, title) {
     if (!items.length) return this.hideAutocomplete();
     this.autocomplete = { items, start, index: 0, title };
@@ -1815,7 +1909,7 @@ export class RoomChat {
     auto.classList.remove('hidden');
     auto.innerHTML = `<div class="chat-auto-title">${esc(title)}</div>` + items.map((it, i) => `
       <div class="chat-auto-item${i === index ? ' active' : ''}${it.everyone ? ' everyone' : ''}" data-index="${i}" role="option">
-        ${it.kind === 'emoji' ? `<span class="chat-auto-emoji">${it.emoji}</span>` : it.everyone ? '' : `<img src="${esc(safeAvatar(it.avatar))}" alt="" />`}
+        ${it.kind === 'emoji' ? `<span class="chat-auto-emoji">${it.emoji}</span>` : it.kind === 'command' ? '<span class="chat-auto-emoji">/</span>' : it.everyone ? '' : `<img src="${esc(safeAvatar(it.avatar))}" alt="" />`}
         <span class="chat-auto-label" data-no-tr>${esc(it.label)}</span>
         ${it.hint ? `<span class="chat-auto-hint">${esc(it.hint)}</span>` : ''}
       </div>`).join('');

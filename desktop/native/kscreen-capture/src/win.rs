@@ -403,7 +403,13 @@ fn record(
                 size_changed_at = now;
             }
             if let Some(frame) = current_frame.as_ref() {
-                let size = settings.dimensions(source);
+                // A capture device goes out at the size it reports, whatever the screen
+                // resolution picked: the picture is the device's, whole.
+                let size = if capture.is_device() {
+                    Settings { height: 0, ..settings }.dimensions(source)
+                } else {
+                    settings.dimensions(source)
+                };
                 if size.0 < 2 || size.1 < 2 {
                     continue;
                 }
